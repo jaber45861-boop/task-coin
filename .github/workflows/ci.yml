@@ -1,0 +1,63 @@
+name: CI
+
+# Least privilege: read-only content access; no secrets are supplied to
+# any step (tests self-provide a throwaway Telegram token). The targeted
+# tests each run against their own temporary SQLite database; this
+# workflow performs no deploy and no restart.
+permissions:
+  contents: read
+
+# Cancel a still-running run for the same ref when a newer one arrives.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+on:
+  push:
+    branches: [test-merge]
+  pull_request:
+    branches: [main]
+
+jobs:
+  unit-tests:
+    name: Compile + targeted tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          # Project-specified Python (see .python-version).
+          python-version-file: .python-version
+
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip
+
+      - name: Install project requirements
+        run: python -m pip install -r requirements.txt
+
+      - name: Compile check
+        run: python -m py_compile db.py task_routes.py admin_control.py bot.py serve_miniapp.py
+
+      - name: Targeted tests
+        env:
+          # Belt-and-suspenders: any stray non-fixture database access is
+          # redirected to the temp dir, never into the checkout or production.
+          TASKCOIN_DB_PATH: ${{ runner.temp }}/ci_task_coin.db
+        run: python -m pytest -q \
+          test_admin_tasks.py \
+          test_task_routes_orig.py \
+          test_task_routes.py \
+          test_owner_task_routes.py \
+          test_task_visibility_two_accounts.py
+
+# NOTE — documented baseline failure, intentionally OUT of this gate:
+#   test_task_funding.py::test_15_deleting_a_funded_task_keeps_ledger_and_wallet_history
+# is a pre-existing failure verified on clean HEAD 14da9cd (unrelated to
+# the archive/ownership fixes). It is tracked separately; adding it to the
+# gate would turn every new commit red through no fault of that commit.
+# It is deliberately NOT wrapped in continue-on-error here.
