@@ -1641,6 +1641,34 @@ class TestTaskPauseResumeArchiveDelete(TasksTestBase):
         self.assertFalse(db.archive_task(999999, db_path=self.db_path))
         self.assertFalse(db.unarchive_task(999999, db_path=self.db_path))
 
+    def test_archive_already_archived_is_idempotent_noop(self) -> None:
+        """Re-archiving an archived task is a documented no-op: it returns
+        False and preserves the original ``archived_at`` timestamp (it
+        never refreshes it on a second call)."""
+        task_id = self._seed_task(active=True)
+        self.assertTrue(db.archive_task(task_id, db_path=self.db_path))
+        first = db.get_task(task_id, db_path=self.db_path)["archived_at"]
+        self.assertIsNotNone(first)
+        self.assertFalse(db.archive_task(task_id, db_path=self.db_path))
+        self.assertEqual(
+            db.get_task(task_id, db_path=self.db_path)["archived_at"], first
+        )
+
+    def test_unarchive_already_active_is_idempotent_noop(self) -> None:
+        """Unarchiving a task that is already active is a documented no-op
+        (returns False); unarchiving an archived task restores it once."""
+        task_id = self._seed_task(active=True)
+        # Not archived — no-op.
+        self.assertFalse(db.unarchive_task(task_id, db_path=self.db_path))
+        # Archive → restore.
+        self.assertTrue(db.archive_task(task_id, db_path=self.db_path))
+        self.assertTrue(db.unarchive_task(task_id, db_path=self.db_path))
+        self.assertIsNone(
+            db.get_task(task_id, db_path=self.db_path)["archived_at"]
+        )
+        # Now active again — second unarchive is a no-op.
+        self.assertFalse(db.unarchive_task(task_id, db_path=self.db_path))
+
     def test_delete_blocked_when_dependencies_exist(self) -> None:
         task_id = self._seed_task(active=True)
         # Add a dependent user_task row to simulate a claim

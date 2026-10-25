@@ -2733,7 +2733,7 @@ def get_referral_count(user_id: int) -> int:
         return row["count"]
 
 
-# ── Task pause / resume / archive (MT-ADMIN-36) ──────────────────
+# ── Task pause / resume (MT-ADMIN-36) ────────────────────────────
 
 
 def pause_task(task_id: int, db_path: str | None = None) -> bool:
@@ -2754,33 +2754,7 @@ def resume_task(task_id: int, db_path: str | None = None) -> bool:
         return cursor.rowcount > 0
 
 
-def archive_task(task_id: int, db_path: str | None = None) -> bool:
-    """Soft-delete a task: hide it from lists, keep all dependent rows.
 
-    Returns True if the task existed and was archived.  Safe to call
-    even when user_tasks / submissions / funding / ledger rows exist —
-    none of those are touched.
-    """
-    with get_connection(db_path) as conn:
-        exists = conn.execute(
-            "SELECT 1 FROM tasks WHERE id = ?", (task_id,)
-        ).fetchone() is not None
-        if not exists:
-            return False
-        conn.execute(
-            "UPDATE tasks SET archived_at = CURRENT_TIMESTAMP WHERE id = ?",
-            (task_id,),
-        )
-        return True
-
-
-def unarchive_task(task_id: int, db_path: str | None = None) -> bool:
-    """Restore a soft-deleted (archived) task back to lists."""
-    with get_connection(db_path) as conn:
-        cursor = conn.execute(
-            "UPDATE tasks SET archived_at = NULL WHERE id = ?", (task_id,)
-        )
-        return cursor.rowcount > 0
 
 
 # ── Admin audit log (MT-ADMIN-36) ─────────────────────────────────
