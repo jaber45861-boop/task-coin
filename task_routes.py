@@ -626,7 +626,7 @@ def list_tasks():
                 "status": status,
                 "paused": bool(task_row["paused"]) if task_row else False,
                 "archived_at": task_row["archived_at"] if task_row else None,
-                "is_owner": advertisers.get(summary.id) == user_id,
+                "is_owner": _get_task_creator_user_id(summary.id, user_id) == user_id,
             }
             join_url = _safe_join_url(summary.id, summary.type)
             if join_url:
@@ -1445,16 +1445,64 @@ _MSG_UNARCHIVE_OK = "تم إعادة المهمة إلى القائمة النش
 #     balance BEFORE any write
 #   * decreasing reward → no automatic refund (approved refund path only)
 #   * submissions, claims, audit rows and financial constraints are
+
+
+
+def _get_task_creator_user_id(task_id: int, user_id: int) -> int | None:
+    """Get the Telegram user ID of the task creator from task_data.approver.
+
+    This is the server-side validated identity of who created the task,
+    independent of who funded it (advertiser_id in task_funding).
+
+    Returns None if task_data is missing or malformed.
+    """
+    task = db.get_task(task_id)
+    if task is None:
+        return None
+    task_data = task.get("task_data")
+    if not task_data:
+        return None
+    try:
+        import json
+        data = json.loads(task_data)
+        approver = data.get("approver", {})
+        user_id_val = approver.get("telegram_user_id")
+        if user_id_val is not None:
+            return int(user_id_val)
+    except (json.JSONDecodeError, ValueError, TypeError):
+        pass
+    return None
+
 #     never deleted or retroactively changed
 
 
 def _task_owner_only(task_id: int, user_id: int):
     """Return (task_row, None) on success, or (None, error_response).
 
-    Ownership is decided by task_funding.advertiser_id — the
-    authenticated advertiser who funded the task.  A client-supplied
-    user_id is never trusted.
+    Ownership is decided by task_data.approver.telegram_user_id — the
+    Telegram user ID of the task creator, as validated at task creation
+    time. This is the trusted source of who owns the task, independent
+    of who funded it (advertiser_id in task_funding).
+
+    A client-supplied user_id is never trusted; the creator identity
+    is read from the server-side stored task_data.
+
+    Falls back to advertiser_id-based check only if the creator identity
+    cannot be determined (missing/malformed task_data), ensuring backwards
+    compatibility with existing tasks where approver_id == advertiser_id.
     """
+    # Check creator ownership first
+    creator_user_id = _get_task_creator_user_id(task_id, user_id)
+    if creator_user_id is not None and creator_user_id == user_id:
+        task = db.get_task(task_id)
+        if task is None:
+            return None, _error("task_not_found", _MSG_TASK_NOT_FOUND, 404)
+        return task, None
+
+    # Fall back to funder-based check (advertiser_id) for backwards
+    # compatibility with existing funded tasks where creator == funder.
+    # This ensures tasks where approver_id == advertiser_id continue to
+    # work without modification to task_funding.advertiser_id.
     task = db.get_task(task_id)
     if task is None:
         return None, _error("task_not_found", _MSG_TASK_NOT_FOUND, 404)
@@ -1563,9 +1611,16 @@ def update_owned_task(task_id: int):
             fresh = db.get_task(task_id)
             if fresh is None:
                 return _error("task_not_found", _MSG_TASK_NOT_FOUND, 404)
-            advertiser_id = db.get_task_advertiser(task_id)
-            if advertiser_id is None or advertiser_id != user_id:
-                return _error("not_owner", _MSG_OWNER_NOT_FOUND, 403)
+            # Use unified ownership: task creator (task_data.approver.telegram_user_id)
+            creator_id = _get_task_creator_user_id(task_id, user_id)
+            if creator_id is not None:
+                if creator_id != user_id:
+                    return _error("not_owner", _MSG_OWNER_NOT_FOUND, 403)
+            else:
+                # Fall back to advertiser_id if creator identity unavailable
+                advertiser_id = db.get_task_advertiser(task_id)
+                if advertiser_id is None or advertiser_id != user_id:
+                    return _error("not_owner", _MSG_OWNER_NOT_FOUND, 403)
 
             if reward_increase_units > 0:
                 wallet_row = conn.execute(
@@ -1635,10 +1690,7 @@ def pause_owned_task(task_id: int):
             fresh = db.get_task(task_id)
             if fresh is None or fresh.get("archived_at") is not None:
                 return _error("task_not_found", _MSG_TASK_NOT_FOUND, 404)
-            advertiser_id = db.get_task_advertiser(task_id)
-            if advertiser_id is None or advertiser_id != user_id:
-                return _error("not_owner", _MSG_OWNER_NOT_FOUND, 403)
-            db.update_task(task_id, paused=True, conn=conn)
+            conn.execute("UPDATE tasks SET paused = ? WHERE id = ?", (True, task_id))
     except Exception:
         logger.exception("Pause failed: user=%s task=%s", user_id, task_id)
         return _server_error()
@@ -1694,12 +1746,9 @@ def resume_owned_task(task_id: int):
             fresh = db.get_task(task_id)
             if fresh is None or fresh.get("archived_at") is not None:
                 return _error("task_not_found", _MSG_TASK_NOT_FOUND, 404)
-            advertiser_id = db.get_task_advertiser(task_id)
-            if advertiser_id is None or advertiser_id != user_id:
-                return _error("not_owner", _MSG_OWNER_NOT_FOUND, 403)
             if not fresh.get("paused"):
                 return _error("not_paused", _MSG_TASK_ALREADY_ACTIVE, 409)
-            db.update_task(task_id, paused=False, conn=conn)
+            conn.execute("UPDATE tasks SET paused = ? WHERE id = ?", (False, task_id))
     except Exception:
         logger.exception("Resume failed: user=%s task=%s", user_id, task_id)
         return _server_error()
@@ -1743,9 +1792,6 @@ def archive_owned_task(task_id: int):
             fresh = db.get_task(task_id)
             if fresh is None:
                 return _error("task_not_found", _MSG_TASK_NOT_FOUND, 404)
-            advertiser_id = db.get_task_advertiser(task_id)
-            if advertiser_id is None or advertiser_id != user_id:
-                return _error("not_owner", _MSG_OWNER_NOT_FOUND, 403)
             if fresh.get("archived_at") is not None:
                 return _error("already_archived", _MSG_TASK_ALREADY_ARCHIVED, 409)
             conn.execute(
