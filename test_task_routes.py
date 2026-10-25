@@ -164,6 +164,27 @@ def _create_plain_task(active: bool = True) -> int:
     )
 
 
+def _create_owned_task() -> int:
+    """Create a funded manual task where creator == funder == USER_A.
+
+    Used by the owner-management tests (test_owner_task_routes.py):
+    USER_A is the task owner and USER_B is a non-owner.
+    """
+    wallet.credit_units(USER_A, 100 * USDT_SCALE)
+    spec = TaskSpec(
+        title="مهمة مملوكة",
+        description="وصف المهمة المملوكة",
+        provider="instagram",
+        action="follow",
+        target={},
+        verification=VERIFICATION_MANUAL,
+        reward=10,
+        approver_id=USER_A,
+        reward_units=10 * USDT_SCALE,
+    )
+    return create_task_from_spec(spec, funding_advertiser_id=USER_A)
+
+
 def _status(user_id: int, task_id: int) -> str | None:
     row = db.get_user_task(user_id, task_id)
     return row["status"] if row else None

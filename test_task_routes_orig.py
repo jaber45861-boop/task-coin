@@ -363,7 +363,7 @@ class TestCatalog:
         assert tasks[task_id].get("is_owner") is not True,             f"expected is_owner not True for funder when creator≠funder, got {tasks[task_id].get('is_owner')!r}"
 
     def test_funder_can_pause_resume_archive_when_creator_differs_from_funder(self, client):
-        """Funder can perform pause/resume/archive via advertiser_id fallback when creator≠funder."""
+        """Funder cannot pause/resume/archive when creator ≠ funder (creator-only ownership)."""
         wallet.credit_units(USER_A, 100 * USDT_SCALE)
         wallet.credit_units(USER_B, 100 * USDT_SCALE)
         spec = TaskSpec(
@@ -378,19 +378,19 @@ class TestCatalog:
             reward_units=10 * USDT_SCALE,
         )
         task_id = create_task_from_spec(spec, funding_advertiser_id=USER_B)
-        # Funder can pause
+        # Funder cannot pause — creator-only ownership
         response = client.post(f"/api/tasks/{task_id}/pause", headers=_auth(USER_B))
-        assert response.status_code == 200, f"funder should be able to pause, got {response.status_code}"
-        # Funder can resume
+        assert response.status_code == 403, f"funder should NOT be able to pause when creator≠funder, got {response.status_code}"
+        # Funder cannot resume
         response = client.post(f"/api/tasks/{task_id}/resume", headers=_auth(USER_B))
-        assert response.status_code == 200, f"funder should be able to resume, got {response.status_code}"
-        # Funder can archive (requires confirm=True)
+        assert response.status_code == 403, f"funder should NOT be able to resume when creator≠funder, got {response.status_code}"
+        # Funder cannot archive
         response = client.post(
             f"/api/tasks/{task_id}/archive",
             headers=_auth(USER_B),
             json={"confirm": True},
         )
-        assert response.status_code == 200, f"funder should be able to archive, got {response.status_code}"
+        assert response.status_code == 403, f"funder should NOT be able to archive when creator≠funder, got {response.status_code}"
 
     def test_funder_cannot_update_when_creator_differs_from_funder(self, client):
         """Funder cannot update a task when creator ≠ funder (stricter check for updates)."""
@@ -415,6 +415,30 @@ class TestCatalog:
             json={"new_title": "Updated by funder"},
         )
         assert response.status_code == 403,             f"funder should not be able to update when creator≠funder, got {response.status_code}"
+
+    def test_creator_can_pause_resume_archive_when_identity_valid(self, client):
+        """Creator can update when task_data.approver.telegram_user_id is valid."""
+        wallet.credit_units(USER_A, 100 * USDT_SCALE)
+        wallet.credit_units(USER_B, 100 * USDT_SCALE)
+        spec = TaskSpec(
+            title="مهمة مملوكة — منشئ صحيح",
+            description="وصف المهمة مع منشئ صحيح",
+            provider="instagram",
+            action="follow",
+            target={},
+            verification=VERIFICATION_MANUAL,
+            reward=10,
+            approver_id=USER_A,  # creator is USER_A, telegram_user_id=USER_A
+            reward_units=10 * USDT_SCALE,
+        )
+        task_id = create_task_from_spec(spec, funding_advertiser_id=USER_B)
+        # Creator can update
+        response = client.patch(
+            f"/api/tasks/{task_id}/owner",
+            headers=_auth(USER_A),
+            json={"new_title": "Updated by creator"},
+        )
+        assert response.status_code == 200, f"creator should be able to update, got {response.status_code}"
 
     def test_missing_or_malformed_task_data_fallback(self, client):
         """When task_data is missing or malformed, fallback to advertiser_id-based check."""

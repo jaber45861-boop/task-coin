@@ -1448,6 +1448,25 @@ _MSG_UNARCHIVE_OK = "تم إعادة المهمة إلى القائمة النش
 
 
 
+def _task_creator_id_from_task_data(task_data) -> int | None:
+    """Parse ``task_data.approver.telegram_user_id`` (the task creator).
+
+    Returns None when the blob is missing, malformed, or carries no valid
+    integer creator identity.
+    """
+    if not task_data:
+        return None
+    try:
+        data = json.loads(task_data)
+        approver = data.get("approver", {})
+        user_id_val = approver.get("telegram_user_id")
+        if user_id_val is not None:
+            return int(user_id_val)
+    except (json.JSONDecodeError, ValueError, TypeError):
+        pass
+    return None
+
+
 def _get_task_creator_user_id(task_id: int, user_id: int) -> int | None:
     """Get the Telegram user ID of the task creator from task_data.approver.
 
@@ -1459,19 +1478,42 @@ def _get_task_creator_user_id(task_id: int, user_id: int) -> int | None:
     task = db.get_task(task_id)
     if task is None:
         return None
-    task_data = task.get("task_data")
-    if not task_data:
+    return _task_creator_id_from_task_data(task.get("task_data"))
+
+
+def _task_creator_user_id_from_conn(conn, task_id: int) -> int | None:
+    """Creator identity (``task_data.approver.telegram_user_id``) read on a
+    caller-owned connection, so it shares the write transaction's snapshot."""
+    row = conn.execute(
+        "SELECT task_data FROM tasks WHERE id = ?",
+        (task_id,),
+    ).fetchone()
+    if row is None:
         return None
-    try:
-        import json
-        data = json.loads(task_data)
-        approver = data.get("approver", {})
-        user_id_val = approver.get("telegram_user_id")
-        if user_id_val is not None:
-            return int(user_id_val)
-    except (json.JSONDecodeError, ValueError, TypeError):
-        pass
-    return None
+    return _task_creator_id_from_task_data(row["task_data"])
+
+
+def _task_advertiser_id_from_conn(conn, task_id: int) -> int | None:
+    """``task_funding.advertiser_id`` read on a caller-owned connection."""
+    row = conn.execute(
+        "SELECT advertiser_id FROM task_funding WHERE task_id = ?",
+        (task_id,),
+    ).fetchone()
+    return int(row["advertiser_id"]) if row is not None else None
+
+
+def _funding_cost_units_from_conn(conn, task_id: int):
+    """Total funded cost (reward_units + commission_units) read on ``conn``."""
+    row = conn.execute(
+        "SELECT reward_units, commission_units FROM task_funding "
+        "WHERE task_id = ?",
+        (task_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    ru = row["reward_units"] or 0
+    cu = row["commission_units"] or 0
+    return ru + cu
 
 #     never deleted or retroactively changed
 
@@ -1487,25 +1529,29 @@ def _task_owner_only(task_id: int, user_id: int):
     A client-supplied user_id is never trusted; the creator identity
     is read from the server-side stored task_data.
 
+    When the creator identity IS present, it is authoritative: the
+    caller is either the creator (allowed) or someone else (403) — the
+    funder/advertiser of a task is never granted control over a task
+    whose creator is a different user.
+
     Falls back to advertiser_id-based check only if the creator identity
     cannot be determined (missing/malformed task_data), ensuring backwards
-    compatibility with existing tasks where approver_id == advertiser_id.
+    compatibility with legacy tasks where approver_id == advertiser_id.
     """
-    # Check creator ownership first
-    creator_user_id = _get_task_creator_user_id(task_id, user_id)
-    if creator_user_id is not None and creator_user_id == user_id:
-        task = db.get_task(task_id)
-        if task is None:
-            return None, _error("task_not_found", _MSG_TASK_NOT_FOUND, 404)
-        return task, None
-
-    # Fall back to funder-based check (advertiser_id) for backwards
-    # compatibility with existing funded tasks where creator == funder.
-    # This ensures tasks where approver_id == advertiser_id continue to
-    # work without modification to task_funding.advertiser_id.
     task = db.get_task(task_id)
     if task is None:
         return None, _error("task_not_found", _MSG_TASK_NOT_FOUND, 404)
+
+    # Check creator ownership first — authoritative when resolvable.
+    creator_user_id = _get_task_creator_user_id(task_id, user_id)
+    if creator_user_id is not None:
+        if creator_user_id != user_id:
+            return None, _error("not_owner", _MSG_OWNER_NOT_FOUND, 403)
+        return task, None
+
+    # Fall back to funder-based check (advertiser_id) ONLY when the
+    # creator identity is missing/malformed, so funded tasks where
+    # creator == funder keep working without modifying task_funding.
     advertiser_id = db.get_task_advertiser(task_id)
     if advertiser_id is None or advertiser_id != user_id:
         return None, _error("not_owner", _MSG_OWNER_NOT_FOUND, 403)
@@ -1546,14 +1592,19 @@ def update_owned_task(task_id: int):
     task, err = _task_owner_only(task_id, user_id)
     if err:
         return err
+    if task.get("archived_at") is not None:
+        return _error("task_archived", "لا يمكن تعديل مهمة مؤرشفة", 409)
 
     body = request.get_json(silent=True)
     if not isinstance(body, dict):
         return _error("invalid_request", _MSG_INVALID_REQUEST, 400)
 
-    new_title = body.get("title")
-    new_description = body.get("description")
-    new_reward = body.get("reward")
+    # Canonical field names are "title" / "description" / "reward";
+    # the "new_title" / "new_description" / "new_reward" aliases are
+    # accepted as well (same meaning, explicit "new" wording).
+    new_title = body.get("title", body.get("new_title"))
+    new_description = body.get("description", body.get("new_description"))
+    new_reward = body.get("reward", body.get("new_reward"))
 
     if new_title is not None and (not new_title or not new_title.strip()):
         return _error("invalid_payload", "العنوان لا يمكن أن يكون فارغاً", 400)
@@ -1569,60 +1620,54 @@ def update_owned_task(task_id: int):
         if new_reward < 0:
             return _error("invalid_payload", "المكافأة لا يمكن أن تكون سالبة", 400)
 
-    # ── Financial guard: reward increase requires balance check ─────
-    reward_increase_units = 0
-    if new_reward is not None and new_reward > task["reward"]:
-        delta_reward = new_reward - task["reward"]
-        delta_units = delta_reward * wallet.USDT_SCALE
-        total_cost_units = _funding_cost_units(task_id)
-        if total_cost_units is not None and task["reward_units"]:
-            original_reward_units = task["reward_units"]
-            commission_ratio = (
-                task["commission_units"] / original_reward_units
-                if original_reward_units else 0
-            )
-            delta_commission_units = int(delta_units * commission_ratio)
-        else:
-            delta_commission_units = 0
-        reward_increase_units = delta_units + delta_commission_units
-
-        with db.get_connection() as conn:
-            wallet_row = conn.execute(
-                "SELECT available_units FROM wallets WHERE user_id = ?",
-                (user_id,),
-            ).fetchone()
-        available_units = int(wallet_row["available_units"]) if wallet_row else 0
-        if available_units < reward_increase_units:
-            available = units_to_decimal(available_units)
-            needed = units_to_decimal(reward_increase_units)
-            return _error(
-                "balance_insufficient",
-                "رصيدك غير كافٍ لتغطية الزيادة في مكافأة المهمة. "
-                f"الرصيد المتاح: {available:.8f} USDT، "
-                f"المطلوب إضافياً: {needed:.8f} USDT.",
-                400,
-                available_balance=float(available),
-                required_reward=float(needed),
-            )
-
-    # ── Apply the update inside a transaction ───────────────────────
+    # ── Authoritative, atomic check + update in ONE transaction ─────
+    # The fresh existence / ownership / archive / balance checks and the
+    # write all run on the SAME connection (db.transaction() holds a
+    # BEGIN IMMEDIATE write lock), so a concurrent wallet change or an
+    # archive cannot race the checks against the write.  Ownership is
+    # re-verified from task_data.approver.telegram_user_id on ``conn``;
+    # the advertiser fallback applies ONLY when the creator identity is
+    # missing/malformed.  Any failure rolls back the whole block — no
+    # partial changes are ever committed.
     try:
         with db.transaction() as conn:
-            fresh = db.get_task(task_id)
+            fresh = conn.execute(
+                "SELECT id, reward, reward_units, commission_units, "
+                "archived_at, task_data FROM tasks WHERE id = ?",
+                (task_id,),
+            ).fetchone()
             if fresh is None:
                 return _error("task_not_found", _MSG_TASK_NOT_FOUND, 404)
-            # Use unified ownership: task creator (task_data.approver.telegram_user_id)
-            creator_id = _get_task_creator_user_id(task_id, user_id)
+            if fresh["archived_at"] is not None:
+                return _error("task_archived", "لا يمكن تعديل مهمة مؤرشفة", 409)
+
+            creator_id = _task_creator_user_id_from_conn(conn, task_id)
             if creator_id is not None:
                 if creator_id != user_id:
                     return _error("not_owner", _MSG_OWNER_NOT_FOUND, 403)
             else:
-                # Fall back to advertiser_id if creator identity unavailable
-                advertiser_id = db.get_task_advertiser(task_id)
+                advertiser_id = _task_advertiser_id_from_conn(conn, task_id)
                 if advertiser_id is None or advertiser_id != user_id:
                     return _error("not_owner", _MSG_OWNER_NOT_FOUND, 403)
 
-            if reward_increase_units > 0:
+            # Financial guard on fresh values from the SAME snapshot:
+            # increasing the reward requires sufficient available balance.
+            reward_increase_units = 0
+            if new_reward is not None and new_reward > int(fresh["reward"]):
+                delta_reward = new_reward - int(fresh["reward"])
+                delta_units = delta_reward * wallet.USDT_SCALE
+                total_cost_units = _funding_cost_units_from_conn(conn, task_id)
+                if total_cost_units is not None and fresh["reward_units"]:
+                    original_reward_units = fresh["reward_units"]
+                    commission_ratio = (
+                        fresh["commission_units"] / original_reward_units
+                        if original_reward_units else 0
+                    )
+                    delta_commission_units = int(delta_units * commission_ratio)
+                else:
+                    delta_commission_units = 0
+                reward_increase_units = delta_units + delta_commission_units
+
                 wallet_row = conn.execute(
                     "SELECT available_units FROM wallets WHERE user_id = ?",
                     (user_id,),
@@ -1631,10 +1676,16 @@ def update_owned_task(task_id: int):
                     int(wallet_row["available_units"]) if wallet_row else 0
                 )
                 if available_units < reward_increase_units:
+                    available = units_to_decimal(available_units)
+                    needed = units_to_decimal(reward_increase_units)
                     return _error(
                         "balance_insufficient",
-                        "رصيدك غير كافٍ لتغطية الزيادة في مكافأة المهمة.",
+                        "رصيدك غير كافٍ لتغطية الزيادة في مكافأة المهمة. "
+                        f"الرصيد المتاح: {available:.8f} USDT، "
+                        f"المطلوب إضافياً: {needed:.8f} USDT.",
                         400,
+                        available_balance=float(available),
+                        required_reward=float(needed),
                     )
 
             ok = db.update_task(

@@ -2204,12 +2204,19 @@ def update_task(task_id: int, title: str | None = None, description: str | None 
                 active: bool | None = None, paused: bool | None = None,
                 db_path: str | None = None,
                 repeat_policy: str | None = None,
-                repeat_hours: int | None = None) -> bool:
+                repeat_hours: int | None = None,
+                conn: sqlite3.Connection | None = None) -> bool:
     """Update a task. Returns True if the task existed and was updated.
 
     ``repeat_policy`` / ``repeat_hours`` are validated as a merged pair
     with the current row, so a partially-specified repeat change (e.g.
     switching to repeatable without hours) is rejected.
+
+    Connection ownership: by default the helper opens (and commits) its
+    own connection via ``get_connection()``.  When ``conn`` is supplied
+    the UPDATE runs on THAT caller-owned connection — no new connection
+    is opened and no COMMIT/ROLLBACK is issued here; the caller's
+    transaction owns the outcome (``db_path`` is ignored in that case).
     """
     if title is not None and (not title or not title.strip()):
         raise ValueError("title cannot be empty")
@@ -2251,7 +2258,14 @@ def update_task(task_id: int, title: str | None = None, description: str | None 
         fields.append("paused = ?")
         values.append(int(paused))
     if repeat_policy is not None or repeat_hours is not None:
-        current = get_task(task_id, db_path)
+        if conn is not None:
+            current_row = conn.execute(
+                "SELECT repeat_policy, repeat_hours FROM tasks WHERE id = ?",
+                (task_id,),
+            ).fetchone()
+            current = dict(current_row) if current_row else None
+        else:
+            current = get_task(task_id, db_path)
         base_policy = (
             repeat_policy if repeat_policy is not None
             else (current["repeat_policy"] if current else REPEAT_POLICY_ONE_TIME)
@@ -2272,11 +2286,13 @@ def update_task(task_id: int, title: str | None = None, description: str | None 
         return False
 
     values.append(task_id)
+    sql = f"UPDATE tasks SET {', '.join(fields)} WHERE id = ?"
+    if conn is not None:
+        # Caller-owned connection: no open, no commit, no rollback here.
+        cursor = conn.execute(sql, values)
+        return cursor.rowcount > 0
     with get_connection(db_path) as conn:
-        cursor = conn.execute(
-            f"UPDATE tasks SET {', '.join(fields)} WHERE id = ?",
-            values
-        )
+        cursor = conn.execute(sql, values)
         return cursor.rowcount > 0
 
 

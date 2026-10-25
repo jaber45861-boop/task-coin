@@ -243,6 +243,116 @@ class TestOwnerTaskManagement:
             ).fetchone()['c']
         assert after_count == before_count
 
+    # ── Atomic single-transaction update (financial race hardening) ──
+
+    def test_creator_edit_via_new_aliases(self, client):
+        """Creator can edit using the new_title/new_description/new_reward
+        aliases; reward_units follows the same MT-ADMIN-13 rule."""
+        tid = _create_owned_task()
+        resp = client.patch(
+            f'/api/tasks/{tid}/owner',
+            headers=_auth(USER_A),
+            json={
+                'new_title': 'عنوان جديد',
+                'new_description': 'وصف جديد',
+                'new_reward': 5,
+            },
+        )
+        assert resp.status_code == 200
+        task = resp.get_json()['task']
+        assert task['title'] == 'عنوان جديد'
+        assert task['description'] == 'وصف جديد'
+        assert task['reward'] == 5
+        assert db.get_task(tid)['reward_units'] == 5 * USDT_SCALE
+
+    def test_legacy_advertiser_fallback_edit_when_task_data_missing(self, client):
+        """Missing task_data falls back to advertiser_id on the update path:
+        the funding advertiser of a legacy task can still edit, and an
+        unrelated user is still rejected with 403 (no cross-over)."""
+        tid = _create_owned_task()  # creator == funder == USER_A
+        with db.get_connection() as conn:
+            conn.execute(
+                'UPDATE tasks SET task_data = NULL WHERE id = ?', (tid,)
+            )
+        resp = client.patch(
+            f'/api/tasks/{tid}/owner',
+            headers=_auth(USER_A),
+            json={'title': 'legacy edit'},
+        )
+        assert resp.status_code == 200
+        assert db.get_task(tid)['title'] == 'legacy edit'
+        resp = client.patch(
+            f'/api/tasks/{tid}/owner',
+            headers=_auth(USER_B),
+            json={'title': 'no'},
+        )
+        assert resp.status_code == 403
+
+    def test_archived_task_edit_rejected_with_409(self, client):
+        tid = _create_owned_task()
+        client.post(
+            f'/api/tasks/{tid}/archive',
+            headers=_auth(USER_A),
+            json={'confirm': True},
+        )
+        resp = client.patch(
+            f'/api/tasks/{tid}/owner',
+            headers=_auth(USER_A),
+            json={'title': 'nope'},
+        )
+        assert resp.status_code == 409
+        assert resp.get_json()['error'] == 'task_archived'
+
+    def test_reward_increase_succeeds_when_balance_sufficient(self, client):
+        tid = _create_owned_task()  # funds 10 USDT + commission
+        wallet.credit_units(USER_A, 50 * USDT_SCALE)
+        resp = client.patch(
+            f'/api/tasks/{tid}/owner',
+            headers=_auth(USER_A),
+            json={'reward': 30},
+        )
+        assert resp.status_code == 200
+        after = db.get_task(tid)
+        assert after['reward'] == 30
+        assert after['reward_units'] == 30 * USDT_SCALE
+
+    def test_update_failure_rolls_back_whole_transaction(self, client, monkeypatch):
+        """db.update_task() writes on the transaction connection and then
+        raises -> db.transaction() rolls the change back; the task row is
+        left exactly as it was (no partial commit)."""
+        tid = _create_owned_task()
+        before = db.get_task(tid)
+        real_update_task = db.update_task
+
+        def _write_then_raise(*args, **kwargs):
+            ok = real_update_task(*args, **kwargs)
+            assert ok is True
+            raise RuntimeError('simulated write failure')
+
+        monkeypatch.setattr(db, 'update_task', _write_then_raise)
+        resp = client.patch(
+            f'/api/tasks/{tid}/owner',
+            headers=_auth(USER_A),
+            json={'title': 'changed then failed'},
+        )
+        assert resp.status_code == 500
+        after = db.get_task(tid)
+        assert after['title'] == before['title']
+        assert after['reward'] == before['reward']
+
+    def test_db_update_task_without_conn_keeps_working(self, client):
+        """db.update_task() without a caller connection keeps its own
+        connection/commit behaviour (used by bot.py, admin_control.py and
+        the existing test suite)."""
+        tid = _create_owned_task()
+        assert db.update_task(tid, description='محدثة بدون conn') is True
+        assert db.get_task(tid)['description'] == 'محدثة بدون conn'
+        assert db.update_task(tid, active=False) is True
+        assert db.get_task(tid)['active'] is False
+        assert db.update_task(tid, reward=7) is True
+        assert db.get_task(tid)['reward'] == 7
+        assert db.get_task(tid)['reward_units'] == 7 * USDT_SCALE
+
 from test_task_routes import _Members, USER_A, USER_B, CHANNELS, Channel, CHANNEL_SLUG, CHANNEL_ID, CHANNEL_USERNAME, _TEST_BOT_TOKEN, _make_init_data
 import os
 
