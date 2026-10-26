@@ -311,48 +311,52 @@ class TestCatalog:
         assert tasks[task_id].get("is_owner") is not True, \
             f"expected is_owner not True for non-owner, got {tasks[task_id].get('is_owner')!r}"
 
-    def test_creator_see_is_owner_when_creator_differs_from_funder(self, client):
-        """is_owner is TRUE when user_id matches task_data.approver.telegram_user_id,
-        even when funding_advertiser_id differs from approver_id (Task 32 scenario)."""
+    def test_funder_is_owner_when_reviewer_differs_from_funder(self, client):
+        """is_owner is TRUE for the funder (task_funding.advertiser_id)
+        even when approver_id differs — the approver in task_data is the
+        manual REVIEWER, never ownership (Task 32 scenario, corrected)."""
         wallet.credit_units(USER_A, 100 * USDT_SCALE)
         wallet.credit_units(USER_B, 100 * USDT_SCALE)
         spec = TaskSpec(
-            title="مهمة مملوكة — منشأ مختلف",
-            description="وصف المهمة مع مموّل مختلف",
+            title="مهمة مملوكة — مراجع مختلف",
+            description="وصف المهمة مع مراجع مختلف",
             provider="instagram",
             action="follow",
             target={},
             verification=VERIFICATION_MANUAL,
             reward=10,
-            approver_id=USER_A,  # creator is USER_A
+            approver_id=USER_A,  # USER_A is the task's REVIEWER only
             reward_units=10 * USDT_SCALE,
         )
         task_id = create_task_from_spec(spec, funding_advertiser_id=USER_B)
+        # Owner of record (the funder USER_B) sees is_owner: true
+        response = client.get("/api/tasks", headers=_auth(USER_B))
+        assert response.status_code == 200
+        tasks = {t["id"]: t for t in response.get_json()["tasks"]}
+        assert task_id in tasks, f"task {task_id} missing from catalog"
+        assert tasks[task_id]["is_owner"] is True, \
+            f"expected is_owner=True for funder, got {tasks[task_id].get('is_owner')!r}"
+        # The reviewer (approver USER_A) is NOT the owner
         response = client.get("/api/tasks", headers=_auth(USER_A))
         assert response.status_code == 200
         tasks = {t["id"]: t for t in response.get_json()["tasks"]}
         assert task_id in tasks, f"task {task_id} missing from catalog"
-        assert tasks[task_id]["is_owner"] is True,             f"expected is_owner=True for creator, got {tasks[task_id].get('is_owner')!r}"
-        response = client.get("/api/tasks", headers=_auth(USER_B))
-        assert response.status_code == 200
-        tasks = {t["id"]: t for t in response.get_json()["tasks"]}
-        assert task_id in tasks, f"task {task_id} missing from catalog"
-        assert tasks[task_id].get("is_owner") is not True,             f"expected is_owner not True for funder, got {tasks[task_id].get('is_owner')!r}"
+        assert tasks[task_id].get("is_owner") is not True, \
+            f"reviewer must not see is_owner=True, got {tasks[task_id].get('is_owner')!r}"
 
-
-    def test_funder_no_is_owner_when_creator_differs_from_funder(self, client):
-        """Funder of a task where creator ≠ funder does NOT see is_owner=True."""
+    def test_funder_sees_is_owner_when_reviewer_differs_from_funder(self, client):
+        """Funder of a task where reviewer ≠ funder sees is_owner=True."""
         wallet.credit_units(USER_A, 100 * USDT_SCALE)
         wallet.credit_units(USER_B, 100 * USDT_SCALE)
         spec = TaskSpec(
-            title="مهمة مملوكة — منشأ مختلف",
-            description="وصف المهمة مع مموّل مختلف",
+            title="مهمة مملوكة — مراجع مختلف",
+            description="وصف المهمة مع مراجع مختلف",
             provider="instagram",
             action="follow",
             target={},
             verification=VERIFICATION_MANUAL,
             reward=10,
-            approver_id=USER_A,  # creator is USER_A
+            approver_id=USER_A,  # USER_A is the task's REVIEWER only
             reward_units=10 * USDT_SCALE,
         )
         task_id = create_task_from_spec(spec, funding_advertiser_id=USER_B)
@@ -360,64 +364,89 @@ class TestCatalog:
         assert response.status_code == 200
         tasks = {t["id"]: t for t in response.get_json()["tasks"]}
         assert task_id in tasks, f"task {task_id} missing from catalog"
-        assert tasks[task_id].get("is_owner") is not True,             f"expected is_owner not True for funder when creator≠funder, got {tasks[task_id].get('is_owner')!r}"
+        assert tasks[task_id].get("is_owner") is True, \
+            f"expected is_owner True for funder, got {tasks[task_id].get('is_owner')!r}"
 
-    def test_funder_can_pause_resume_archive_when_creator_differs_from_funder(self, client):
-        """Funder cannot pause/resume/archive when creator ≠ funder (creator-only ownership)."""
+    def test_funder_manages_when_reviewer_differs_from_funder(self, client):
+        """Funder (owner of record) can pause/resume/archive; the
+        reviewer (approver) is refused — reviewing a task never grants
+        owner controls."""
         wallet.credit_units(USER_A, 100 * USDT_SCALE)
         wallet.credit_units(USER_B, 100 * USDT_SCALE)
         spec = TaskSpec(
-            title="مهمة مملوكة — منشأ مختلف",
-            description="وصف المهمة مع مموّل مختلف",
+            title="مهمة مملوكة — مراجع مختلف",
+            description="وصف المهمة مع مراجع مختلف",
             provider="instagram",
             action="follow",
             target={},
             verification=VERIFICATION_MANUAL,
             reward=10,
-            approver_id=USER_A,  # creator is USER_A
+            approver_id=USER_A,  # USER_A is the task's REVIEWER only
             reward_units=10 * USDT_SCALE,
         )
         task_id = create_task_from_spec(spec, funding_advertiser_id=USER_B)
-        # Funder cannot pause — creator-only ownership
-        response = client.post(f"/api/tasks/{task_id}/pause", headers=_auth(USER_B))
-        assert response.status_code == 403, f"funder should NOT be able to pause when creator≠funder, got {response.status_code}"
-        # Funder cannot resume
-        response = client.post(f"/api/tasks/{task_id}/resume", headers=_auth(USER_B))
-        assert response.status_code == 403, f"funder should NOT be able to resume when creator≠funder, got {response.status_code}"
-        # Funder cannot archive
-        response = client.post(
+        # Reviewer is refused every owner action
+        for op, body in (("pause", None), ("resume", None),
+                         ("archive", {"confirm": True})):
+            call = client.post(
+                f"/api/tasks/{task_id}/{op}",
+                headers=_auth(USER_A),
+                json=body,
+            )
+            assert call.status_code == 403, \
+                f"reviewer should get 403 on {op}, got {call.status_code}"
+        # Funder (owner) controls the lifecycle
+        r = client.post(f"/api/tasks/{task_id}/pause", headers=_auth(USER_B))
+        assert r.status_code == 200, r.status_code
+        assert r.get_json()["paused"] is True
+        r = client.post(f"/api/tasks/{task_id}/resume", headers=_auth(USER_B))
+        assert r.status_code == 200, r.status_code
+        assert r.get_json()["paused"] is False
+        r = client.post(
             f"/api/tasks/{task_id}/archive",
             headers=_auth(USER_B),
             json={"confirm": True},
         )
-        assert response.status_code == 403, f"funder should NOT be able to archive when creator≠funder, got {response.status_code}"
+        assert r.status_code == 200, r.status_code
+        assert r.get_json()["archived"] is True
 
-    def test_funder_cannot_update_when_creator_differs_from_funder(self, client):
-        """Funder cannot update a task when creator ≠ funder (stricter check for updates)."""
+    def test_funder_can_update_when_reviewer_differs_from_funder(self, client):
+        """Funder (owner of record) can edit; the reviewer cannot."""
         wallet.credit_units(USER_A, 100 * USDT_SCALE)
         wallet.credit_units(USER_B, 100 * USDT_SCALE)
         spec = TaskSpec(
-            title="مهمة مملوكة — منشأ مختلف",
-            description="وصف المهمة مع مموّل مختلف",
+            title="مهمة مملوكة — مراجع مختلف",
+            description="وصف المهمة مع مراجع مختلف",
             provider="instagram",
             action="follow",
             target={},
             verification=VERIFICATION_MANUAL,
             reward=10,
-            approver_id=USER_A,  # creator is USER_A
+            approver_id=USER_A,  # USER_A is the task's REVIEWER only
             reward_units=10 * USDT_SCALE,
         )
         task_id = create_task_from_spec(spec, funding_advertiser_id=USER_B)
-        # Funder tries to update — should be 403 (via PATCH on /owner)
+        # Reviewer tries to update — refused
+        response = client.patch(
+            f"/api/tasks/{task_id}/owner",
+            headers=_auth(USER_A),
+            json={"new_title": "Updated by reviewer"},
+        )
+        assert response.status_code == 403, \
+            f"reviewer should not be able to update, got {response.status_code}"
+        # Funder updates successfully
         response = client.patch(
             f"/api/tasks/{task_id}/owner",
             headers=_auth(USER_B),
             json={"new_title": "Updated by funder"},
         )
-        assert response.status_code == 403,             f"funder should not be able to update when creator≠funder, got {response.status_code}"
+        assert response.status_code == 200, \
+            f"funder should be able to update, got {response.status_code}"
+        assert db.get_task(task_id)["title"] == "Updated by funder"
 
-    def test_creator_can_pause_resume_archive_when_identity_valid(self, client):
-        """Creator can update when task_data.approver.telegram_user_id is valid."""
+    def test_reviewer_not_owner_when_identity_valid(self, client):
+        """task_data.approver is the REVIEWER, not the owner — a funded
+        task is owned by task_funding.advertiser_id."""
         wallet.credit_units(USER_A, 100 * USDT_SCALE)
         wallet.credit_units(USER_B, 100 * USDT_SCALE)
         spec = TaskSpec(
@@ -428,17 +457,27 @@ class TestCatalog:
             target={},
             verification=VERIFICATION_MANUAL,
             reward=10,
-            approver_id=USER_A,  # creator is USER_A, telegram_user_id=USER_A
+            approver_id=USER_A,  # USER_A is the manual REVIEWER
             reward_units=10 * USDT_SCALE,
         )
         task_id = create_task_from_spec(spec, funding_advertiser_id=USER_B)
-        # Creator can update
+        # Reviewer cannot update
         response = client.patch(
             f"/api/tasks/{task_id}/owner",
             headers=_auth(USER_A),
-            json={"new_title": "Updated by creator"},
+            json={"new_title": "Updated by reviewer"},
         )
-        assert response.status_code == 200, f"creator should be able to update, got {response.status_code}"
+        assert response.status_code == 403, \
+            f"reviewer should not be able to update, got {response.status_code}"
+        # Funder (owner of record) can update
+        response = client.patch(
+            f"/api/tasks/{task_id}/owner",
+            headers=_auth(USER_B),
+            json={"new_title": "Updated by owner"},
+        )
+        assert response.status_code == 200, \
+            f"owner should be able to update, got {response.status_code}"
+        assert db.get_task(task_id)["title"] == "Updated by owner"
 
     def test_missing_or_malformed_task_data_fallback(self, client):
         """When task_data is missing or malformed, fallback to advertiser_id-based check."""

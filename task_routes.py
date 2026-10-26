@@ -616,6 +616,18 @@ def list_tasks():
                 continue
             status = row["status"] if row is not None else _STATUS_AVAILABLE
             task_row = db.get_task(summary.id)
+            # Owner of record = task_funding.advertiser_id — the
+            # authenticated funder/creator (the requesting user for
+            # Mini App approvals, the admin actor for wizard / /addtask
+            # paths).  task_data.approver is the manual REVIEWER and is
+            # consulted ONLY for legacy tasks carrying no funding row —
+            # a reviewing admin is never granted ownership of a task
+            # they merely published.
+            owner_id = advertisers.get(summary.id)
+            if owner_id is None:
+                owner_id = _task_creator_id_from_task_data(
+                    task_row.get("task_data") if task_row else None
+                )
             entry = {
                 "id": summary.id,
                 "title": summary.title,
@@ -626,7 +638,7 @@ def list_tasks():
                 "status": status,
                 "paused": bool(task_row["paused"]) if task_row else False,
                 "archived_at": task_row["archived_at"] if task_row else None,
-                "is_owner": _get_task_creator_user_id(summary.id, user_id) == user_id,
+                "is_owner": owner_id is not None and owner_id == user_id,
             }
             join_url = _safe_join_url(summary.id, summary.type)
             if join_url:
@@ -1449,10 +1461,13 @@ _MSG_UNARCHIVE_OK = "تم إعادة المهمة إلى القائمة النش
 
 
 def _task_creator_id_from_task_data(task_data) -> int | None:
-    """Parse ``task_data.approver.telegram_user_id`` (the task creator).
+    """Parse ``task_data.approver.telegram_user_id`` (the task's manual
+    REVIEWER, stored at creation time).
 
     Returns None when the blob is missing, malformed, or carries no valid
-    integer creator identity.
+    integer reviewer identity.  This is NOT ownership: for tasks funded
+    through the creation service the owner of record lives in
+    ``task_funding.advertiser_id`` (see :func:`_task_owner_user_id`).
     """
     if not task_data:
         return None
@@ -1467,14 +1482,20 @@ def _task_creator_id_from_task_data(task_data) -> int | None:
     return None
 
 
-def _get_task_creator_user_id(task_id: int, user_id: int) -> int | None:
-    """Get the Telegram user ID of the task creator from task_data.approver.
+def _task_owner_user_id(task_id: int) -> int | None:
+    """Owner of record for one task — the identity authorized to manage it.
 
-    This is the server-side validated identity of who created the task,
-    independent of who funded it (advertiser_id in task_funding).
-
-    Returns None if task_data is missing or malformed.
+    ``task_funding.advertiser_id`` is authoritative: it is the
+    AUTHENTICATED funder/creator of the task (the requesting user for
+    Mini App «إضافة مهمة» approvals — ``task_request_admin`` funds from
+    ``claimed.user_id`` — and the admin actor for the wizard /
+    ``/addtask`` paths).  ``task_data.approver`` stores the manual
+    submission REVIEWER, which is NOT ownership; it is consulted only as
+    a fallback for legacy tasks that carry no funding row.
     """
+    advertiser_id = db.get_task_advertiser(task_id)
+    if advertiser_id is not None:
+        return advertiser_id
     task = db.get_task(task_id)
     if task is None:
         return None
@@ -1521,39 +1542,23 @@ def _funding_cost_units_from_conn(conn, task_id: int):
 def _task_owner_only(task_id: int, user_id: int):
     """Return (task_row, None) on success, or (None, error_response).
 
-    Ownership is decided by task_data.approver.telegram_user_id — the
-    Telegram user ID of the task creator, as validated at task creation
-    time. This is the trusted source of who owns the task, independent
-    of who funded it (advertiser_id in task_funding).
+    Ownership of record is ``task_funding.advertiser_id`` — the
+    authenticated funder/creator of the task (the requesting user for
+    Mini App «إضافة مهمة» approvals, the admin actor for the wizard /
+    /addtask paths).  ``task_data.approver`` stores the manual
+    submission REVIEWER and grants control ONLY as a backward-compatible
+    fallback for legacy tasks that carry no funding row.
 
-    A client-supplied user_id is never trusted; the creator identity
-    is read from the server-side stored task_data.
-
-    When the creator identity IS present, it is authoritative: the
-    caller is either the creator (allowed) or someone else (403) — the
-    funder/advertiser of a task is never granted control over a task
-    whose creator is a different user.
-
-    Falls back to advertiser_id-based check only if the creator identity
-    cannot be determined (missing/malformed task_data), ensuring backwards
-    compatibility with legacy tasks where approver_id == advertiser_id.
+    A client-supplied user_id is never trusted; the owner identity is
+    read from the server-side records (funding table first, task_data
+    only when no funding row exists).
     """
     task = db.get_task(task_id)
     if task is None:
         return None, _error("task_not_found", _MSG_TASK_NOT_FOUND, 404)
 
-    # Check creator ownership first — authoritative when resolvable.
-    creator_user_id = _get_task_creator_user_id(task_id, user_id)
-    if creator_user_id is not None:
-        if creator_user_id != user_id:
-            return None, _error("not_owner", _MSG_OWNER_NOT_FOUND, 403)
-        return task, None
-
-    # Fall back to funder-based check (advertiser_id) ONLY when the
-    # creator identity is missing/malformed, so funded tasks where
-    # creator == funder keep working without modifying task_funding.
-    advertiser_id = db.get_task_advertiser(task_id)
-    if advertiser_id is None or advertiser_id != user_id:
+    owner_id = _task_owner_user_id(task_id)
+    if owner_id is None or owner_id != user_id:
         return None, _error("not_owner", _MSG_OWNER_NOT_FOUND, 403)
     return task, None
 
@@ -1641,13 +1646,17 @@ def update_owned_task(task_id: int):
             if fresh["archived_at"] is not None:
                 return _error("task_archived", "لا يمكن تعديل مهمة مؤرشفة", 409)
 
-            creator_id = _task_creator_user_id_from_conn(conn, task_id)
-            if creator_id is not None:
-                if creator_id != user_id:
+            # Ownership of record = task_funding.advertiser_id (the
+            # authenticated funder/creator); task_data.approver is the
+            # manual REVIEWER and counts only for legacy tasks without a
+            # funding row.
+            advertiser_id = _task_advertiser_id_from_conn(conn, task_id)
+            if advertiser_id is not None:
+                if advertiser_id != user_id:
                     return _error("not_owner", _MSG_OWNER_NOT_FOUND, 403)
             else:
-                advertiser_id = _task_advertiser_id_from_conn(conn, task_id)
-                if advertiser_id is None or advertiser_id != user_id:
+                creator_id = _task_creator_user_id_from_conn(conn, task_id)
+                if creator_id is None or creator_id != user_id:
                     return _error("not_owner", _MSG_OWNER_NOT_FOUND, 403)
 
             # Financial guard on fresh values from the SAME snapshot:

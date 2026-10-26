@@ -9,6 +9,7 @@ import wallet
 from wallet import USDT_SCALE
 from test_task_routes import _auth, _create_owned_task, USER_A, USER_B
 from task_creation import TaskSpec, create_task_from_spec
+from task_taxonomy import VERIFICATION_MANUAL
 
 
 OWNER_SEED = 1000 * USDT_SCALE
@@ -352,6 +353,101 @@ class TestOwnerTaskManagement:
         assert db.update_task(tid, reward=7) is True
         assert db.get_task(tid)['reward'] == 7
         assert db.get_task(tid)['reward_units'] == 7 * USDT_SCALE
+
+
+class TestApproverIsReviewerNotOwner:
+    """REG RESSION — the exact production misassignment: a task published
+    from a user's «إضافة مهمة» proposal stores the APPROVING ADMIN in
+    task_data.approver while ``task_funding.advertiser_id`` is the
+    REQUESTING USER (``task_request_admin._approve`` funds from
+    ``claimed.user_id``).  Ownership (and the owner UI buttons) must
+    follow the funder of record — the admin reviewer must NOT be treated
+    as the task owner.
+    """
+
+    ADMIN_ID = 6175354851      # the platform's configured admin (reviewer)
+
+    @staticmethod
+    def _create_user_published_task() -> int:
+        """Mirror of ``task_request_admin._approve``: approver = admin,
+        funding = the requesting user (USER_A)."""
+        wallet.credit_units(USER_A, 100 * USDT_SCALE)
+        spec = TaskSpec(
+            title="مهمة مستخدم تم اعتمادها",
+            description="تخضع لمراجعة الأدمن إداريًا",
+            provider="instagram",
+            action="follow",
+            target={},
+            verification=VERIFICATION_MANUAL,
+            reward=1,
+            approver_id=TestApproverIsReviewerNotOwner.ADMIN_ID,
+            reward_units=1 * USDT_SCALE,
+        )
+        return create_task_from_spec(spec, funding_advertiser_id=USER_A)
+
+    def test_real_owner_sees_button_admin_reviewer_does_not(self, client):
+        task_id = self._create_user_published_task()
+        # The requesting user (owner of record) sees is_owner True
+        owner_view = client.get('/api/tasks', headers=_auth(USER_A))
+        assert owner_view.status_code == 200
+        owner_tasks = {t['id']: t for t in owner_view.get_json()['tasks']}
+        assert owner_tasks[task_id]['is_owner'] is True
+        # The reviewing admin sees is_owner NOT true — no owner buttons
+        admin_view = client.get('/api/tasks', headers=_auth(self.ADMIN_ID))
+        assert admin_view.status_code == 200
+        admin_tasks = {t['id']: t for t in admin_view.get_json()['tasks']}
+        assert admin_tasks[task_id].get('is_owner') is not True
+
+    def test_only_real_owner_can_edit(self, client):
+        task_id = self._create_user_published_task()
+        # Admin reviewer is refused server-side
+        resp = client.patch(
+            f'/api/tasks/{task_id}/owner',
+            headers=_auth(self.ADMIN_ID),
+            json={'title': 'تعديل من الأدمن'},
+        )
+        assert resp.status_code == 403
+        assert resp.get_json()['error'] == 'not_owner'
+        # The requesting user (owner of record) edits successfully
+        resp = client.patch(
+            f'/api/tasks/{task_id}/owner',
+            headers=_auth(USER_A),
+            json={'title': 'تعديل من المالك الحقيقي'},
+        )
+        assert resp.status_code == 200
+        assert db.get_task(task_id)['title'] == 'تعديل من المالك الحقيقي'
+        # A third, unrelated user is also refused
+        resp = client.patch(
+            f'/api/tasks/{task_id}/owner',
+            headers=_auth(USER_B),
+            json={'title': 'تعديل من طرف ثالث'},
+        )
+        assert resp.status_code == 403
+
+    def test_admin_reviewer_cannot_manage_lifecycle(self, client):
+        task_id = self._create_user_published_task()
+        for op, body in (('pause', None), ('resume', None),
+                         ('archive', {'confirm': True})):
+            resp = client.post(
+                f'/api/tasks/{task_id}/{op}',
+                headers=_auth(self.ADMIN_ID),
+                json=body,
+            )
+            assert resp.status_code == 403, \
+                f'admin reviewer should be refused on {op}, got {resp.status_code}'
+
+    def test_state_never_leaks_between_accounts(self, client):
+        """One GET per identity always reflects that identity's OWN
+        ownership — no shared cache/global leaks the owner flag."""
+        task_id = self._create_user_published_task()
+        views = {}
+        for uid in (USER_A, self.ADMIN_ID, USER_B):
+            r = client.get('/api/tasks', headers=_auth(uid))
+            tasks = {t['id']: t for t in r.get_json()['tasks']}
+            views[uid] = tasks[task_id].get('is_owner')
+        assert views[USER_A] is True
+        assert views[self.ADMIN_ID] is not True
+        assert views[USER_B] is not True
 
 from test_task_routes import _Members, USER_A, USER_B, CHANNELS, Channel, CHANNEL_SLUG, CHANNEL_ID, CHANNEL_USERNAME, _TEST_BOT_TOKEN, _make_init_data
 import os
