@@ -260,7 +260,18 @@ def _create_error(exc: Exception):
         # ever used, so the request simply cannot be created yet.
         return _error("rate_unavailable", _MSG_RATE_UNAVAILABLE, 503)
     if isinstance(exc, platform_settings.SettingNotFoundError):
-        return _error("withdrawal_settings_missing", _MSG_SETTINGS_MISSING, 503)
+        # A required admin-configured withdrawal setting was never set:
+        # fail closed (never invent a default).  The user-facing Arabic
+        # message stays generic — the machine-readable `missing_keys`
+        # names make the gap actionable for the admin without exposing
+        # any secret or value.
+        extra = {}
+        if getattr(exc, "key", None) is not None:
+            extra["missing_keys"] = [exc.key]
+        return _error(
+            "withdrawal_settings_missing", _MSG_SETTINGS_MISSING, 503,
+            **extra,
+        )
     if isinstance(exc, withdrawal_rules.CooldownError):
         retry = getattr(exc, "retry_after_seconds", None)
         extra = {}

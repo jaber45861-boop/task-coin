@@ -184,7 +184,20 @@ class SettingValidationError(PlatformSettingError):
 
 
 class SettingNotFoundError(PlatformSettingError):
-    """A required setting has never been configured."""
+    """A required setting has never been configured.
+
+    Carries the exact ``key`` so the HTTP edge can report WHICH
+    setting the admin must configure (actionable, non-secret) while the
+    user-facing message stays generic.
+    """
+
+    def __init__(self, key: object = None, message: str | None = None):
+        self.key = key
+        if message is None:
+            message = (
+                f"required setting {key!r} has never been configured"
+            )
+        super().__init__(message)
 
 
 class SettingPermissionError(PlatformSettingError):
@@ -366,7 +379,10 @@ def get_required_setting(
     value = get_setting(key, conn=conn, db_path=db_path)
     if value is None:
         raise SettingNotFoundError(
-            f"❌ الإعداد {spec.key} غير مهيأ بعد — يجب تحديد قيمته أولًا."
+            key=spec.key,
+            message=(
+                f"❌ الإعداد {spec.key} غير مهيأ بعد — يجب تحديد قيمته أولًا."
+            ),
         )
     return value
 
