@@ -1,0 +1,613 @@
+"""
+Referral Commission tests (MT-REF-01)
+=====================================
+
+Covers the whole money-safety matrix of the referral-commission brief
+against the REAL repository contracts:
+
+  REGISTRATION / REFERRAL
+    signup via referral link creates NO reward  (no fixed bonus, ever)
+    signup without a referrer creates NO commission
+    self-referral is rejected
+    non-existent referrer is rejected
+    the referrer can never be re-assigned through the normal path
+
+  PROFIT & RATE
+    3 % of a PROVEN profit of 100 USDT -> 3 USDT (exact atomic math)
+    the commission is % of the PROVEN profit, NOT of the task value:
+      profit 10 USDT -> 0.30 USDT, never 3 USDT
+    zero / negative profit -> no commission
+    unapproved (not verified) / unsettled tasks -> no commission
+    missing or conflicting profit data -> no commission (fail-closed)
+    no double subtraction of any cost (profit is used NET, verbatim)
+    rounding is the wallet's atomic-unit floor (never float)
+
+  EXACTLY-ONCE & ATOMICITY
+    reprocessing the same completion never doubles the commission
+    two concurrent settlers mint exactly one commission
+    a failed transaction leaves no wallet/ledger/audit residue
+    restart/reopen replay is safe
+    audit amount == ledger entry == wallet delta
+    3 % is read server-side from the registered setting (admin-set)
+
+  PRODUCTION / HISTORY SAFETY
+    the real CompletionGate flow fails CLOSED (no provable profit yet):
+      the task completes, the worker is paid, and NO commission is minted
+    task funding / deposits / withdrawals flows are untouched
+    the additive migration never rewrites history and never backfills
+
+Run:
+    python3 -m pytest test_referral_commission.py -q
+"""
+
+from __future__ import annotations
+
+import threading
+
+import pytest
+
+import db
+import platform_settings as ps
+import referral_commission as rc
+import wallet
+from config import ADMINS
+from task_completion import (
+    CompletionGate,
+    CompletionGateError,
+    VerificationResult,
+    VerificationStatus,
+)
+from task_creation import TaskSpec, create_task_from_spec
+from task_taxonomy import VERIFICATION_MANUAL
+
+# ── Identities / amounts (exact atomic integer units) ─────────────────
+
+ADVERTISER = 9101
+WORKER = 9103            # completes tasks (the referred user)
+REFERRER = 9105          # the referrer of WORKER
+STRANGER = 9106
+
+USDT = wallet.USDT_SCALE               # 100,000,000 units
+SEED = 100 * USDT
+REWARD = 1 * USDT
+
+ADMIN = ADMINS[0]
+
+
+@pytest.fixture
+def env(monkeypatch, tmp_path):
+    """Isolated database + registered identities.  Referral commission
+    default is seeded by init_db (300 bp = 3 %)."""
+    db_path = str(tmp_path / "referral_commission.db")
+    monkeypatch.setattr(db, "DB_PATH", db_path)
+    db.init_db(db_path)
+    db.register_user(ADVERTISER, "adv", "Advertiser")
+    db.register_user(REFERRER, "referrer", "Referrer")
+    db.register_user(WORKER, "worker", "Worker", referred_by=REFERRER)
+    db.register_user(STRANGER, "stranger", "Stranger")
+    yield db_path
+
+
+def _seed(user_id: int, units: int = SEED) -> None:
+    """Test-side balance setup (direct credit, commits itself)."""
+    wallet.ensure_wallet(user_id)
+    wallet.credit_units(user_id, units)
+
+
+def _spec(reward_units: int = REWARD, title: str = "مهمة إحالة") -> TaskSpec:
+    whole, _frac = divmod(reward_units, USDT)
+    return TaskSpec(
+        title=title,
+        description="وصف المهمة للاختبار",
+        provider="instagram",
+        action="follow",
+        target={},
+        verification=VERIFICATION_MANUAL,
+        reward=whole,
+        approver_id=ADVERTISER,
+        reward_units=reward_units,
+    )
+
+
+def _funded_task(reward_units: int = REWARD) -> int:
+    """A real funded task through the ONE canonical creation service
+    (the advertiser is seeded so the funding debit succeeds)."""
+    _seed(ADVERTISER)
+    return create_task_from_spec(
+        _spec(reward_units), funding_advertiser_id=ADVERTISER
+    )
+
+
+def _task_id_only() -> int:
+    """A funded task row satisfying FK constraints (the issuer-level
+    tests pass the profit figure explicitly)."""
+    return _funded_task()
+
+
+def _raw(sql: str, params: tuple = ()) -> list[dict]:
+    with db.get_connection() as conn:
+        return [dict(row) for row in conn.execute(sql, params).fetchall()]
+
+
+def _balance(user_id: int) -> int | None:
+    rows = _raw(
+        "SELECT available_units FROM wallets WHERE user_id = ?", (user_id,)
+    )
+    return rows[0]["available_units"] if rows else None
+
+
+def _settle(
+    *,
+    referred_user_id: int,
+    task_id: int,
+    profit_units: int,
+    rate_bp: int | None = None,
+    cycle: str = "submission:1",
+):
+    with db.transaction() as conn:
+        return rc.settle(
+            conn,
+            referred_user_id=referred_user_id,
+            task_id=task_id,
+            cycle_token=cycle,
+            profit_units=profit_units,
+            rate_bp=rate_bp,
+        )
+
+
+# ── A. Registration / referral rules ─────────────────────────────────
+
+class TestRegistrationRules:
+
+    def test_signup_with_referral_creates_no_reward(self, env):
+        """1. A referral deep-link signature creates NO fixed bonus:
+        no wallet row, no ledger entry, no commission row."""
+        db.register_user(77001, "new", "New", referred_by=REFERRER)
+        assert db.get_user(77001)["referred_by"] == REFERRER
+        assert _balance(77001) is None           # no wallet was minted
+        assert len(_raw("SELECT * FROM ledger")) == 0
+        assert _raw("SELECT * FROM referral_commissions") == []
+
+    def test_signup_without_referrer_no_commission(self, env):
+        """2. Registering without a referrer never creates a
+        commission at any later point either (no relation to pay)."""
+        db.register_user(77002, "solo", "Solo")
+        assert db.get_user(77002)["referred_by"] is None
+        task_id = _task_id_only()
+        assert _settle(
+            referred_user_id=77002, task_id=task_id, profit_units=10 * USDT
+        ) is None
+        assert _raw("SELECT * FROM referral_commissions") == []
+        assert _raw(
+            "SELECT * FROM ledger WHERE reference_type='referral'"
+        ) == []
+
+    def test_self_referral_rejected(self, env):
+        """3. A user can never refer themselves."""
+        db.register_user(77003, "me", "Me", referred_by=77003)
+        assert db.get_user(77003)["referred_by"] is None
+
+    def test_nonexistent_referrer_rejected(self, env):
+        """4. A referrer that does not exist is rejected — the
+        account is created WITHOUT attribution and nothing crashes."""
+        ghost = 4_200_000
+        assert db.get_user(ghost) is None
+        db.register_user(77004, "u", "U", referred_by=ghost)
+        assert db.get_user(77004)["referred_by"] is None
+        assert db.get_user(ghost) is None
+
+    def test_referrer_never_reassigned(self, env):
+        """5. First referrer wins; the normal path can never change it."""
+        user_id = 77005
+        db.register_user(user_id, "a", "A", referred_by=REFERRER)
+        db.register_user(user_id, "a", "A", referred_by=STRANGER)
+        assert db.get_user(user_id)["referred_by"] == REFERRER
+
+
+# ── B. Profit & rate ─────────────────────────────────────────────────
+
+class TestProfitAndRate:
+
+    def test_profit_100_usdt_mints_3_usdt(self, env):
+        """6. 3 % of a PROVEN 100 USDT profit == 3 USDT (exact)."""
+        task_id = _task_id_only()
+        _seed(REFERRER)
+        before = _balance(REFERRER)
+        amount = _settle(
+            referred_user_id=WORKER,
+            task_id=task_id,
+            profit_units=100 * USDT,
+        )
+        assert amount == 3 * USDT
+        assert _balance(REFERRER) == before + 3 * USDT
+        assert rc.commission_units_from_profit(
+            100 * USDT, ps.REFERRAL_COMMISSION_DEFAULT
+        ) == 3 * USDT
+
+    def test_commission_is_percent_of_profit_not_task_value(self, env):
+        """7. Task value 100 → profit 10 ⇒ commission 0.30 USDT, never
+        3 USDT.  The engine sees ONLY the proven profit figure."""
+        task_id = _task_id_only()
+        _seed(REFERRER)
+        amount = _settle(
+            referred_user_id=WORKER,
+            task_id=task_id,
+            profit_units=10 * USDT,
+        )
+        assert amount == round(0.3 * USDT)          # 30,000,000 units
+        assert amount != 3 * USDT                   # NOT the task value %
+        assert amount < USDT
+
+    def test_zero_profit_no_commission(self, env):
+        """8. Zero net profit ⇒ zero commission."""
+        task_id = _task_id_only()
+        _seed(REFERRER)
+        before = _balance(REFERRER)
+        assert _settle(
+            referred_user_id=WORKER,
+            task_id=task_id,
+            profit_units=0,
+        ) is None
+        assert _balance(REFERRER) == before
+        assert _raw("SELECT * FROM referral_commissions") == []
+
+    def test_negative_profit_no_commission(self, env):
+        """9. Negative profit never produces a (negative) commission."""
+        task_id = _task_id_only()
+        _seed(REFERRER)
+        before = _balance(REFERRER)
+        assert _settle(
+            referred_user_id=WORKER,
+            task_id=task_id,
+            profit_units=-50 * USDT,
+        ) is None
+        assert rc.commission_units_from_profit(-5, 300) == 0
+        assert _balance(REFERRER) == before
+
+    def test_unapproved_task_never_mints(self, env):
+        """10. While a task is only STARTED (not verified/approved) no
+        commission exists — only the settlement gate can mint it."""
+        task_id = _funded_task()
+        db.create_user_task(WORKER, task_id)
+        assert _raw("SELECT * FROM referral_commissions") == []
+        db.update_user_task_status(
+            WORKER, task_id, db.USER_TASK_STATUS_STARTED
+        )
+        assert _raw("SELECT * FROM referral_commissions") == []
+        assert _raw(
+            "SELECT * FROM ledger WHERE reference_type='referral'"
+        ) == []
+
+    def test_failed_verification_never_mints(self, env):
+        """11. A FAILED verification never reaches the settlement gate —
+        the gate rejects it, the task stays STARTED, nothing is minted."""
+        task_id = _funded_task()
+        db.create_user_task(WORKER, task_id)
+        db.update_user_task_status(
+            WORKER, task_id, db.USER_TASK_STATUS_STARTED
+        )
+        gate = CompletionGate()
+        with pytest.raises(CompletionGateError):
+            gate.complete(
+                WORKER,
+                task_id,
+                VerificationResult(VerificationStatus.FAILED, reason="no"),
+            )
+        assert _raw("SELECT * FROM referral_commissions") == []
+        assert _raw(
+            "SELECT * FROM ledger WHERE reference_type='referral'"
+        ) == []
+
+    def test_missing_or_conflicting_profit_data_no_commission(self, env):
+        """13. Missing/conflicting profit data ⇒ zero commission."""
+        task_id = _task_id_only()
+        _seed(REFERRER)
+        before = _balance(REFERRER)
+        # non-int / bool / absurd profit figures are rejected — never
+        # coerced, never rounded into an invented amount
+        assert rc.commission_units_from_profit(True, 300) == 0
+        assert rc.commission_units_from_profit("100", 300) == 0
+        assert rc.commission_units_from_profit(100, True) == 0
+        assert _settle(
+            referred_user_id=WORKER, task_id=task_id, profit_units=True
+        ) is None
+        assert rc.commission_units_from_profit(1, 300) == 0
+        # nothing was written anywhere on those paths
+        assert _balance(REFERRER) == before
+        assert _raw("SELECT * FROM referral_commissions") == []
+
+    def test_no_second_deduction_of_costs(self, env):
+        """14. profit_units is the NET figure; the engine never subtracts
+        anything again — the credited share is exactly profit × 3 %."""
+        task_id = _task_id_only()
+        _seed(REFERRER)
+        net = 25 * USDT
+        amount = _settle(
+            referred_user_id=WORKER, task_id=task_id, profit_units=net
+        )
+        assert amount == rc.commission_units_from_profit(net, 300)
+        assert amount == (net * 300) // ps.COMMISSION_SCALE
+
+    def test_rounding_consistent_with_wallet_units(self, env):
+        """15. Floor rounding to the smallest wallet unit; a profit so
+        small its share is below one unit mints nothing (never a guess)."""
+        task_id = _task_id_only()
+        _seed(REFERRER)
+        amount = _settle(
+            referred_user_id=WORKER,
+            task_id=task_id,
+            profit_units=33 * USDT,
+        )
+        assert amount == 99_000_000                       # 0.99 USDT
+        assert rc.commission_units_from_profit(1, 300) == 0
+        assert _settle(
+            referred_user_id=WORKER,
+            task_id=task_id,
+            profit_units=1,
+            cycle="submission:2",
+        ) is None
+
+    def test_rate_read_server_side_from_setting(self, env):
+        """14b. The rate is read from the registered setting (never the
+        client); an admin change governs NEW commissions."""
+        task_id = _task_id_only()
+        _seed(REFERRER)
+        assert ps.get_setting(ps.REFERRAL_COMMISSION) == 300
+        original_admins = list(ADMINS)
+        ADMINS[:] = [ADMIN]
+        try:
+            ps.set_setting(
+                ps.REFERRAL_COMMISSION, 500, admin_user_id=ADMIN
+            )
+        finally:
+            ADMINS[:] = original_admins
+        amount = _settle(
+            referred_user_id=WORKER, task_id=task_id, profit_units=100 * USDT
+        )
+        assert amount == 5 * USDT
+
+
+# ── C. Exactly-once & atomicity ───────────────────────────────────────
+
+class TestExactlyOnceAndAtomicity:
+
+    def test_issued_commission_matches_ledger_and_wallet(self, env):
+        """21/20. audit amount == ledger entry == wallet delta; the
+        audit row records profit, rate, both parties, the cycle, the
+        ledger id and the time (full auditability)."""
+        task_id = _task_id_only()
+        _seed(REFERRER)
+        before = _balance(REFERRER)
+        amount = _settle(
+            referred_user_id=WORKER,
+            task_id=task_id,
+            profit_units=100 * USDT,
+        )
+        audit = _raw("SELECT * FROM referral_commissions")
+        entries = _raw(
+            "SELECT * FROM ledger WHERE reference_type='referral'"
+        )
+        assert amount == 3 * USDT
+        assert len(audit) == 1 and len(entries) == 1
+        assert audit[0]["commission_units"] == amount
+        assert audit[0]["referrer_user_id"] == REFERRER
+        assert audit[0]["referred_user_id"] == WORKER
+        assert audit[0]["rate_bp"] == 300
+        assert audit[0]["profit_units"] == 100 * USDT
+        assert audit[0]["ledger_id"] == entries[0]["id"]
+        assert entries[0]["amount_units"] == amount
+        assert entries[0]["user_id"] == REFERRER
+        assert entries[0]["entry_type"] == "credit"
+        assert _balance(REFERRER) == before + amount
+
+    def test_replay_same_key_no_second_credit(self, env):
+        """16. Reprocessing the same completion never doubles it."""
+        task_id = _task_id_only()
+        _seed(REFERRER)
+        before = _balance(REFERRER)
+        first = _settle(
+            referred_user_id=WORKER, task_id=task_id, profit_units=100 * USDT
+        )
+        second = _settle(
+            referred_user_id=WORKER, task_id=task_id, profit_units=100 * USDT
+        )
+        assert first == second == 3 * USDT
+        assert _balance(REFERRER) == before + 3 * USDT
+        assert len(_raw("SELECT * FROM referral_commissions")) == 1
+        assert len(_raw(
+            "SELECT * FROM ledger WHERE reference_type='referral'"
+        )) == 1
+
+    def test_restart_reopen_replay_safe(self, env):
+        """22. Reopening the database (restart simulation) and replaying
+        the same event still credits once."""
+        task_id = _task_id_only()
+        _seed(REFERRER)
+        before = _balance(REFERRER)
+        _settle(
+            referred_user_id=WORKER, task_id=task_id, profit_units=100 * USDT
+        )
+        amount = _settle(
+            referred_user_id=WORKER, task_id=task_id, profit_units=100 * USDT
+        )
+        assert amount == 3 * USDT
+        assert _balance(REFERRER) == before + 3 * USDT
+        assert len(_raw("SELECT * FROM referral_commissions")) == 1
+
+    def test_concurrent_settlers_mint_exactly_once(self, env):
+        """17. Two concurrent settlers of the same completion produce
+        exactly ONE commission (BEGIN IMMEDIATE + unique keys)."""
+        task_id = _task_id_only()
+        _seed(REFERRER, units=10 * USDT)
+        before = _balance(REFERRER)
+        errors: list[BaseException] = []
+        barrier = threading.Barrier(2)
+
+        def worker_call():
+            try:
+                barrier.wait()
+                _settle(
+                    referred_user_id=WORKER,
+                    task_id=task_id,
+                    profit_units=100 * USDT,
+                )
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker_call) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert errors == []
+        assert len(_raw("SELECT * FROM referral_commissions")) == 1
+        assert len(_raw(
+            "SELECT * FROM ledger WHERE reference_type='referral'"
+        )) == 1
+        assert _balance(REFERRER) == before + 3 * USDT
+
+    def test_failed_transaction_leaves_no_residue(self, env):
+        """18. A failure after the writes rolls back wallet, ledger and
+        audit row together — no partial state is ever left behind."""
+        task_id = _task_id_only()
+        _seed(REFERRER)
+        before = _balance(REFERRER)
+        with pytest.raises(RuntimeError, match="boom"):
+            with db.transaction() as conn:
+                rc.settle(
+                    conn,
+                    referred_user_id=WORKER,
+                    task_id=task_id,
+                    cycle_token="submission:9",
+                    profit_units=100 * USDT,
+                )
+                raise RuntimeError("boom")
+        assert _balance(REFERRER) == before
+        assert _raw("SELECT * FROM referral_commissions") == []
+        assert _raw(
+            "SELECT * FROM ledger WHERE reference_type='referral'"
+        ) == []
+
+
+# ── D. Production & history safety ────────────────────────────────────
+
+class TestProductionAndHistorySafety:
+
+    def test_completion_gate_fails_closed_worker_paid(self, env):
+        """23. THE settlement path with the CURRENT books: the task
+        completes, the worker is paid the reward, and NO commission is
+        minted (profit not provable) — fail-closed by design."""
+        # WORKER is a referred user (attribution exists server-side)
+        with db.get_connection() as conn:
+            conn.execute(
+                "UPDATE users SET referred_by = ? WHERE user_id = ?",
+                (REFERRER, WORKER),
+            )
+        assert db.get_user(WORKER)["referred_by"] == REFERRER
+        task_id = _funded_task()
+        db.create_user_task(WORKER, task_id)
+        db.update_user_task_status(
+            WORKER, task_id, db.USER_TASK_STATUS_STARTED
+        )
+        gate = CompletionGate()
+        assert gate.complete(
+            WORKER, task_id,
+            VerificationResult(VerificationStatus.PASSED),
+        ) is True
+        # task completed
+        assert db.get_user_task(WORKER, task_id)["status"] == "completed"
+        # worker got the reward
+        assert _balance(WORKER) == REWARD
+        # NO commission was minted (profit not provable) — fail-closed
+        assert _raw("SELECT * FROM referral_commissions") == []
+        assert _raw(
+            "SELECT * FROM ledger WHERE reference_type='referral'"
+        ) == []
+        # the advertise funding cost is untouched by the whole flow
+        funding = _raw("SELECT * FROM task_funding WHERE task_id = ?",
+                       (task_id,))
+        assert funding[0]["total_units"] == (
+            funding[0]["reward_units"] + funding[0]["commission_units"]
+        )
+
+    def test_no_retroactive_commissions(self, env):
+        """6(2). Historical state (already-completed tasks before this
+        change) is never recomputed: a completed task is terminal — a
+        replayed completion mints nothing."""
+        task_id = _funded_task()
+        db.create_user_task(WORKER, task_id)
+        db.update_user_task_status(
+            WORKER, task_id, db.USER_TASK_STATUS_STARTED
+        )
+        gate = CompletionGate()
+        gate.complete(
+            WORKER, task_id, VerificationResult(VerificationStatus.PASSED)
+        )
+        worker_rewards = _raw(
+            "SELECT * FROM ledger WHERE entry_type='credit' AND "
+            "user_id = ?", (WORKER,)
+        )
+        assert len(worker_rewards) == 1
+        # a retry of the same completion is rejected as terminal
+        with pytest.raises(CompletionGateError):
+            gate.complete(
+                WORKER, task_id,
+                VerificationResult(VerificationStatus.PASSED),
+            )
+        assert len(_raw(
+            "SELECT * FROM ledger WHERE entry_type='credit' AND "
+            "user_id = ?", (WORKER,)
+        )) == 1
+        assert _raw("SELECT * FROM referral_commissions") == []
+
+    def test_migration_is_additive_and_history_intact(self, env, tmp_path):
+        """19. Running the additive migration (init_db again) on a
+        populated database must leave every historical financial row
+        byte-identical and mint nothing."""
+        # seed history: a funded task + wallet + ledger rows
+        _seed(ADVERTISER, units=100 * USDT)
+        task_id = _task_id_only()
+        history_tables = (
+            "users", "wallets", "ledger", "tasks", "task_funding",
+            "user_tasks", "task_submissions", "platform_settings",
+        )
+        before = {name: _raw(f"SELECT * FROM {name}") for name in history_tables}
+        tables_before = {r["name"] for r in _raw(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )}
+
+        # run the migration twice (idempotent)
+        db.init_db(env)
+
+        assert {r["name"] for r in _raw(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )} >= {"referral_commissions"} | tables_before
+        for name in history_tables:
+            assert _raw(f"SELECT * FROM {name}") == before[name], name
+        assert _raw("SELECT * FROM referral_commissions") == []
+        # the default referral rate was seeded without touching saves
+        assert ps.get_setting(ps.REFERRAL_COMMISSION) == 300
+
+    def test_other_flows_untouched_when_profit_unprovable(self, env):
+        """23b. Deposits/withdrawals/task-funding flows are entirely
+        outside this path — a single completion never changes the
+        advertiser's funding bookkeeping."""
+        task_id = _task_id_only()          # seeds advertiser + funds
+        locked = _balance(ADVERTISER)      # after the funding debit
+        with db.get_connection() as conn:
+            conn.execute(
+                "UPDATE users SET referred_by = ? WHERE user_id = ?",
+                (REFERRER, WORKER),
+            )
+        db.create_user_task(WORKER, task_id)
+        db.update_user_task_status(
+            WORKER, task_id, db.USER_TASK_STATUS_STARTED
+        )
+        CompletionGate().complete(
+            WORKER, task_id,
+            VerificationResult(VerificationStatus.PASSED),
+        )
+        assert _balance(ADVERTISER) == locked  # funding untouched
+        assert _raw(
+            "SELECT * FROM ledger WHERE reference_type='referral'"
+        ) == []

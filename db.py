@@ -1068,6 +1068,56 @@ def init_db(db_path: str | None = None) -> None:
             ON ledger (user_id, id DESC)
         """)
 
+        # ── Referral commissions (MT-REF-01) ───────────────────────
+        # Additive migration only (idempotent CREATE IF NOT EXISTS — an
+        # existing database gains the table on the next init_db(); no
+        # existing table, row, balance or ledger entry is touched or
+        # rewritten, and nothing is ever backfilled: commissions are
+        # minted EXCLUSIVELY for completion cycles that settle after
+        # deployment, keyed to a verified platform net profit).
+        #
+        # One row per issued referral commission.  The audit fields
+        # record the money facts at issuance time: the PROVEN profit
+        # the commission is 3%-of, the applied basis points, and the
+        # exact credited units.  No secret, no client payload, no
+        # floats.  ``ledger_id`` links the matching append-only ledger
+        # entry (reference_type = 'referral') so the audit row and the
+        # ledger can never disagree.
+        #
+        # Duplicate protection is layered:
+        #   * UNIQUE (referred_user_id, task_id, cycle_token) — one
+        #     commission per completion cycle of a referred user,
+        #   * UNIQUE idempotency_key — the exact key used for the
+        #     ledger entry's own idempotency_key / reference_id, so a
+        #     replayed completion resolves to the same row instead of
+        #     a second credit.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS referral_commissions (
+                commission_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                referred_user_id INTEGER NOT NULL,
+                referrer_user_id INTEGER NOT NULL,
+                task_id INTEGER NOT NULL,
+                cycle_token TEXT NOT NULL,
+                profit_units INTEGER NOT NULL
+                    CHECK (profit_units >= 0),
+                rate_bp INTEGER NOT NULL
+                    CHECK (rate_bp >= 0 AND rate_bp <= 10000),
+                commission_units INTEGER NOT NULL
+                    CHECK (commission_units >= 0),
+                idempotency_key TEXT NOT NULL UNIQUE,
+                ledger_id INTEGER,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (referred_user_id) REFERENCES users(user_id),
+                FOREIGN KEY (referrer_user_id) REFERENCES users(user_id),
+                FOREIGN KEY (task_id) REFERENCES tasks(id),
+                UNIQUE (referred_user_id, task_id, cycle_token)
+            )
+        """)
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_referral_commissions_referrer
+            ON referral_commissions (referrer_user_id, commission_id DESC)
+        """)
+
         # Withdrawal requests: amounts in integer minor units, rates pinned
         # as canonical TEXT decimal strings (never REAL).  rate_usdt_egp may
         # be NULL for Vodafone Cash exactly as the existing withdrawal rules
@@ -2613,6 +2663,11 @@ def register_user(user_id: int, username: str | None, first_name: str | None, re
     Rules:
     - First referrer wins (no changes after initial registration)
     - Self-referral is blocked
+    - A referrer that cannot be verified to exist (server-side read
+      inside the INSERT transaction) is REJECTED — the new account is
+      created with no attribution and the rejection is logged.  This
+      makes an unknown deep-link payload harmless instead of crashing
+      /start with a foreign-key IntegrityError (PRAGMA foreign_keys=ON).
     - Duplicate registrations are idempotent
     """
     # Check if user already exists
@@ -2626,6 +2681,20 @@ def register_user(user_id: int, username: str | None, first_name: str | None, re
 
     with get_connection() as conn:
         try:
+            # Server-side referrer existence proof, inside the same
+            # transaction: only a REAL verified account may be a
+            # referrer.  Missing/non-int → rejected (no attribution).
+            if referred_by is not None and not isinstance(referred_by, int):
+                referred_by = None
+            if referred_by is not None and conn.execute(
+                "SELECT 1 FROM users WHERE user_id = ?", (referred_by,)
+            ).fetchone() is None:
+                logger.warning(
+                    "Referral rejected: referrer %d does not exist "
+                    "(user %d registered without attribution)",
+                    referred_by, user_id,
+                )
+                referred_by = None
             conn.execute(
                 "INSERT INTO users (user_id, username, first_name, referred_by) VALUES (?, ?, ?, ?)",
                 (user_id, username, first_name, referred_by)

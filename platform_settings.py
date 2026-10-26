@@ -37,6 +37,9 @@ Audited defaults (MT-ADMIN-15 audit of the current contract):
 
 * ``advertiser_commission`` → ``COMMISSION_DEFAULT`` = 3000 bp (30 %),
   the currently agreed initial value.
+* ``referral_commission`` (MT-REF-01) → ``REFERRAL_COMMISSION_DEFAULT``
+  = 300 bp (3 %) — the referrer's share of the platform's PROVEN
+  eligible net profit, read only at the settlement event, server-side.
 * ``minimum_withdrawal_units`` / ``withdrawal_fee_units`` →
   registered but **unseeded**.  The only
   pre-existing constants are ``withdrawal_rules.MIN_WITHDRAW_EGP``
@@ -102,6 +105,11 @@ USDT_DECIMALS = wallet.USDT_DECIMALS             # 8
 COMMISSION_SCALE = 10_000
 COMMISSION_DEFAULT = 3_000                       # 30 % (agreed initial value)
 
+# MT-REF-01 referral commission rate — the SAFE agreed default is 3 %
+# (300 basis points).  The registry seeds it on init_db (INSERT OR
+# IGNORE) so an admin-saved value is never overwritten.
+REFERRAL_COMMISSION_DEFAULT = 300                # 3 %
+
 
 # Mirrors db._SQLITE_INT64_MAX — the signed SQLite INTEGER bound a stored
 # value must fit (value stays INTEGER, never REAL).  Copied rather than
@@ -114,6 +122,7 @@ _SQLITE_INT64_MAX = 9_223_372_036_854_775_807
 MINIMUM_WITHDRAWAL_UNITS = "minimum_withdrawal_units"
 WITHDRAWAL_FEE_UNITS = "withdrawal_fee_units"
 ADVERTISER_COMMISSION = "advertiser_commission"
+REFERRAL_COMMISSION = "referral_commission"
 
 KIND_USDT_UNITS = "usdt_units"
 KIND_BASIS_POINTS = "basis_points"
@@ -153,6 +162,24 @@ SETTINGS: dict[str, SettingSpec] = {
         maximum=COMMISSION_SCALE,
         default=COMMISSION_DEFAULT,
         description="عمولة المعلن بالنقطة العشرية (10000 = 100%)",
+    ),
+    # MT-REF-01 referral commission: the referrer's share of the
+    # platform's PROVEN eligible net profit — NOT of the task value,
+    # NOT of the advertiser fee.  Kind is basis points exactly like
+    # the advertiser commission (10 000 bp = 100 %); the SAFE agreed
+    # default is 3 % (300 bp).  The value is always read at the
+    # settlement event from the server side; nothing client-supplied
+    # ever sets or influences it.
+    REFERRAL_COMMISSION: SettingSpec(
+        key=REFERRAL_COMMISSION,
+        kind=KIND_BASIS_POINTS,
+        minimum=0,
+        maximum=COMMISSION_SCALE,
+        default=REFERRAL_COMMISSION_DEFAULT,
+        description=(
+            "عمولة الإحالة بالنقطة العشرية من صافي ربح المنصة المثبت "
+            "(10000 = 100%)"
+        ),
     ),
 }
 

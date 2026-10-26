@@ -1,7 +1,7 @@
 """MT-ADMIN-39 — Admin Settings Management (focused tests).
 
 Covers the brief's required matrix against the REAL repository
-contracts (the three registered ``platform_settings`` keys — the
+contracts (the four registered ``platform_settings`` keys — the
 registry test pins the key set — written ONLY through the existing
 admin-only ``set_setting`` contract):
 
@@ -15,7 +15,7 @@ admin-only ``set_setting`` contract):
    6 → test_06   text input re-checks authorization (silent refusal)
    7 → test_07   authorization happens before settings reads
  C. RENDERING (8-12)
-   8 → test_08   all three registered settings shown
+   8 → test_08   all four registered settings shown
    9 → test_09   missing value renders "غير مضبوط"
   10 → test_10   no invented defaults for unset keys
   11 → test_11   rate is never duplicated as a setting
@@ -125,17 +125,21 @@ from test_withdrawal_service import ADMIN_ID
 STRANGER = 999_999
 
 # The REAL registered keys — pinned by
-# test_platform_settings.test_registered_keys_are_exactly_the_required_three.
+# test_platform_settings.test_registered_keys_are_exactly_the_required_four.
 # (``minimum_deposit_units`` was removed from the global registry:
-# the deposit minimum is per payment method/asset.)
+# the deposit minimum is per payment method/asset.  MT-REF-01 added
+# ``referral_commission`` — the referrer's share of the platform's
+# PROVEN net profit — to the SAME registered set.)
 KEYS = (
     "minimum_withdrawal_units",
     "withdrawal_fee_units",
     "advertiser_commission",
+    "referral_commission",
 )
 MIN_WITHDRAWAL = "minimum_withdrawal_units"
 FEE = "withdrawal_fee_units"
 COMMISSION = "advertiser_commission"
+REFERRAL = "referral_commission"
 
 # Keys the brief's (non-existent) names would have had — they must
 # NEVER parse, render or write.
@@ -1278,8 +1282,8 @@ class TestSettingsRegression(SettingsTestBase):
         self.assertIn(SETTINGS_PANEL_HEADER, text)
         self.assertNotIn("Traceback", text)
         self.assertNotIn("db exploded", text)
-        # every registered row degraded safely (3 keys)
-        self.assertEqual(text.count("غير متاح"), 3)
+        # every registered row degraded safely (4 keys incl. referral)
+        self.assertEqual(text.count("غير متاح"), 4)
 
 
 if __name__ == "__main__":
