@@ -428,10 +428,10 @@ class TestNoReviewerExposure:
         assert "user_tasks" not in content
         # The ONE serialized payload is the owner edit PATCH (scoped to
         # the caller's own funded task and re-authorized server-side);
-        # no other JSON body exists on this page.
-        assert content.count(
-            "JSON.stringify({ title, description, reward })"
-        ) == 1
+        # the strings appear exactly twice: in the fetch body and in the
+        # local success fallback merge — nowhere else.
+        assert content.count("reward_units: rewardUnits") == 2
+        assert content.count("max_executions: maxExecutions") == 2
         assert content.count("JSON.stringify") == 1
 
 

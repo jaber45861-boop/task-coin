@@ -159,7 +159,7 @@ class TestApiReturnsIsOwner:
         assert set(entry.keys()) <= {
             "id", "title", "description", "type", "reward",
             "reward_units", "status", "awaiting_decision", "is_owner",
-            "paused", "archived_at",
+            "paused", "archived_at", "max_executions",
         }
 
 

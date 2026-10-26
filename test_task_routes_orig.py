@@ -264,7 +264,7 @@ class TestCatalog:
         assert set(task.keys()) <= {
             "id", "title", "description", "type", "reward",
             "reward_units", "status", "join_url", "is_owner",
-            "paused", "archived_at",
+            "paused", "archived_at", "max_executions",
         }
         raw = response.get_data(as_text=True)
         assert "task_data" not in raw

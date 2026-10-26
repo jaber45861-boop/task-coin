@@ -170,7 +170,14 @@ setTimeout(() => {
                 SCENARIO.task.description
             );
             out.dialogHasReward = overlay._inner.includes(
-                'value="' + SCENARIO.task.reward + '"'
+                'value="' + (function () {
+                    const u = SCENARIO.task.reward_units != null
+                        ? SCENARIO.task.reward_units
+                        : SCENARIO.task.reward * 100000000;
+                    const s = 100000000;
+                    return Math.floor(u / s) + '.' +
+                        String(u % s).padStart(8, '0');
+                })() + '"'
             );
             const title = overlay.querySelector('[data-testid="taskedit-title"]');
             const desc = overlay.querySelector('[data-testid="taskedit-desc"]');

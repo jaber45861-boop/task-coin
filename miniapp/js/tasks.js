@@ -801,6 +801,71 @@ const Tasks = (() => {
     }
 
 
+    /* ── Exact USDT decimal ↔ atomic-units helpers ───────────────
+     * The project stores money as INTEGER atomic units (1 USDT =
+     * 100,000,000 units).  The reward editor must therefore convert a
+     * decimal TEXT the user typed into exact integer units — never via
+     * JS number coercion of a decimal string (0.5 → 0 or 1.25 → 1
+     * destroys the value).
+     */
+
+    function _usdtScale() {
+        if (typeof WalletData !== 'undefined' && WalletData.USDT_UNITS_PER_USDT) {
+            return Number(WalletData.USDT_UNITS_PER_USDT);
+        }
+        return 100000000;   // project USDT atomic-units scale mirror
+    }
+
+    function _usdtDecimals() {
+        if (typeof WalletData !== 'undefined' && WalletData.USDT_DECIMALS) {
+            return Number(WalletData.USDT_DECIMALS);
+        }
+        return 8;
+    }
+
+    /** Current task reward in exact atomic units (0 fallback). */
+    function _rewardUnits(task) {
+        const units = task.reward_units;
+        if (units !== null && units !== undefined && Number.isSafeInteger(
+            Number(units)
+        )) {
+            return Number(units);
+        }
+        return Number(task.reward) * _usdtScale();
+    }
+
+    /** Render atomic units as an exact USDT decimal string (8 dp). */
+    function _unitsToText(units) {
+        const scale = _usdtScale();
+        const whole = Math.floor(units / scale);
+        const frac = String(units % scale).padStart(_usdtDecimals(), '0');
+        return String(whole) + '.' + frac;
+    }
+
+    /**
+     * Parse a user-typed USDT decimal into exact integer units.
+     * Returns ``fallback`` for empty input ("keep current"), an int for
+     * a valid value, or ``null`` when the text is not a valid non-
+     * negative decimal with at most 8 fractional digits.
+     */
+    function _rewardUnitsFromText(raw, fallback) {
+        const text = String(raw == null ? '' : raw).trim();
+        if (text === '') {
+            return fallback;
+        }
+        if (!/^\d+(\.\d{1,8})?$/.test(text)) {
+            return null;
+        }
+        const parts = text.split('.');
+        const whole = parts[0];
+        const frac = (parts[1] || '').padEnd(_usdtDecimals(), '0');
+        const units = Number(whole) * _usdtScale() + Number(frac);
+        if (!Number.isSafeInteger(units) || units < 0) {
+            return null;
+        }
+        return units;
+    }
+
     function modifyTask(task, button) {
         if (busy) {
             return;
@@ -810,9 +875,16 @@ const Tasks = (() => {
         const overlay = document.createElement('div');
         overlay.className = 'taskreq-overlay';
         overlay.setAttribute('data-testid', 'taskedit-overlay');
-        const currentReward = typeof task.reward === 'number'
-            ? task.reward
-            : (parseInt(task.reward, 10) || 0);
+        // Reward is edited as an EXACT USDT decimal whose atomic-units
+        // value is what gets persisted — never whole USDT, never float.
+        const currentRewardUnits = _rewardUnits(task);
+        const currentRewardText = _unitsToText(currentRewardUnits);
+        // max_executions: empty = unlimited (legacy); otherwise a
+        // positive integer ceiling.
+        const currentMax = (task.max_executions !== null
+            && task.max_executions !== undefined)
+            ? String(task.max_executions)
+            : '';
         const currentTitle = _esc(task.title || '');
         const currentDescription = _esc(task.description || '');
 
@@ -836,10 +908,21 @@ const Tasks = (() => {
                               data-testid="taskedit-desc"
                               maxlength="1000">${currentDescription}</textarea>
                     <label class="taskedit-label" for="taskedit-reward">المكافأة (USDT)</label>
-                    <input type="number" id="taskedit-reward" class="taskedit-input"
-                           data-testid="taskedit-reward" min="0" step="1"
-                           value="${currentReward}">
-                    <p class="taskedit-hint">زيادة المكافأة تتطلب رصيداً كافياً في محفظتك.</p>
+                    <input type="text" id="taskedit-reward" class="taskedit-input"
+                           data-testid="taskedit-reward" inputmode="decimal"
+                           autocomplete="off" dir="ltr"
+                           value="${currentRewardText}">
+                    <p class="taskedit-hint">المكافأة تُحفظ بدقة تصل إلى 8 خانات عشرية.
+                        زيادة المكافأة تتطلب رصيداً كافياً في محفظتك.</p>
+                    <label class="taskedit-label" for="taskedit-maxexec">
+                        عدد مرات التنفيذ (الحد الأقصى)</label>
+                    <input type="text" id="taskedit-maxexec" class="taskedit-input"
+                           data-testid="taskedit-maxexec" inputmode="numeric"
+                           autocomplete="off" dir="ltr"
+                           placeholder="غير محدود (اتركه فارغاً)"
+                           value="${currentMax}">
+                    <p class="taskedit-hint">اختاري عدد مرات إنجاز المهمة كحد أقصى
+                        (1 إلى 1000000)، أو اتركه فارغاً لإبقائه غير محدود.</p>
                     <div class="taskedit-actions">
                         <button type="button" class="taskreq-submit"
                                 data-testid="taskedit-save">حفظ التعديلات</button>
@@ -883,9 +966,11 @@ const Tasks = (() => {
         const titleValue = (overlay.querySelector('[data-testid="taskedit-title"]') || {}).value;
         const descValue = (overlay.querySelector('[data-testid="taskedit-desc"]') || {}).value;
         const rewardValue = (overlay.querySelector('[data-testid="taskedit-reward"]') || {}).value;
+        const maxExecValue = (overlay.querySelector('[data-testid="taskedit-maxexec"]') || {}).value;
         const title = String(titleValue == null ? '' : titleValue).trim();
         const description = String(descValue == null ? '' : descValue).trim();
         const rewardRaw = String(rewardValue == null ? '' : rewardValue).trim();
+        const maxRaw = String(maxExecValue == null ? '' : maxExecValue).trim();
 
         if (!title) {
             showDialogError('عنوان المهمة لا يمكن أن يكون فارغاً');
@@ -896,11 +981,30 @@ const Tasks = (() => {
             return;
         }
 
-        let reward = rewardRaw === ''
-            ? (typeof task.reward === 'number' ? task.reward : (parseInt(task.reward, 10) || 0))
-            : parseInt(rewardRaw, 10);
-        if (Number.isNaN(reward) || reward < 0) {
-            showDialogError('المكافأة يجب أن تكون رقماً صحيحاً غير سالب');
+        // max_executions: empty = keep unlimited; else 1..1_000_000.
+        let maxExecutions = null;
+        if (maxRaw !== '') {
+            if (!/^\d+$/.test(maxRaw)) {
+                showDialogError('عدد مرات التنفيذ يجب أن يكون رقماً صحيحاً موجباً');
+                return;
+            }
+            maxExecutions = parseInt(maxRaw, 10);
+            if (!Number.isSafeInteger(maxExecutions)
+                || maxExecutions <= 0
+                || maxExecutions > 1000000) {
+                showDialogError('عدد مرات التنفيذ غير صالح (1 إلى 1000000)');
+                return;
+            }
+        }
+
+        // Reward: exact decimal → atomic units — never float/parseInt.
+        const rewardUnits = _rewardUnitsFromText(
+            rewardRaw, _rewardUnits(task)
+        );
+        if (rewardUnits === null) {
+            showDialogError(
+                'المكافأة يجب أن تكون رقماً عشرياً غير سالب بدقة تصل إلى 8 خانات'
+            );
             return;
         }
 
@@ -919,7 +1023,12 @@ const Tasks = (() => {
             const response = await fetch(`/api/tasks/${task.id}/owner`, {
                 method: 'PATCH',
                 headers: headers,
-                body: JSON.stringify({ title, description, reward })
+                body: JSON.stringify({
+                    title,
+                    description,
+                    reward_units: rewardUnits,
+                    max_executions: maxExecutions
+                })
             });
             data = await _parse(response);
             ok = response.ok && data && data.ok === true;
@@ -933,7 +1042,12 @@ const Tasks = (() => {
             _closeDialog(overlay);
             const updated = data && data.task
                 ? Object.assign({}, task, data.task)
-                : Object.assign({}, task, { title, description, reward });
+                : Object.assign({}, task, {
+                    title,
+                    description,
+                    reward_units: rewardUnits,
+                    max_executions: maxExecutions
+                });
             _replaceTask(updated);
             _showNotice(
                 (data && data.message) || ERROR_MESSAGES.task_modified_ok,

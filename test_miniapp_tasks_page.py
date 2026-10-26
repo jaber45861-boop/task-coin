@@ -197,12 +197,12 @@ class TestPageStates:
         # occurrences are read-only comparisons in the owner-edit
         # prefilling — never a write).
         assert re.search(r"task\.reward\s*=\s*(?!=)", content) is None
-        # The reward is serialized exactly ONCE — the owner-edit PATCH,
-        # which the server re-authorizes (ownership + balance) before
-        # persistence.  No other request body ever carries a reward.
-        assert content.count(
-            "JSON.stringify({ title, description, reward })"
-        ) == 1
+        # The reward is serialized exactly ONCE — the owner-edit PATCH
+        # as the exact atomic value, which the server re-authorizes
+        # (ownership + balance) before persistence.  The strings appear
+        # exactly twice: the fetch body and the local fallback merge.
+        assert content.count("reward_units: rewardUnits") == 2
+        assert content.count("max_executions: maxExecutions") == 2
 
 
 # ════════════════════════════════════════════════════════════════════

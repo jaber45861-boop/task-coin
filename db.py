@@ -70,6 +70,10 @@ DB_PATH = os.environ.get("TASKCOIN_DB_PATH", "task_coin.db")
 _SQLITE_INT64_MIN = -9_223_372_036_854_775_808
 _SQLITE_INT64_MAX = 9_223_372_036_854_775_807
 
+# Sentinel distinguishing "parameter not provided" from an explicit
+# None/0 (for parameters whose stored value may legitimately be NULL/0).
+_NO_VALUE = object()
+
 # How long a connection waits for a lock before SQLite raises SQLITE_BUSY.
 # Applied to every connection at the connection layer (no retry loops).
 BUSY_TIMEOUT_MS = 5000
@@ -2205,12 +2209,25 @@ def update_task(task_id: int, title: str | None = None, description: str | None 
                 db_path: str | None = None,
                 repeat_policy: str | None = None,
                 repeat_hours: int | None = None,
+                reward_units: object = _NO_VALUE,
+                max_executions: object = _NO_VALUE,
                 conn: sqlite3.Connection | None = None) -> bool:
     """Update a task. Returns True if the task existed and was updated.
 
     ``repeat_policy`` / ``repeat_hours`` are validated as a merged pair
     with the current row, so a partially-specified repeat change (e.g.
     switching to repeatable without hours) is rejected.
+
+    ``reward_units`` (when provided) is the EXACT atomic-USDT value and
+    is authoritative: it is stored as-is and the whole-USDT display
+    ``reward`` field is derived as ``reward_units // wallet.USDT_SCALE``.
+    The classic whole-USDT ``reward`` parameter (which recomputes
+    ``reward_units = reward * USDT_SCALE``) is preserved for callers
+    that only deal in whole USDT.
+
+    ``max_executions`` (when provided) writes the MT-TASK-28 execution
+    ceiling directly: a positive int, or None to clear it back to the
+    legacy "unlimited" behaviour.  Neither 0 nor negatives are accepted.
 
     Connection ownership: by default the helper opens (and commits) its
     own connection via ``get_connection()``.  When ``conn`` is supplied
@@ -2251,12 +2268,39 @@ def update_task(task_id: int, title: str | None = None, description: str | None 
             if isinstance(reward, int) and not isinstance(reward, bool)
             else None
         )
+    # MT-ADMIN-16/REWARD: the EXACT atomic value is authoritative when
+    # provided (sub-whole rewards are stored as integer units with a
+    # whole-USDT `reward` display field); it is written LAST so it always
+    # wins over any whole `reward` parameter in the same call.
+    if reward_units is not _NO_VALUE:
+        if (
+            isinstance(reward_units, bool)
+            or not isinstance(reward_units, int)
+            or reward_units < 0
+            or reward_units > _SQLITE_INT64_MAX
+        ):
+            raise ValueError(
+                "reward_units must be a non-negative integer "
+                "within the SQLite INTEGER range"
+            )
+        fields.append("reward = ?")
+        values.append(reward_units // wallet.USDT_SCALE)
+        fields.append("reward_units = ?")
+        values.append(reward_units)
     if active is not None:
         fields.append("active = ?")
         values.append(int(active))
     if paused is not None:
         fields.append("paused = ?")
         values.append(int(paused))
+    if max_executions is not _NO_VALUE:
+        # MT-TASK-28 ceiling: positive int or None (= unlimited /
+        # legacy).  0, negatives, floats and text are rejected at the
+        # same rule the creation surface uses.
+        fields.append("max_executions = ?")
+        values.append(
+            _validate_execution_limit(max_executions, "max_executions")
+        )
     if repeat_policy is not None or repeat_hours is not None:
         if conn is not None:
             current_row = conn.execute(

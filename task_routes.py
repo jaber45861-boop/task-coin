@@ -129,6 +129,7 @@ import task_request_notifications
 import wallet
 from urllib.parse import urlsplit
 
+import task_capacity
 import task_proof_storage
 import task_request_rate_limit
 import task_request_store
@@ -638,6 +639,9 @@ def list_tasks():
                 "status": status,
                 "paused": bool(task_row["paused"]) if task_row else False,
                 "archived_at": task_row["archived_at"] if task_row else None,
+                "max_executions": (
+                    task_row["max_executions"] if task_row else None
+                ),
                 "is_owner": owner_id is not None and owner_id == user_id,
             }
             join_url = _safe_join_url(summary.id, summary.type)
@@ -1604,12 +1608,16 @@ def update_owned_task(task_id: int):
     if not isinstance(body, dict):
         return _error("invalid_request", _MSG_INVALID_REQUEST, 400)
 
-    # Canonical field names are "title" / "description" / "reward";
-    # the "new_title" / "new_description" / "new_reward" aliases are
-    # accepted as well (same meaning, explicit "new" wording).
+    # Canonical field names are "title" / "description" / "reward" /
+    # "reward_units" / "max_executions"; the "new_*" aliases for title /
+    # description / reward / reward_units are accepted as well (same
+    # meaning, explicit "new" wording).
     new_title = body.get("title", body.get("new_title"))
     new_description = body.get("description", body.get("new_description"))
     new_reward = body.get("reward", body.get("new_reward"))
+    new_reward_units = body.get("reward_units", body.get("new_reward_units"))
+    max_executions_provided = "max_executions" in body
+    new_max_executions = body.get("max_executions")
 
     if new_title is not None and (not new_title or not new_title.strip()):
         return _error("invalid_payload", "العنوان لا يمكن أن يكون فارغاً", 400)
@@ -1618,12 +1626,57 @@ def update_owned_task(task_id: int):
     ):
         return _error("invalid_payload", "الوصف لا يمكن أن يكون فارغاً", 400)
     if new_reward is not None:
+        if isinstance(new_reward, bool):
+            return _error("invalid_payload", "المكافأة يجب أن تكون رقمًا صحيحًا", 400)
         try:
             new_reward = int(new_reward)
         except (TypeError, ValueError):
             return _error("invalid_payload", "المكافأة يجب أن تكون رقمًا صحيحًا", 400)
         if new_reward < 0:
             return _error("invalid_payload", "المكافأة لا يمكن أن تكون سالبة", 400)
+    if new_reward_units is not None:
+        # EXACT atomic-USDT value — authoritative when paired with a
+        # whole-USDT `reward`.  Never float, never rounded.
+        if isinstance(new_reward_units, bool):
+            return _error(
+                "invalid_payload",
+                "المكافأة يجب أن تكون رقمًا صحيحًا (بوحدات USDT الذرية)",
+                400,
+            )
+        try:
+            new_reward_units = int(new_reward_units)
+        except (TypeError, ValueError):
+            return _error(
+                "invalid_payload",
+                "المكافأة يجب أن تكون رقمًا صحيحًا (بوحدات USDT الذرية)",
+                400,
+            )
+        if (
+            isinstance(new_reward_units, bool)
+            or new_reward_units < 0
+            or new_reward_units > db._SQLITE_INT64_MAX
+        ):
+            return _error(
+                "invalid_payload",
+                "المكافأة لا يمكن أن تكون سالبة أو تتجاوز النطاق المسموح",
+                400,
+            )
+    if max_executions_provided:
+        if (
+            isinstance(new_max_executions, str)
+            and not new_max_executions.strip()
+        ):
+            new_max_executions = None
+        try:
+            new_max_executions = task_capacity.validate_max_executions(
+                new_max_executions
+            )
+        except ValueError as exc:
+            return _error(
+                "invalid_payload",
+                "عدد مرات التنفيذ غير صالح: " + str(exc),
+                400,
+            )
 
     # ── Authoritative, atomic check + update in ONE transaction ─────
     # The fresh existence / ownership / archive / balance checks and the
@@ -1638,7 +1691,8 @@ def update_owned_task(task_id: int):
         with db.transaction() as conn:
             fresh = conn.execute(
                 "SELECT id, reward, reward_units, commission_units, "
-                "archived_at, task_data FROM tasks WHERE id = ?",
+                "archived_at, task_data, max_executions "
+                "FROM tasks WHERE id = ?",
                 (task_id,),
             ).fetchone()
             if fresh is None:
@@ -1661,10 +1715,20 @@ def update_owned_task(task_id: int):
 
             # Financial guard on fresh values from the SAME snapshot:
             # increasing the reward requires sufficient available balance.
+            # The delta is computed in EXACT atomic units — never float.
+            current_units = (
+                int(fresh["reward_units"])
+                if fresh["reward_units"] is not None else 0
+            )
+            if new_reward_units is not None:
+                new_units = new_reward_units
+            elif new_reward is not None:
+                new_units = new_reward * wallet.USDT_SCALE
+            else:
+                new_units = None
             reward_increase_units = 0
-            if new_reward is not None and new_reward > int(fresh["reward"]):
-                delta_reward = new_reward - int(fresh["reward"])
-                delta_units = delta_reward * wallet.USDT_SCALE
+            if new_units is not None and new_units > current_units:
+                delta_units = new_units - current_units
                 total_cost_units = _funding_cost_units_from_conn(conn, task_id)
                 if total_cost_units is not None and fresh["reward_units"]:
                     original_reward_units = fresh["reward_units"]
@@ -1697,16 +1761,40 @@ def update_owned_task(task_id: int):
                         required_reward=float(needed),
                     )
 
-            ok = db.update_task(
-                task_id,
-                title=new_title.strip() if new_title is not None else None,
-                description=(
-                    new_description.strip()
-                    if new_description is not None else None
-                ),
-                reward=new_reward,
-                conn=conn,
-            )
+            # MT-TASK-28 capacity guard: lowering the ceiling below the
+            # slots already occupied would corrupt the task's state — it
+            # is refused instead.  Raising it never resets the count of
+            # already-completed executions.
+            if max_executions_provided:
+                claimed = task_capacity.claimed_capacity(
+                    task_id, connection=conn
+                )
+                if (
+                    new_max_executions is not None
+                    and new_max_executions < claimed
+                ):
+                    return _error(
+                        "max_executions_below_claimed",
+                        "لا يمكن تقليل عدد مرات التنفيذ إلى أقل من عدد "
+                        "التنفيذات المستخدمة بالفعل",
+                        409,
+                    )
+
+            update_kwargs: dict = {
+                "task_id": task_id,
+            }
+            if new_title is not None:
+                update_kwargs["title"] = new_title.strip()
+            if new_description is not None:
+                update_kwargs["description"] = new_description.strip()
+            if new_reward is not None:
+                update_kwargs["reward"] = new_reward
+            if new_reward_units is not None:
+                update_kwargs["reward_units"] = new_reward_units
+            if max_executions_provided:
+                update_kwargs["max_executions"] = new_max_executions
+            update_kwargs["conn"] = conn
+            ok = db.update_task(**update_kwargs)
             if not ok:
                 return _error("task_not_found", _MSG_TASK_NOT_FOUND, 404)
     except Exception:

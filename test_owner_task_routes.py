@@ -10,6 +10,7 @@ from wallet import USDT_SCALE
 from test_task_routes import _auth, _create_owned_task, USER_A, USER_B
 from task_creation import TaskSpec, create_task_from_spec
 from task_taxonomy import VERIFICATION_MANUAL
+import task_capacity
 
 
 OWNER_SEED = 1000 * USDT_SCALE
@@ -448,6 +449,237 @@ class TestApproverIsReviewerNotOwner:
         assert views[USER_A] is True
         assert views[self.ADMIN_ID] is not True
         assert views[USER_B] is not True
+
+
+class TestRewardEditPrecision:
+    """The reward MUST be stored and displayed in EXACT atomic USDT
+    units (1 USDT = 100,000,000).  A sub-whole reward (e.g. 0.5 USDT)
+    previously collapsed to 0.00000000 because the editor parsed the
+    whole-USDT display field with parseInt.  Now the API accepts the
+    exact ``reward_units`` and the frontend sends it."""
+
+    @staticmethod
+    def _create_owned_funded(units: int, wallet_seed: int = 5000) -> int:
+        wallet.credit_units(USER_A, wallet_seed * USDT_SCALE)
+        spec = TaskSpec(
+            title='مهمة مكافأة دقيقة',
+            description='وصف',
+            provider='instagram',
+            action='follow',
+            target={},
+            verification=VERIFICATION_MANUAL,
+            reward=units // USDT_SCALE,
+            approver_id=USER_A,
+            reward_units=units,
+        )
+        return create_task_from_spec(spec, funding_advertiser_id=USER_A)
+
+    def test_subwhole_reward_survives_noop_edit(self, client):
+        tid = self._create_owned_funded(50_000_000)   # 0.5 USDT
+        entry = client.get('/api/tasks', headers=_auth(USER_A)).get_json()
+        task = {t['id']: t for t in entry['tasks']}[tid]
+        assert task['reward'] == 0
+        assert task['reward_units'] == 50_000_000
+        # Saving the SAME value (frontend sends exact units) must not
+        # zero it — the exact regression from the report.
+        resp = client.patch(
+            f'/api/tasks/{tid}/owner', headers=_auth(USER_A),
+            json={'title': task['title'], 'description': task['description'],
+                  'reward_units': 50_000_000, 'max_executions': None},
+        )
+        assert resp.status_code == 200, resp.get_data(as_text=True)
+        after = db.get_task(tid)
+        assert after['reward_units'] == 50_000_000
+        assert after['reward'] == 0
+
+    def test_fractional_updates_are_exact_and_survive_reload(self, client):
+        tid = self._create_owned_funded(100_000_000)   # 1 USDT
+        # 1.25 USDT
+        resp = client.patch(
+            f'/api/tasks/{tid}/owner', headers=_auth(USER_A),
+            json={'reward_units': 125_000_000},
+        )
+        assert resp.status_code == 200
+        after = db.get_task(tid)
+        assert after['reward'] == 1
+        assert after['reward_units'] == 125_000_000
+        # 0.01 USDT (below one whole)
+        resp = client.patch(
+            f'/api/tasks/{tid}/owner', headers=_auth(USER_A),
+            json={'reward_units': 1_000_000},
+        )
+        assert resp.status_code == 200
+        after = db.get_task(tid)
+        assert after['reward'] == 0
+        assert after['reward_units'] == 1_000_000
+
+    def test_small_and_large_exact_values(self, client):
+        tid = self._create_owned_funded(1, wallet_seed=100_000)  # tiny
+        assert db.get_task(tid)['reward_units'] == 1
+        # large whole value (still far below the safe-int ceiling)
+        resp = client.patch(
+            f'/api/tasks/{tid}/owner', headers=_auth(USER_A),
+            json={'reward_units': 1_000_000_000_000},   # 10,000 USDT
+        )
+        assert resp.status_code == 200
+        after = db.get_task(tid)
+        assert after['reward'] == 10_000
+        assert after['reward_units'] == 1_000_000_000_000
+
+    def test_reward_visible_same_for_owner_and_other_users(self, client):
+        tid = self._create_owned_funded(150_000_000)   # 1.5 USDT
+        owner_view = {t['id']: t for t in client.get(
+            '/api/tasks', headers=_auth(USER_A)).get_json()['tasks']}
+        other_view = {t['id']: t for t in client.get(
+            '/api/tasks', headers=_auth(USER_B)).get_json()['tasks']}
+        assert owner_view[tid]['reward_units'] == 150_000_000
+        assert other_view[tid]['reward_units'] == 150_000_000
+        # Update by the owner is seen identically by everyone
+        client.patch(
+            f'/api/tasks/{tid}/owner', headers=_auth(USER_A),
+            json={'reward_units': 175_000_000},
+        )
+        both = [t['reward_units'] for t in client.get(
+            '/api/tasks', headers=_auth(USER_B)).get_json()['tasks']
+            if t['id'] == tid]
+        assert both == [175_000_000]
+
+    def test_invalid_reward_units_rejected(self, client):
+        tid = self._create_owned_funded(100_000_000)
+        for bad in ('-1', '1.5', 'abc', True, 10**19):
+            resp = client.patch(
+                f'/api/tasks/{tid}/owner', headers=_auth(USER_A),
+                json={'reward_units': bad},
+            )
+            assert resp.status_code == 400, (bad, resp.status_code)
+        assert db.get_task(tid)['reward_units'] == 100_000_000
+
+    def test_increase_requires_available_balance(self, client):
+        tid = self._create_owned_funded(1_000_000, wallet_seed=5)  # tiny
+        resp = client.patch(
+            f'/api/tasks/{tid}/owner', headers=_auth(USER_A),
+            json={'reward_units': 10_000_000_000_000},
+        )
+        assert resp.status_code == 400
+        assert resp.get_json()['error'] == 'balance_insufficient'
+        assert db.get_task(tid)['reward_units'] == 1_000_000
+
+
+
+class TestMaxExecutionsEdit:
+    """The task model already owns ``tasks.max_executions`` (MT-TASK-28,
+    NULL = unlimited).  The owner editor now sets it with server-side
+    validation and a claimed-capacity guard."""
+
+    @staticmethod
+    def _create_owned() -> int:
+        wallet.credit_units(USER_A, 500 * USDT_SCALE)
+        spec = TaskSpec(
+            title='مهمة عدد تنفيذات',
+            description='وصف',
+            provider='instagram',
+            action='follow',
+            target={},
+            verification=VERIFICATION_MANUAL,
+            reward=1,
+            approver_id=USER_A,
+            reward_units=1 * USDT_SCALE,
+        )
+        return create_task_from_spec(spec, funding_advertiser_id=USER_A)
+
+    def test_default_is_unlimited(self, client):
+        tid = self._create_owned()
+        entry = {t['id']: t for t in client.get(
+            '/api/tasks', headers=_auth(USER_A)).get_json()['tasks']}[tid]
+        assert entry.get('max_executions') is None
+
+    def test_set_clear_persists_across_reload(self, client):
+        tid = self._create_owned()
+        resp = client.patch(
+            f'/api/tasks/{tid}/owner', headers=_auth(USER_A),
+            json={'max_executions': 5},
+        )
+        assert resp.status_code == 200
+        assert db.get_task(tid)['max_executions'] == 5
+        # survives reload
+        entry = {t['id']: t for t in client.get(
+            '/api/tasks', headers=_auth(USER_A)).get_json()['tasks']}[tid]
+        assert entry.get('max_executions') == 5
+        # clear back to unlimited
+        for clear in (None, ''):
+            resp = client.patch(
+                f'/api/tasks/{tid}/owner', headers=_auth(USER_A),
+                json={'max_executions': clear},
+            )
+            assert resp.status_code == 200
+            assert db.get_task(tid)['max_executions'] is None
+
+    def test_invalid_values_rejected(self, client):
+        tid = self._create_owned()
+        for bad in (0, -3, 'abc', 1.5, True, 1_000_001):
+            resp = client.patch(
+                f'/api/tasks/{tid}/owner', headers=_auth(USER_A),
+                json={'max_executions': bad},
+            )
+            assert resp.status_code == 400, (bad, resp.status_code)
+        assert db.get_task(tid)['max_executions'] is None
+
+    def test_unauthorized_user_rejected(self, client):
+        tid = self._create_owned()
+        resp = client.patch(
+            f'/api/tasks/{tid}/owner', headers=_auth(USER_B),
+            json={'max_executions': 3},
+        )
+        assert resp.status_code == 403
+
+    def test_cannot_reduce_below_occupied_slots(self, client):
+        tid = self._create_owned()
+        # occupy two execution slots (started user_tasks, non-expired);
+        # register first so the FK is satisfied BEFORE the write tx
+        for uid in (USER_B, 910100):
+            db.register_user(uid, 'u', 'U')
+        with db.get_connection() as conn:
+            for uid in (USER_B, 910100):
+                conn.execute(
+                    'INSERT INTO user_tasks (user_id, task_id, status) '
+                    'VALUES (?, ?, ?)',
+                    (uid, tid, db.USER_TASK_STATUS_STARTED),
+                )
+        claimed = task_capacity.claimed_capacity(tid)
+        assert claimed == 2
+        resp = client.patch(
+            f'/api/tasks/{tid}/owner', headers=_auth(USER_A),
+            json={'max_executions': 1},
+        )
+        assert resp.status_code == 409
+        assert resp.get_json()['error'] == 'max_executions_below_claimed'
+        assert db.get_task(tid)['max_executions'] is None
+        # raising above the occupied count is fine and does NOT reset
+        # the occupied/completed count
+        resp = client.patch(
+            f'/api/tasks/{tid}/owner', headers=_auth(USER_A),
+            json={'max_executions': 3},
+        )
+        assert resp.status_code == 200
+        assert task_capacity.claimed_capacity(tid) == 2
+        assert db.get_task(tid)['max_executions'] == 3
+
+    def test_unlimited_when_clear_with_occupied_slots_is_allowed(self, client):
+        tid = self._create_owned()
+        db.register_user(USER_B, 'u', 'U')
+        with db.get_connection() as conn:
+            conn.execute(
+                'INSERT INTO user_tasks (user_id, task_id, status) '
+                'VALUES (?, ?, ?)',
+                (USER_B, tid, db.USER_TASK_STATUS_STARTED),
+            )
+        resp = client.patch(
+            f'/api/tasks/{tid}/owner', headers=_auth(USER_A),
+            json={'max_executions': None},
+        )
+        assert resp.status_code == 200
+        assert db.get_task(tid)['max_executions'] is None
+
 
 from test_task_routes import _Members, USER_A, USER_B, CHANNELS, Channel, CHANNEL_SLUG, CHANNEL_ID, CHANNEL_USERNAME, _TEST_BOT_TOKEN, _make_init_data
 import os
