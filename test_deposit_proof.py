@@ -1694,5 +1694,66 @@ class TestEdgeCases:
         assert len(_proof_rows(env, req.request_id)) == 1
 
 
+# ══════════════════════════════════════════════════════════════════
+# G. Unified back-to-dashboard navigation (MT-ADMIN-40)
+# ══════════════════════════════════════════════════════════════════
+# Pressing «↩️ الرجوع إلى قائمة إدارة النظام» after a decision must
+# re-open the MAIN admin system dashboard (read-only, shared render)
+# — and must never be reachable by non-admins or group chats.
+
+
+def _dashboard_buttons(markup: InlineKeyboardMarkup) -> list[str]:
+    return [
+        button.callback_data
+        for row in markup.inline_keyboard
+        for button in row
+    ]
+
+
+def test_settled_keyboard_keeps_list_and_adds_dashboard() -> None:
+    """The post-decision keyboard keeps the per-module list button AND
+    adds the unified back-to-main-dashboard button."""
+    markup = deposit_proof_admin.build_settled_keyboard()
+    flat = _dashboard_buttons(markup)
+    assert deposit_proof_admin.page_callback_data(1) in flat
+    assert deposit_proof_admin.menu_callback_data() in flat
+
+
+def test_dp_menu_reopens_main_dashboard(env) -> None:
+    """Pressing dp:menu opens the MAIN admin dashboard, read-only."""
+    import admin_control
+
+    update = _callback(ADMIN_ID, deposit_proof_admin.menu_callback_data())
+    update.callback_query.message.reply_text = AsyncMock()
+    _run(deposit_proof_admin.proof_callback(update, _context()))
+    text = update.callback_query.message.reply_text.call_args[0][0]
+    assert admin_control.OVERVIEW_HEADER in text
+    assert _answered(update.callback_query) == "↩️"
+    # No proof row was created or mutated by a pure navigation press.
+    assert deposit_proof_store.list_pending_proofs(db_path=env) == []
+
+
+def test_dp_menu_non_admin_refused(env) -> None:
+    """A non-admin press is refused and never renders the dashboard."""
+    update = _callback(STRANGER, deposit_proof_admin.menu_callback_data())
+    update.callback_query.message.reply_text = AsyncMock()
+    _run(deposit_proof_admin.proof_callback(update, _context()))
+    assert _answered(update.callback_query) == deposit_proof_admin.MSG_ADMIN_ONLY
+    update.callback_query.message.reply_text.assert_not_awaited()
+
+
+def test_dp_menu_group_chat_stays_silent(env) -> None:
+    """Group/channel presses are dismissed silently (MT-ADMIN-02)."""
+    update = _callback(
+        ADMIN_ID,
+        deposit_proof_admin.menu_callback_data(),
+        chat_type="group",
+    )
+    update.callback_query.message.reply_text = AsyncMock()
+    _run(deposit_proof_admin.proof_callback(update, _context()))
+    assert _answered(update.callback_query) is None
+    update.callback_query.message.reply_text.assert_not_awaited()
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

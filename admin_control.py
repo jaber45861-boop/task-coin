@@ -181,7 +181,7 @@ TOAST_ARCHIVED = "🗄️ تم أرشفة المهمة"
 TOAST_DELETE_BLOCKED = "❌ لا يمكن الحذف: توجد تبعيات"
 MSG_DELETE_BLOCKED = "⚠️ لا يمكن حذف هذه المهمة مباشرة."
 MSG_DELETE_CONFIRM_TITLE = "⚠️ تأكيد حذف المهمة"
-MSG_DEPENDENCIES_BLOCK_DELETE = (
+MSG_DEPENDENCIES_BLOCK_DELETION = (
     "⚠️ لا يمكن حذف المهمة نهائيًا لأنها تمتلك تبعيات:\n"
     "{deps}\n"
     "يمكنك أرشفتها بدلًا من ذلك (تُخفى من القوائم وتُحتفظ بكل السجلات)."
@@ -1135,6 +1135,52 @@ async def _refresh_dashboard(query, actor: int) -> None:
         logger.info("Control refresh edit skipped: admin=%d", actor)
     await _safe_answer(query, None)
     logger.info("Control dashboard refreshed: admin=%d", actor)
+
+
+def _dashboard_shim(update):
+    """Present a pressed callback as if the admin re-ran ``/control``.
+
+    The exact reverse of ``_nav_update`` (which routes control→module):
+    a review/module outcome press routes BACK to the MAIN admin system
+    dashboard, re-using the same render + authorization code path — no
+    second dashboard builder and no parallel navigation system.
+    """
+    query = getattr(update, "callback_query", None)
+    real_message = getattr(query, "message", None)
+    if real_message is None:
+        return None
+    message = SimpleNamespace(
+        text="/control",
+        reply_text=real_message.reply_text,
+    )
+    return SimpleNamespace(
+        effective_user=getattr(update, "effective_user", None),
+        effective_chat=getattr(update, "effective_chat", None),
+        message=message,
+    )
+
+
+async def open_dashboard_reply(update, context) -> bool:
+    """Re-open the MAIN admin system dashboard from a module callback.
+
+    Cross-module "↩️ الرجوع إلى قائمة إدارة النظام" handler: the
+    calling module has already verified actor + private-chat isolation;
+    this delegates to the canonical ``control_command`` render (which
+    re-checks authorization itself), so EVERY return path shares the
+    exact same dashboard.  Returns True when the dashboard render was
+    triggered.
+    """
+    shim = _dashboard_shim(update)
+    if shim is None:
+        return False
+    try:
+        await control_command(shim, context)
+    except Exception:
+        # Stale press / transient Telegram failure — never crash the
+        # module handler; the caller answers a readable message.
+        logger.exception("Admin dashboard reopen failed")
+        return False
+    return True
 
 
 async def control_callback(update, context) -> None:

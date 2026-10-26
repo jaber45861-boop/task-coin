@@ -83,6 +83,8 @@ OP_REPLY = "reply"
 OP_CLOSE = "close"
 OP_CANCEL = "cancel"
 OP_PAGE = "page"
+# Navigation-only token: re-opens the MAIN admin system dashboard.
+OP_MENU = "menu"
 _ADMIN_OPS = (OP_OPEN, OP_REPLY, OP_CLOSE, OP_CANCEL, OP_PAGE)
 
 # ── Bounds (deterministic, bounded rendering) ─────────────────────────
@@ -132,6 +134,9 @@ BTN_OPEN = "فتح #{inquiry_id}"
 BTN_REPLY = "💬 رد"
 BTN_CLOSE = "✅ إغلاق"
 BTN_CANCEL_REPLY = "❌ إلغاء الرد"
+# Unified "return to the MAIN admin system dashboard" label — same
+# wording on every review module (deposit/withdrawal/support/task).
+BTN_DASHBOARD = "↩️ الرجوع إلى قائمة إدارة النظام"
 PAGE_NEXT = "التالي ▶️"
 PAGE_PREV = "◀️ السابق"
 
@@ -370,6 +375,19 @@ def build_reply_keyboard(inquiry_id: int) -> InlineKeyboardMarkup:
                 )
             ]
         ]
+    )
+
+
+def menu_callback_data() -> str:
+    """Fixed navigation token → MAIN admin system dashboard."""
+    return f"{CB_ADMIN}:{OP_MENU}"
+
+
+def build_closed_keyboard() -> InlineKeyboardMarkup:
+    """Post-close keyboard: a clear way back to the MAIN admin system
+    dashboard (the inquiry itself stays closed — no re-open buttons)."""
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton(BTN_DASHBOARD, callback_data=menu_callback_data())]]
     )
 
 
@@ -846,6 +864,23 @@ async def support_admin_callback(update, context) -> None:
     if _non_private_chat(update):
         await _safe_answer(query, None)
         return
+
+    # ── NAVIGATION-ONLY: back to the MAIN admin dashboard ───────────
+    # Fixed token, no inquiry logic — the shared admin_control render
+    # re-checks authorization itself.
+    if getattr(query, "data", None) == menu_callback_data():
+        actor = _actor_id(getattr(getattr(query, "from_user", None), "id", None))
+        if actor is None or not is_admin(actor):
+            await _safe_answer(query, MSG_ADMIN_ONLY)
+            return
+        import admin_control  # local: admin_control imports this module
+
+        if not await admin_control.open_dashboard_reply(update, context):
+            await _safe_answer(query, MSG_ERROR)
+        else:
+            await _safe_answer(query, "↩️")
+        return
+
     parsed = parse_admin_callback(getattr(query, "data", None))
     if parsed is None:
         await _safe_answer(query, MSG_INVALID)
@@ -921,7 +956,7 @@ async def support_admin_callback(update, context) -> None:
             await _safe_edit(
                 query,
                 MSG_CLOSED_CARD.format(inquiry_id=inquiry.id),
-                None,
+                build_closed_keyboard(),
             )
             return
 

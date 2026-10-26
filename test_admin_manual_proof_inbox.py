@@ -79,9 +79,11 @@ from manual_proof_inbox import (
     MSG_STALE,
     MSG_UNAUTHORIZED,
     OPERATION_MANUAL_PROOF,
+    build_decided_keyboard,
     build_pending_text,
     callback_data,
     handle_callback,
+    menu_callback_data,
     parse_callback,
     schedule_pending_notification,
     unbind,
@@ -263,13 +265,15 @@ class InboxTestBase(unittest.TestCase):
     def _press(self, data, actor_user_id: int):
         """Run one untrusted callback through the inbox handler."""
         answers: list[str] = []
-        edits: list[tuple[int, int, str]] = []
+        edits: list[tuple[int, int, str, object | None]] = []
 
         async def answer(text: str) -> None:
             answers.append(text)
 
-        async def edit(chat_id: int, message_id: int, text: str) -> None:
-            edits.append((chat_id, message_id, text))
+        async def edit(
+            chat_id: int, message_id: int, text: str, markup: object | None = None
+        ) -> None:
+            edits.append((chat_id, message_id, text, markup))
 
         status = asyncio.run(
             handle_callback(data, actor_user_id, answer=answer, edit=edit)
@@ -773,7 +777,8 @@ class TestTelegramUX(InboxTestBase):
         )
 
     def test_decision_edits_are_inert_and_keyboard_free(self) -> None:
-        """A decided notification is replaced by plain text — no buttons."""
+        """A decided notification keeps NO decision buttons — only the
+        read-only back-to-dashboard navigation button."""
         self._start()
         sid = self._submit().submission_id
         links = self._linkages(sid)
@@ -781,15 +786,33 @@ class TestTelegramUX(InboxTestBase):
         status, _, edits = self._press(callback_data(True, sid), APPROVER)
         self.assertEqual(status, "approved")
 
-        # Every admin copy was edited: (chat_id, message_id, text) only —
-        # the edit surface cannot carry a keyboard at all.
+        # Every admin copy was edited: (chat_id, message_id, text, markup).
         self.assertEqual(
-            {(c, m) for c, m, _ in edits},
+            {(c, m) for c, m, _, _ in edits},
             {(l.admin_chat_id, l.message_id) for l in links},
         )
-        for _chat, _msg, text in edits:
+        for _chat, _msg, text, markup in edits:
             self.assertIn("تمت الموافقة", text)
             self.assertIn(f"#{self.task_id}", text)
+            # Inert for DECISIONS: no approve/reject buttons survive.
+            self.assertIsNotNone(markup)
+            buttons = markup.inline_keyboard
+            flat = [
+                b.callback_data for row in buttons for b in row
+            ]
+            self.assertNotIn(f"mproof:approve:{sid}", flat)
+            self.assertNotIn(f"mproof:reject:{sid}", flat)
+            # ONE navigation button back to the MAIN admin dashboard.
+            self.assertEqual(flat, [menu_callback_data()])
+
+    def test_decided_keyboard_is_dashboard_only(self) -> None:
+        """Unit contract: the decided-card keyboard carries exactly the
+        read-only back-to-dashboard button build."""
+        markup = build_decided_keyboard()
+        flat = [
+            b.callback_data for row in markup.inline_keyboard for b in row
+        ]
+        self.assertEqual(flat, [menu_callback_data()])
 
     def test_arabic_responses_for_error_states(self) -> None:
         """Unauthorized / stale / already-decided answer in Arabic."""

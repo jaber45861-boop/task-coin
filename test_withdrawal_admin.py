@@ -1054,6 +1054,75 @@ class TestFinancialImmutability(AdminWithdrawalTestBase):
         self.assertEqual(self.wallet_state(501), (FUND - debit, 0))
         self.assertEqual(len(self._settlement_rows(rid)), 1)
 
+# ══════════════════════════════════════════════════════════════════
+# H. Unified back-to-main-dashboard (41–45)
+# ══════════════════════════════════════════════════════════════════
+
+
+class TestBackToMainDashboard(AdminWithdrawalTestBase):
+    """The unified «↩️ الرجوع إلى قائمة إدارة النظام» button and its
+    read-only ``wd:menu`` handler — the admin returns to the MAIN admin
+    system dashboard after a decision; no request row is read, no
+    decision is made again."""
+
+    def _decision_outcome(self, complete: bool = True):
+        """Press the confirmed complete/reject button on a fresh request."""
+        request = self._pending()
+        data = (
+            withdrawal_admin.do_complete_callback_data(request.request_id)
+            if complete
+            else withdrawal_admin.do_reject_callback_data(request.request_id)
+        )
+        update = self._press(data)
+        return request, update
+
+    def test_41_approve_outcome_keyboard_keeps_list_and_adds_dashboard(
+        self,
+    ) -> None:
+        _, update = self._decision_outcome(complete=True)
+        markup = _markup_of_edit(update.callback_query)
+        self.assertIsNotNone(markup)
+        flat = self._all_buttons(markup)
+        # List button preserved + clear path back to the MAIN dashboard.
+        self.assertIn(withdrawal_admin.page_callback_data(1), flat)
+        self.assertIn(withdrawal_admin.menu_callback_data(), flat)
+
+    def test_42_reject_outcome_keyboard_adds_dashboard(self) -> None:
+        _, update = self._decision_outcome(complete=False)
+        markup = _markup_of_edit(update.callback_query)
+        self.assertIsNotNone(markup)
+        self.assertIn(
+            withdrawal_admin.menu_callback_data(), self._all_buttons(markup)
+        )
+
+    def test_43_wd_menu_reopens_main_dashboard(self) -> None:
+        """Pressing the back button re-opens the MAIN admin dashboard."""
+        import admin_control
+
+        update = _callback(ADMIN_ID, withdrawal_admin.menu_callback_data())
+        update.callback_query.message.reply_text = mock.AsyncMock()
+        _run(withdrawal_admin.withdrawal_callback(update, mock.MagicMock()))
+        text = update.callback_query.message.reply_text.call_args[0][0]
+        self.assertIn(admin_control.OVERVIEW_HEADER, text)
+        self.assertEqual(_answered(update.callback_query), "↩️")
+
+    def test_44_wd_menu_non_admin_refused_no_mutation(self) -> None:
+        update = _callback(STRANGER, withdrawal_admin.menu_callback_data())
+        update.callback_query.message.reply_text = mock.AsyncMock()
+        _run(withdrawal_admin.withdrawal_callback(update, mock.MagicMock()))
+        self.assertEqual(_answered(update.callback_query), MSG_ADMIN_ONLY)
+        update.callback_query.message.reply_text.assert_not_awaited()
+
+    def test_45_wd_menu_group_chat_stays_silent(self) -> None:
+        update = _callback(
+            ADMIN_ID,
+            withdrawal_admin.menu_callback_data(),
+            chat_type="group",
+        )
+        update.callback_query.message.reply_text = mock.AsyncMock()
+        _run(withdrawal_admin.withdrawal_callback(update, mock.MagicMock()))
+        self.assertIsNone(_answered(update.callback_query))
+        update.callback_query.message.reply_text.assert_not_awaited()
 
 if __name__ == "__main__":
     unittest.main()

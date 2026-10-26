@@ -79,10 +79,13 @@ OPERATION_MANUAL_PROOF = "manual_proof"
 CALLBACK_PREFIX = "mproof"
 ACTION_APPROVE = "approve"
 ACTION_REJECT = "reject"
+# Navigation-only token: re-opens the MAIN admin system dashboard (no
+# claim state is read, no decision is made).
+ACTION_MENU = "menu"
 
 # Transport shapes injected by the bot (production) or tests.
 AnswerFunc = Callable[[str], Awaitable[None]]
-EditFunc = Callable[[int, int, str], Awaitable[None]]
+EditFunc = Callable[[int, int, str, Optional[object]], Awaitable[None]]
 ScheduleFunc = Callable[..., object]
 
 # ── Arabic messages (concise, operational; no parse_mode markup) ─────
@@ -111,6 +114,9 @@ MSG_WORKER_REJECTED = (
 
 BUTTON_APPROVE = "✅ موافقة"
 BUTTON_REJECT = "❌ رفض"
+# Unified "return to the MAIN admin system dashboard" label — same
+# wording on every review module (deposit/withdrawal/support/task).
+BTN_DASHBOARD = "↩️ الرجوع إلى قائمة إدارة النظام"
 
 
 # ── Message / keyboard builders (presentation only) ──────────────────
@@ -189,6 +195,28 @@ def build_decision_keyboard(submission_id: int) -> InlineKeyboardMarkup:
                 ),
             ]
         ]
+    )
+
+
+def menu_callback_data() -> str:
+    """Fixed navigation token → MAIN admin system dashboard."""
+    return f"{CALLBACK_PREFIX}:{ACTION_MENU}"
+
+
+def is_menu_callback(data: object) -> bool:
+    """True only for the exact ``mproof:menu`` navigation token."""
+    return isinstance(data, str) and data == menu_callback_data()
+
+
+def build_decided_keyboard() -> InlineKeyboardMarkup:
+    """Outcome keyboard: ONLY the read-only back-to-dashboard button.
+
+    Deliberately has NO approve/reject buttons — a decided claim can
+    never be decided twice from a stale card (MT-ADMIN-04 inert
+    contract for financial decisions stays intact).
+    """
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton(BTN_DASHBOARD, callback_data=menu_callback_data())]]
     )
 
 
@@ -541,11 +569,24 @@ def _edit_targets(
     return targets
 
 
-async def _edit_all(edit: EditFunc, targets, text: str) -> None:
-    """Make every target message inert (no buttons)."""
+async def _edit_all(
+    edit: EditFunc,
+    targets,
+    text: str,
+    markup: object | None = None,
+) -> None:
+    """Make every target message reflect the new state.
+
+    ``markup`` is None for closed/stale cards (no buttons) and the
+    read-only dashboard-return keyboard for decided cards — decision
+    buttons NEVER survive a decision.
+    """
     for chat_id, message_id in targets:
         try:
-            await edit(chat_id, message_id, text)
+            if markup is None:
+                await edit(chat_id, message_id, text)
+            else:
+                await edit(chat_id, message_id, text, markup)
         except Exception:
             logger.debug(
                 "Could not edit admin notification %s/%s",
@@ -670,6 +711,7 @@ async def handle_callback(
                     edit,
                     targets,
                     build_decided_text(task, record, approved_now),
+                    build_decided_keyboard(),
                 )
             else:
                 await _edit_all(edit, targets, MSG_EDIT_CLOSED)
@@ -708,12 +750,18 @@ async def handle_callback(
         await _safe_answer(answer, MSG_ERROR)
         return "error"
 
-    # ── 5. Success: toast + make EVERY admin copy inert ──────────────
+    # ── 5. Success: toast + replace EVERY admin copy with the decided
+    #          card + a read-only back-to-dashboard button ─────────────
     approved = outcome.state == "approved"
     await _safe_answer(
         answer, MSG_APPROVED_TOAST if approved else MSG_REJECTED_TOAST
     )
-    await _edit_all(edit, targets, build_decided_text(task, record, approved))
+    await _edit_all(
+        edit,
+        targets,
+        build_decided_text(task, record, approved),
+        build_decided_keyboard(),
+    )
 
     # ── 6. Tell the WORKER the outcome (MT-ADMIN-35) ──────────────
     # Only when this press actually APPLIED the decision.  A replay of
@@ -792,12 +840,18 @@ async def proof_callback_handler(update, context) -> None:
                 "Could not answer manual proof callback", exc_info=True
             )
 
-    async def _edit(chat_id: int, message_id: int, text: str) -> None:
-        # Text-only edit: the inline keyboard goes with it, so a
-        # decided notification's buttons can never be reused.
+    async def _edit(
+        chat_id: int, message_id: int, text: str, markup: object | None = None
+    ) -> None:
+        # Text-only by default (the keyboard goes with it, so decision
+        # buttons never survive a decision); the decided card may carry
+        # the read-only back-to-dashboard button via *markup*.
         try:
             await context.bot.edit_message_text(
-                chat_id=chat_id, message_id=message_id, text=text
+                chat_id=chat_id,
+                message_id=message_id,
+                text=text,
+                reply_markup=markup,
             )
         except TelegramError:
             logger.debug(
@@ -807,6 +861,23 @@ async def proof_callback_handler(update, context) -> None:
 
     actor = getattr(query, "from_user", None)
     actor_id = getattr(actor, "id", 0)
+
+    # ── NAVIGATION-ONLY: back to the MAIN admin dashboard ───────────
+    # Fixed token, no claim logic — the shared admin_control render
+    # re-checks authorization itself.
+    if is_menu_callback(query.data):
+        from config import is_admin
+
+        if not isinstance(actor_id, int) or actor_id <= 0 or not is_admin(actor_id):
+            await _answer(MSG_UNAUTHORIZED)
+            return
+        import admin_control  # local: admin_control imports this module
+
+        if not await admin_control.open_dashboard_reply(update, context):
+            await _answer(MSG_ERROR)
+        else:
+            await _answer("↩️")
+        return
 
     # The pressed message joins the inert-edit set (MT-ADMIN-04), so a
     # review card opened from the /reviews queue also loses its buttons.

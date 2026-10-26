@@ -93,8 +93,8 @@ class _Edit:
     def __init__(self) -> None:
         self.calls: list[tuple] = []
 
-    async def __call__(self, chat_id, message_id, text) -> None:
-        self.calls.append((chat_id, message_id, text))
+    async def __call__(self, chat_id, message_id, text, markup=None) -> None:
+        self.calls.append((chat_id, message_id, text, markup))
 
 
 class WorkerNoticeTestBase(unittest.TestCase):

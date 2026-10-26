@@ -78,6 +78,10 @@ OP_ASK_COMPLETE = "askc"
 OP_ASK_REJECT = "askr"
 OP_DO_COMPLETE = "doc"
 OP_DO_REJECT = "dor"
+# Navigation-only token: re-opens the MAIN admin system dashboard
+# (read-only, shared render via admin_control — no request row is
+# read, no decision is made).
+OP_MENU = "menu"
 _OPS_WITH_PAGE = frozenset({OP_PAGE})
 _OPS_WITH_ID = frozenset(
     {OP_VIEW, OP_ASK_COMPLETE, OP_ASK_REJECT, OP_DO_COMPLETE, OP_DO_REJECT}
@@ -135,6 +139,9 @@ BTN_CONFIRM_COMPLETE = "✅ تأكيد الإتمام"
 BTN_CONFIRM_REJECT = "✅ تأكيد الرفض"
 BTN_BACK = "⬅️ رجوع"
 BTN_LIST = "⬅️ القائمة"
+# Unified "return to the MAIN admin system dashboard" label — same
+# wording on every review module (deposit/withdrawal/support/task).
+BTN_DASHBOARD = "↩️ الرجوع إلى قائمة إدارة النظام"
 PAGE_NEXT = "التالي ▶️"
 PAGE_PREV = "◀️ السابق"
 
@@ -175,6 +182,11 @@ def do_complete_callback_data(request_id: str) -> str:
 
 def do_reject_callback_data(request_id: str) -> str:
     return f"{CB_PREFIX}:{OP_DO_REJECT}:{request_id}"
+
+
+def menu_callback_data() -> str:
+    """Fixed navigation token → MAIN admin system dashboard."""
+    return f"{CB_PREFIX}:{OP_MENU}"
 
 
 def parse_callback(data: object) -> tuple[str, object] | None:
@@ -429,13 +441,20 @@ def _success_text(action: str, request_id: str) -> str:
 
 
 def _list_again_button() -> InlineKeyboardMarkup:
+    """Post-decision keyboard: keep the per-module list, ALWAYS show a
+    clear path back to the MAIN admin system dashboard."""
     return InlineKeyboardMarkup(
         [
             [
                 InlineKeyboardButton(
                     BTN_LIST, callback_data=page_callback_data(1)
                 )
-            ]
+            ],
+            [
+                InlineKeyboardButton(
+                    BTN_DASHBOARD, callback_data=menu_callback_data()
+                )
+            ],
         ]
     )
 
@@ -570,6 +589,25 @@ async def withdrawal_callback(update, context) -> None:
     if _non_private_chat(update):
         await _safe_answer(query, None)
         return
+
+    # ── NAVIGATION-ONLY: back to the MAIN admin dashboard ───────────
+    # Fixed token, no request/amount/decision logic — the shared
+    # admin_control render re-checks authorization itself.
+    if getattr(query, "data", None) == menu_callback_data():
+        actor = _actor_id(
+            getattr(getattr(query, "from_user", None), "id", None)
+        )
+        if actor is None or not is_admin(actor):
+            await _safe_answer(query, MSG_ADMIN_ONLY)
+            return
+        import admin_control  # local: admin_control imports this module
+
+        if not await admin_control.open_dashboard_reply(update, context):
+            await _safe_answer(query, MSG_ERROR)
+        else:
+            await _safe_answer(query, "↩️")
+        return
+
     parsed = parse_callback(getattr(query, "data", None))
     if parsed is None:
         await _safe_answer(query, MSG_INVALID)

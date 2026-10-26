@@ -70,6 +70,7 @@ import deposit_proof_store
 import deposit_store
 import miniapp_auth
 import payment_method_store
+import deposit_notifications
 from deposit_store import (
     DepositBelowMinimumError,
     DepositConfigurationError,
@@ -544,6 +545,10 @@ def submit_deposit_proof():
         "bytes=%d",
         request_id, user_id, proof.proof_id, len(data),
     )
+    # MT-ADMIN-31b: best-effort post-commit admin notice with a DIRECT
+    # review button (dp:view:<proof id>).  Never raises, never inside
+    # the transaction, documented in deposit_notifications.
+    deposit_notifications.notify_submission(proof)
     return jsonify(
         {
             "ok": True,

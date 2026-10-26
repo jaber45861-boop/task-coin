@@ -1390,6 +1390,61 @@ class TestBotRegistrations(unittest.TestCase):
             category[0][0].pattern.pattern, r"^supcat:"
         )
         self.assertEqual(admin[0][0].pattern.pattern, r"^sup:")
+# ══════════════════════════════════════════════════════════════════════
+# I. Unified back-to-main-dashboard (support)
+# ══════════════════════════════════════════════════════════════════════
+
+
+class TestBackToMainDashboard(SupportTestBase):
+    """After closing an inquiry the admin gets a clear way back to the
+    MAIN admin system dashboard; sup:menu is read-only navigation."""
+
+    def _closed_inquiry(self):
+        self._user_submits(USER_1, _SAFE_EXCERPT, message_id=111)
+        inquiry = support_store.get_active_inquiry(USER_1)
+        return inquiry
+
+    def test_closed_card_carries_dashboard_button(self) -> None:
+        inquiry = self._closed_inquiry()
+        update = self._admin_press(ADMIN_A, f"sup:close:{inquiry.id}")
+        markup = update.callback_query.edit_message_text.call_args[1].get(
+            "reply_markup"
+        )
+        self.assertIsNotNone(markup)
+        flat = [
+            button.callback_data
+            for row in markup.inline_keyboard
+            for button in row
+        ]
+        self.assertEqual(flat, [support_service.menu_callback_data()])
+
+    def test_sup_menu_reopens_main_dashboard(self) -> None:
+        import admin_control
+
+        update = _callback_update(ADMIN_A, support_service.menu_callback_data())
+        update.callback_query.message.reply_text = AsyncMock()
+        _run(support_service.support_admin_callback(update, _context()))
+        text = update.callback_query.message.reply_text.call_args[0][0]
+        self.assertIn(admin_control.OVERVIEW_HEADER, text)
+        self.assertEqual(_answered(update.callback_query), "↩️")
+
+    def test_sup_menu_non_admin_refused(self) -> None:
+        update = _callback_update(STRANGER, support_service.menu_callback_data())
+        update.callback_query.message.reply_text = AsyncMock()
+        _run(support_service.support_admin_callback(update, _context()))
+        self.assertEqual(_answered(update.callback_query), MSG_ADMIN_ONLY)
+        update.callback_query.message.reply_text.assert_not_awaited()
+
+    def test_sup_menu_group_chat_stays_silent(self) -> None:
+        update = _callback_update(
+            ADMIN_A,
+            support_service.menu_callback_data(),
+            chat_type="group",
+        )
+        update.callback_query.message.reply_text = AsyncMock()
+        _run(support_service.support_admin_callback(update, _context()))
+        self.assertIsNone(_answered(update.callback_query))
+        update.callback_query.message.reply_text.assert_not_awaited()
 
 
 if __name__ == "__main__":
