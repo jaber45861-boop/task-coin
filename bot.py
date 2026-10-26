@@ -1579,6 +1579,11 @@ async def admin_command(
         [InlineKeyboardButton("➕ إضافة قناة أو مجموعة", callback_data="admin_panel:add")],
         [InlineKeyboardButton("🗑️ حذف قناة", callback_data="admin_panel:remove")],
         [InlineKeyboardButton("📋 عرض القنوات", callback_data="admin_panel:list")],
+        [
+            InlineKeyboardButton(
+                BTN_DASHBOARD, callback_data="admin_panel:back"
+            )
+        ],
     ]
     await update.message.reply_text(
         "⚙️ إدارة القنوات",
@@ -1608,6 +1613,13 @@ async def admin_panel_callback(
         return
 
     action = query.data.split(":", 1)[1]
+
+    if action == "back":
+        # Read-only navigation: back to the MAIN admin dashboard (the
+        # shared admin_control render re-checks authorization itself).
+        if not await admin_control.open_dashboard_reply(update, context):
+            await query.edit_message_text("⛔ حدث خطأ، حاول مرة أخرى.")
+        return
 
     if action == "remove":
         # Route to the interactive removechannel workflow.
@@ -2297,7 +2309,7 @@ def main() -> None:
     # 7. Admin panel: add/remove/list callbacks + /admin command.
     #    /admin is NOT added to the BotCommand menu.
     app.add_handler(CallbackQueryHandler(
-        admin_panel_callback, pattern=r"^admin_panel:(add|remove|list)$",
+        admin_panel_callback, pattern=r"^admin_panel:(add|remove|list|back)$",
     ), group=5)
     app.add_handler(CommandHandler("admin", admin_command), group=5)
 

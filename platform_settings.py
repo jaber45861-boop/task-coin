@@ -285,6 +285,15 @@ def parse_setting_value(key: object, value: object) -> int:
         raise SettingValidationError(f"❌ {spec.key}: القيمة مطلوبة.")
     if text.startswith("-"):
         raise SettingValidationError(f"❌ {spec.key}: القيمة لا يمكن أن تكون سالبة.")
+    # KIND_BASIS_POINTS accepts an OPTIONAL single trailing '%' — the
+    # commission's own documented display unit ("3%" == 3.00%).  Any
+    # other '%' placement ("%3", "3%5", "3%%", "%") is malformed.
+    if spec.kind == KIND_BASIS_POINTS and "%" in text:
+        if text.count("%") != 1 or not text.endswith("%") or len(text) == 1:
+            raise SettingValidationError(
+                f"❌ {spec.key}: قيمة رقمية غير صالحة ({value!r})."
+            )
+        text = text[:-1]
     if not _DECIMAL_TEXT_RE.fullmatch(text):
         raise SettingValidationError(
             f"❌ {spec.key}: قيمة رقمية غير صالحة ({value!r})."

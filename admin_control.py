@@ -430,11 +430,16 @@ BROADCAST_CANCEL_OP = "broadcast:cancel"
 #                                   re-read + re-validation →
 #                                   set_setting() exactly once
 #   ctl:settings:cancel:<key>       drop the pending input → panel
+#   ctl:settings:channels           → open the EXISTING channel admin
+#                                     panel (bot.admin_command — add/
+#                                     remove/list; NOT a reimplementation)
 #   ctl:settings:back               back to the Control Center
 # The staged VALUE never travels in the payload — it arrives via
 # text input and lives only in the handler context (never logged).
 OP_SETTINGS = "settings"
 SETTINGS_BACK_OP = "settings:back"
+# Fixed navigation token: settings → the existing channels admin panel.
+SETTINGS_CHANNEL_PANEL_OP = "settings:channels"
 _SETTINGS_KEYS: tuple[str, ...] = (
     "minimum_withdrawal_units",
     "withdrawal_fee_units",
@@ -788,6 +793,10 @@ def parse_callback(data: object) -> str | None:
     # values and free-form payloads fail with None — a database row
     # whose key is not registered can never be reached.
     if op == SETTINGS_BACK_OP:
+        return op
+    if op == SETTINGS_CHANNEL_PANEL_OP:
+        # Settings → the EXISTING channels admin panel: one fixed
+        # navigation token, no channel id/slug/data in the payload.
         return op
     if (
         _SETTINGS_EDIT_RE.fullmatch(op)
@@ -3402,6 +3411,14 @@ def build_settings_keyboard() -> InlineKeyboardMarkup:
     rows.append(
         [
             InlineKeyboardButton(
+                "📡 قنوات الاشتراك الإجباري",
+                callback_data=f"{CALLBACK_PREFIX}{SETTINGS_CHANNEL_PANEL_OP}",
+            )
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
                 "↩️ مركز الإدارة",
                 callback_data=f"{CALLBACK_PREFIX}{SETTINGS_BACK_OP}",
             )
@@ -3585,6 +3602,32 @@ async def _handle_settings_op(update, context, query, op: str,
     view = "settings:panel"
     toast: str | None = None
     try:
+        if op == SETTINGS_CHANNEL_PANEL_OP:
+            # Open the EXISTING channel-management admin panel
+            # (bot.admin_command — ➕ add / 🗑️ remove / 📋 list).  Pure
+            # delegation: no channel logic is re-implemented here; the
+            # panel's own authorization + store paths stay authoritative
+            # and it now carries its own back-to-Control-Center button.
+            view = "settings:channels"
+            import bot  # local: bot.py imports this module
+
+            shim = _nav_update(update, "/admin")
+            if shim is None:
+                await _safe_answer(query, MSG_INVALID)
+                return
+            try:
+                await bot.admin_command(shim, context)
+            except Exception:
+                logger.exception(
+                    "Control channel panel open failed: admin=%d", actor
+                )
+                await _safe_answer(query, MSG_ERROR)
+                return
+            await _safe_answer(query, BACK_HINT)
+            logger.info(
+                "Control channel panel opened: admin=%d", actor
+            )
+            return
         if op == SETTINGS_BACK_OP:
             # Canonical "↩️ مركز الإدارة": drop any staged edit and
             # return to the Control Center dashboard (read-only).

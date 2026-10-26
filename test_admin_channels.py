@@ -358,9 +358,10 @@ class TestPayload(ChannelsTestBase):
         # no channel id, slug or username can travel in any button.
         for payload in self._buttons(build_dashboard_keyboard()):
             self.assertRegex(payload, r"^ctl:[a-z]+$")
-        # The parser holds no channels branch to smuggle data through.
+        # The parser holds no channels:id/slug sub-grammar to smuggle
+        # data through (the fixed settings→panel token is literal).
         self.assertNotIn(
-            "channels", inspect.getsource(admin_control.parse_callback)
+            "channels:", inspect.getsource(admin_control.parse_callback)
         )
 
     def test_22_foreign_namespaces_still_rejected(self) -> None:

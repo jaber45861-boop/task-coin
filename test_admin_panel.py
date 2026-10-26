@@ -153,8 +153,9 @@ class TestAdminPanelButtons(unittest.IsolatedAsyncioTestCase):
         CHANNELS.clear()
 
     @patch("bot.is_admin", side_effect=lambda uid: uid == _TEST_ADMIN_ID)
-    async def test_exactly_three_buttons(self, _mock: MagicMock) -> None:
-        """Panel must contain exactly 3 inline buttons."""
+    async def test_exactly_four_buttons(self, _mock: MagicMock) -> None:
+        """Panel must contain exactly 4 inline buttons (add / remove /
+        list + the unified back-to-main-dashboard button)."""
         update = _make_update(user_id=_TEST_ADMIN_ID)
         ctx = _make_context()
 
@@ -162,7 +163,7 @@ class TestAdminPanelButtons(unittest.IsolatedAsyncioTestCase):
 
         markup = update.message.reply_text.call_args[1]["reply_markup"]
         flat = [btn for row in markup.inline_keyboard for btn in row]
-        self.assertEqual(len(flat), 3)
+        self.assertEqual(len(flat), 4)
 
     @patch("bot.is_admin", side_effect=lambda uid: uid == _TEST_ADMIN_ID)
     async def test_button_texts_and_data(self, _mock: MagicMock) -> None:
@@ -931,6 +932,87 @@ class TestAdminPanelAddFullFlow(unittest.IsolatedAsyncioTestCase):
         reply = msg_update.message.reply_text.call_args[0][0]
         self.assertIn("صيغة غير صحيحة", reply)
 
+
+
+# ── Tests: admin panel back-to-dashboard button ───────────────────────
+
+
+class TestAdminPanelBackToDashboard(unittest.IsolatedAsyncioTestCase):
+    """admin_panel:back — read-only navigation to the MAIN admin
+    dashboard; the panel always offers the button."""
+
+    def setUp(self) -> None:
+        CHANNELS.clear()
+        import db as _db
+        import tempfile
+
+        self._tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        db_path = self._tmp.name
+        self._tmp.close()
+        self._orig_db_path = _db.DB_PATH
+        _db.DB_PATH = db_path
+        _db.init_db(db_path)
+        self._orig_admins = list(ADMINS)
+        ADMINS[:] = [_TEST_ADMIN_ID]
+
+    def tearDown(self) -> None:
+        import db as _db
+        import os
+
+        _db.DB_PATH = self._orig_db_path
+        ADMINS[:] = self._orig_admins
+        for suffix in ("", "-wal", "-shm"):
+            path = self._tmp.name + suffix
+            if os.path.exists(path):
+                os.unlink(path)
+
+    @patch("bot.is_admin", side_effect=lambda uid: uid == _TEST_ADMIN_ID)
+    async def test_panel_carries_back_button(self, _mock: MagicMock) -> None:
+        update = _make_update(user_id=_TEST_ADMIN_ID)
+        await admin_command(update, _make_context())
+        markup = update.message.reply_text.call_args[1]["reply_markup"]
+        payloads = [
+            b.callback_data
+            for row in markup.inline_keyboard
+            for b in row
+        ]
+        self.assertIn("admin_panel:back", payloads)
+        # The admin's add/remove/list actions stay intact.
+        self.assertIn("admin_panel:add", payloads)
+        self.assertIn("admin_panel:remove", payloads)
+        self.assertIn("admin_panel:list", payloads)
+
+    @patch("bot.is_admin", side_effect=lambda uid: uid == _TEST_ADMIN_ID)
+    async def test_back_reopens_main_dashboard(self, _mock: MagicMock) -> None:
+        import admin_control
+
+        update = _make_callback(_TEST_ADMIN_ID, "admin_panel:back")
+        update.callback_query.message = MagicMock()
+        update.callback_query.message.reply_text = AsyncMock()
+        update.effective_chat = MagicMock()
+        update.effective_chat.type = "private"
+        await admin_panel_callback(update, _make_context())
+        text = update.callback_query.message.reply_text.call_args[0][0]
+        self.assertIn(admin_control.OVERVIEW_HEADER, text)
+        update.callback_query.answer.assert_awaited()
+
+    @patch("bot.is_admin", side_effect=lambda uid: uid == _TEST_ADMIN_ID)
+    async def test_back_non_admin_refused(self, _mock: MagicMock) -> None:
+        update = _make_callback(_NON_ADMIN_ID, "admin_panel:back")
+        await admin_panel_callback(update, _make_context())
+        text = update.callback_query.edit_message_text.call_args[0][0]
+        self.assertIn("للمشرفين فقط", text)
+
+    @patch("bot.is_admin", side_effect=lambda uid: uid == _TEST_ADMIN_ID)
+    async def test_back_group_chat_stays_silent(self, _mock: MagicMock) -> None:
+        update = _make_callback(_TEST_ADMIN_ID, "admin_panel:back")
+        update.callback_query.message = MagicMock()
+        update.callback_query.message.reply_text = AsyncMock()
+        update.effective_chat = MagicMock()
+        update.effective_chat.type = "group"
+        await admin_panel_callback(update, _make_context())
+        update.callback_query.message.reply_text.assert_not_called()
+        update.callback_query.edit_message_text.assert_not_called()
 
 if __name__ == "__main__":
     unittest.main()

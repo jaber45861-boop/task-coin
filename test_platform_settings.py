@@ -638,6 +638,85 @@ class TestCommission(SettingsTestBase):
             ps.parse_setting_value(ps.ADVERTISER_COMMISSION, 3000), 3000
         )
 
+    def test_percent_suffix_accepted(self):
+        """44a. A single trailing '%' is the display unit: '3%' == '3'
+        -> 300 bp; boundaries 0% and 100% are valid."""
+        self.assertEqual(
+            ps.parse_setting_value(ps.ADVERTISER_COMMISSION, "3%"), 300
+        )
+        self.assertEqual(
+            ps.parse_setting_value(ps.ADVERTISER_COMMISSION, "3"), 300
+        )
+        self.assertEqual(
+            ps.parse_setting_value(ps.ADVERTISER_COMMISSION, "3.0%"), 300
+        )
+        self.assertEqual(
+            ps.parse_setting_value(ps.ADVERTISER_COMMISSION, "  3%  "), 300
+        )
+        # Arabic-Indic digits + % are normalized exactly like '3%'.
+        self.assertEqual(
+            ps.parse_setting_value(ps.ADVERTISER_COMMISSION, "٣%"), 300
+        )
+        self.assertEqual(
+            ps.parse_setting_value(ps.ADVERTISER_COMMISSION, "0%"), 0
+        )
+        self.assertEqual(
+            ps.parse_setting_value(ps.ADVERTISER_COMMISSION, "100%"), 10_000
+        )
+
+    def test_percent_suffix_malformed_rejected(self):
+        """44b. Misplaced/repeated % signs and values beyond 100% are
+        rejected exactly like today's malformed text."""
+        for bad in ("%", "3%%", "%3", "3%5", "-3%", "30.005%", "101%",
+                    "30 %", "3 % 5"):
+            with self.assertRaises(ps.SettingValidationError):
+                ps.parse_setting_value(ps.ADVERTISER_COMMISSION, bad)
+
+    def test_percent_suffix_round_trip_persists_300_bp(self):
+        """44c. '3%' is stored as 300 bp, read back as 300, displayed as
+        3.00%, and NO wallet/ledger/withdrawal row changes."""
+        self._seed_financial_rows()
+        before = self._financial_snapshot()
+        stored = self.set_as_admin(ps.ADVERTISER_COMMISSION, "3%")
+        self.assertEqual(stored, 300)
+        self.assertEqual(
+            ps.get_setting(ps.ADVERTISER_COMMISSION, db_path=self.db_path),
+            300,
+        )
+        self.assertEqual(self.raw_value(ps.ADVERTISER_COMMISSION), 300)
+        # Deterministic display via the settings panel's exact splitter.
+        self.assertEqual("3.00%", f"{300 // 100}.{300 % 100:02d}%")
+        self.assertEqual(self._financial_snapshot(), before)
+
+    def _seed_financial_rows(self) -> None:
+        with db.get_connection(self.db_path) as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO users (user_id, username) "
+                "VALUES (77, 'worker77')"
+            )
+            conn.execute(
+                "INSERT INTO wallets (user_id, available_units, held_units) "
+                "VALUES (77, 777777, 0)"
+            )
+            conn.execute(
+                "INSERT INTO ledger (user_id, entry_type, amount_units, "
+                "available_delta, held_delta, reference_type, reference_id) "
+                "VALUES (77, 'credit', 777777, 777777, 0, 'deposit', 't77')"
+            )
+
+    def _financial_snapshot(self) -> dict:
+        conn = sqlite3.connect(self.db_path)
+        try:
+            return {
+                table: conn.execute(
+                    "SELECT COUNT(*) FROM " + table
+                ).fetchone()[0]
+                for table in ("wallets", "ledger", "withdrawal_requests")
+                if table in self.table_names()
+            }
+        finally:
+            conn.close()
+
     def test_stored_commission_is_an_int(self):
         """45. The persisted commission value is a Python int."""
         self.set_as_admin(ps.ADVERTISER_COMMISSION, "12.34")

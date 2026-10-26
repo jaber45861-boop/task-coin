@@ -91,6 +91,7 @@ import rate_store
 
 from admin_control import (
     ADMINS_PANEL_HEADER,
+    BACK_HINT,
     HEADER,
     MSG_ADMIN_ONLY,
     MSG_INVALID,
@@ -104,6 +105,8 @@ from admin_control import (
     build_dashboard_keyboard,
     parse_callback,
 )
+
+import bot as bot_mod
 
 from test_payment_methods import (
     _answered,
@@ -1070,7 +1073,7 @@ class TestSettingsSecurity(SettingsTestBase):
         registered key — never a value, never free-form."""
         allowed = re.compile(
             r"^ctl:settings"
-            r"(:back|:(edit|confirm|cancel):("
+            r"(:back|:channels|:(edit|confirm|cancel):("
             + "|".join(re.escape(k) for k in KEYS)
             + r"))?$"
         )
@@ -1282,5 +1285,88 @@ class TestSettingsRegression(SettingsTestBase):
         self.assertEqual(text.count("غير متاح"), 3)
 
 
+
+# ════════════════════════════════════════════════════════════════════
+# K. Settings → channels management button
+# ════════════════════════════════════════════════════════════════════
+
+
+class TestSettingsChannelsButton(SettingsTestBase):
+    """MT-ADMIN-39: the settings panel offers «📡 قنوات الاشتراك
+    الإجباري» and the press opens the EXISTING /admin channel panel
+    (add/remove/list) — no second channel implementation."""
+
+    def test_settings_panel_offers_channels_button(self) -> None:
+        _u, _text, markup = self._view("ctl:settings")
+        self.assertIn(
+            "📡 قنوات الاشتراك الإجباري", self._labels(markup)
+        )
+        self.assertIn(
+            "ctl:" + admin_control.SETTINGS_CHANNEL_PANEL_OP,
+            self._payloads(markup),
+        )
+
+    def test_channels_token_parses(self) -> None:
+        self.assertEqual(
+            parse_callback("ctl:settings:channels"),
+            admin_control.SETTINGS_CHANNEL_PANEL_OP,
+        )
+
+    def test_press_delegates_to_existing_admin_panel(self) -> None:
+        with mock.patch.object(
+            bot_mod, "admin_command", new=mock.AsyncMock()
+        ) as target:
+            update = self._press("ctl:settings:channels")
+
+        target.assert_awaited_once()
+        shim = target.await_args[0][0]
+        self.assertEqual(shim.message.text, "/admin")
+        self.assertEqual(_answered(update.callback_query), BACK_HINT)
+
+    def test_non_admin_cannot_open_panel_via_settings(self) -> None:
+        with mock.patch.object(
+            bot_mod, "admin_command", new=mock.AsyncMock()
+        ) as target:
+            update = self._press("ctl:settings:channels", actor_id=STRANGER)
+
+        target.assert_not_awaited()
+        self.assertEqual(_answered(update.callback_query), MSG_ADMIN_ONLY)
+
+    def test_group_press_stays_silent(self) -> None:
+        with mock.patch.object(
+            bot_mod, "admin_command", new=mock.AsyncMock()
+        ) as target:
+            update = self._press(
+                "ctl:settings:channels", chat_type="supergroup"
+            )
+
+        target.assert_not_awaited()
+        self.assertIsNone(_answered(update.callback_query))
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCommissionPercentInput(SettingsTestBase):
+    """End-to-end: the admin types '3%' in the settings panel and the
+    stored value is 300 bp, displayed as 3.00%."""
+
+    def test_percent_sign_input_flows_to_storage_and_display(self) -> None:
+        _ctx, update = self._confirm_flow(COMMISSION, "3%")
+        # Confirmation result → fresh panel showing the exact 3.00% display.
+        self.assertIn("3.00%", _edited(update.callback_query))
+        self.assertEqual(_answered(update.callback_query), TOAST_SETTING_UPDATED)
+        # Stored and read back exactly as the documented basis-point scale.
+        self.assertEqual(
+            platform_settings.get_setting(COMMISSION), 300
+        )
+        # Fresh panel renders 3.00%.
+        _u, text, _m = self._view("ctl:settings")
+        commission_line = next(
+            ln for ln in text.splitlines() if "عمولة المعلن" in ln
+        )
+        self.assertTrue(commission_line.endswith("3.00%"), commission_line)
+        # Other settings are untouched by the commission change.
+        self.assertEqual(
+            platform_settings.get_setting(MIN_WITHDRAWAL), 20618557
+        )
