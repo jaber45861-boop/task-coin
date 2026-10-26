@@ -1197,10 +1197,12 @@ class TestProofUploadUI:
             "/** The ONLY success state",
         )
         nofile = proof[:proof.index("busy = true;")]
-        assert "if (!file)" in nofile
-        assert "اختر صورة إثبات الدفع أولاً" in nofile
-        assert "_proofError" in nofile
+        assert "_proofFileCheck(file)" in nofile
+        assert "_proofError(problem)" in nofile
         assert "fetch(" not in nofile      # nothing is sent
+        # the no-file message lives in the shared file validator
+        assert "اختر صورة إثبات الدفع أولاً" in deposit
+        assert "function _proofFileCheck" in deposit
 
     def test_52_upload_posts_expected_fields_only(self):
         """52. The upload sends exactly the server-expected

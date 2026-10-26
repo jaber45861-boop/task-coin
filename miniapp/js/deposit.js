@@ -438,6 +438,9 @@ const DepositUI = (() => {
                     <input type="file"
                            accept="image/png,image/jpeg,image/gif"
                            data-testid="deposit-proof-file">
+                    <div class="withdrawal-proof-file"
+                         data-testid="deposit-proof-file-name"
+                         hidden></div>
                     <div class="withdrawal-error"
                          data-testid="deposit-proof-error"
                          hidden></div>
@@ -452,8 +455,77 @@ const DepositUI = (() => {
             '[data-testid="deposit-done"]'
         );
         done.addEventListener('click', close);
+        const proofFile = overlay.querySelector(
+            '[data-testid="deposit-proof-file"]'
+        );
+        if (proofFile) {
+            proofFile.addEventListener('change', _onProofFileSelected);
+        }
         overlay.querySelector('[data-testid="deposit-proof-submit"]')
             .addEventListener('click', () => _uploadProof(request));
+    }
+
+    /* ── Proof file selection: recognition + pre-validation ──────
+     * The server stays the AUTHORITY on every image rule; these
+     * mirrors exist so a picked file is recognized in the UI
+     * (Telegram WebViews give no visual picker feedback) and obvious
+     * rejections (type/size) surface immediately instead of a silent
+     * submit.  Upload happens ONLY on the explicit button press.
+     */
+
+    const PROOF_ALLOWED_TYPES = Object.freeze([
+        'image/png', 'image/jpeg', 'image/gif'
+    ]);
+    const PROOF_ALLOWED_NAME = /\.(png|jpe?g|gif)$/i;
+    const PROOF_MAX_BYTES = 5 * 1024 * 1024;
+
+    function _proofFileCheck(file) {
+        if (!file) {
+            return 'اختر صورة إثبات الدفع أولاً';
+        }
+        const fileName = String(file.name || '');
+        const fileType = String(file.type || '').toLowerCase();
+        // Some WebViews omit `type`/`name` — accept when either the
+        // declared type OR the extension matches; the server re-checks
+        // the real bytes before persisting anything.
+        const typeOk = fileType === '' ? true
+            : PROOF_ALLOWED_TYPES.indexOf(fileType) !== -1;
+        if (!typeOk && !PROOF_ALLOWED_NAME.test(fileName)) {
+            return 'الملف ليس صورة مدعومة (PNG أو JPG أو GIF)';
+        }
+        if (typeof file.size === 'number' && file.size > PROOF_MAX_BYTES) {
+            return 'حجم الصورة كبير جداً (الحد 5 ميجابايت)';
+        }
+        return '';
+    }
+
+    function _onProofFileSelected() {
+        const input = overlay.querySelector(
+            '[data-testid="deposit-proof-file"]'
+        );
+        const file = input && input.files ? input.files[0] : null;
+        const nameNode = overlay.querySelector(
+            '[data-testid="deposit-proof-file-name"]'
+        );
+        const problem = _proofFileCheck(file);
+        _proofError(problem);
+        if (!file || problem) {
+            if (nameNode) {
+                nameNode.hidden = true;
+                nameNode.textContent = '';
+            }
+            if (file && problem && input) {
+                input.value = '';
+            }
+            return;
+        }
+        if (nameNode) {
+            const sizeText = typeof file.size === 'number'
+                ? ' (' + Math.max(1, Math.ceil(file.size / 1024)) + ' KB)'
+                : '';
+            nameNode.textContent = 'الملف المحدد: ' + file.name + sizeText;
+            nameNode.hidden = false;
+        }
     }
 
     /* ── Manual proof upload (EVIDENCE ONLY — MT-ADMIN-31) ─────── */
@@ -482,8 +554,9 @@ const DepositUI = (() => {
             '[data-testid="deposit-proof-file"]'
         );
         const file = input && input.files ? input.files[0] : null;
-        if (!file) {
-            _proofError('اختر صورة إثبات الدفع أولاً');
+        const problem = _proofFileCheck(file);
+        if (problem) {
+            _proofError(problem);
             return;
         }
 
