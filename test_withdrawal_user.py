@@ -444,9 +444,11 @@ class TestSecurity:
 class _RecordingNotifier:
     def __init__(self) -> None:
         self.texts: list[str] = []
+        self.markups: list[object] = []
 
     async def notify_system(self, text, *, reply_markup=None, targets=None):
         self.texts.append(text)
+        self.markups.append(reply_markup)
         return [(ADMIN_ID, 100)]
 
 

@@ -33,6 +33,8 @@ sites make that linkage unnecessary).
 import logging
 from typing import Callable, Optional
 
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
 logger = logging.getLogger(__name__)
 
 Notifier = object  # AdminNotifier-like: async notify_system(text, ...)
@@ -72,15 +74,33 @@ def build_submission_text(request) -> str:
         f"المبلغ: {request.amount_native} {unit}\n"
         f"الرسوم: {request.fee_native} {unit}\n"
         f"الوسيلة: {request.pm_display_name}\n"
-        "راجع /withdrawals للمراجعة والإتمام"
+        "اضغط «مراجعة الطلب» لفتح شاشة الإتمام/الرفض مباشرةً"
     )
 
 
-async def _deliver(notifier, text: str) -> None:
+def build_submission_keyboard(request_id: str) -> InlineKeyboardMarkup:
+    """One button that opens the EXACT request review card (wd:view)."""
+    from withdrawal_admin import view_callback_data  # local: lighter import
+
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    "🔍 مراجعة الطلب",
+                    callback_data=view_callback_data(request_id),
+                )
+            ]
+        ]
+    )
+
+
+async def _deliver(notifier, text: str, request_id: str) -> None:
     """Send on the bot event loop.  Failures are logged, never raised
     — the create is already committed before this runs."""
     try:
-        await notifier.notify_system(text)
+        await notifier.notify_system(
+            text, reply_markup=build_submission_keyboard(request_id)
+        )
     except Exception:
         logger.exception("Withdrawal submission notification delivery failed")
 
@@ -115,7 +135,9 @@ def notify_submission(request) -> None:
             )
             return
         text = build_submission_text(request)
-        coroutine = _deliver(notifier, text)
+        coroutine = _deliver(
+            notifier, text, str(request.request_id)
+        )
         try:
             future = scheduler(coroutine)
         except Exception:

@@ -96,6 +96,20 @@ class TestRouteSubmissionNotice:
         assert USER_DEST not in text
         assert "destination" not in json.dumps({"text": text}).lower()
 
+        # The notice carries a DIRECT review button that opens the EXACT
+        # request card (wd:view — the /withdrawals detail path).
+        assert len(notifier.markups) == 1
+        markup = notifier.markups[0]
+        assert markup is not None
+        flat = [
+            b.callback_data
+            for row in markup.inline_keyboard
+            for b in row
+        ]
+        assert flat == [
+            withdrawal_admin.view_callback_data(created["request_id"])
+        ]
+
         # The financial state is committed and singular regardless.
         assert _count_withdrawals(env) == 1
         assert _wallet_units(env)[1] > 0  # hold present
@@ -300,3 +314,38 @@ class TestUserDecisionNotice(AdminWithdrawalTestBase):
         assert self.raw_row(request.request_id)["status"] == "pending"
         assert self._settlement_rows(request.request_id) == []
         assert _answered(update.callback_query) is not None
+
+
+# ════════════════════════════════════════════════════════════════════
+# E. Submission notice review button (built once, post-commit)
+# ════════════════════════════════════════════════════════════════════
+
+
+class TestSubmissionNoticeBuilder:
+
+    def test_submission_keyboard_opens_exact_request(self) -> None:
+        request_id = "a1b2c3d4e5f6"
+        markup = withdrawal_notifications.build_submission_keyboard(request_id)
+        flat = [
+            b.callback_data
+            for row in markup.inline_keyboard
+            for b in row
+        ]
+        assert flat == [withdrawal_admin.view_callback_data(request_id)]
+
+    def test_submission_text_points_to_direct_review(self) -> None:
+        request = type(
+            "Req",
+            (),
+            {
+                "request_id": "a1b2c3d4e5f6",
+                "native_unit": "EGP",
+                "amount_native": "50.00",
+                "fee_native": "0.00",
+                "pm_display_name": "Vodafone Cash",
+            },
+        )()
+        text = withdrawal_notifications.build_submission_text(request)
+        assert "مراجعة الطلب" in text
+        assert "a1b2c3d4" in text
+        assert "destination" not in text.lower()
