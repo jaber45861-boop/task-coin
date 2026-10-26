@@ -114,9 +114,9 @@ MSG_WORKER_REJECTED = (
 
 BUTTON_APPROVE = "✅ موافقة"
 BUTTON_REJECT = "❌ رفض"
-# Unified "return to the MAIN admin system dashboard" label — same
-# wording on every review module (deposit/withdrawal/support/task).
-BTN_DASHBOARD = "↩️ الرجوع إلى قائمة إدارة النظام"
+# Unified "return to the main admin dashboard" label — same wording on
+# every admin review section, so the admin has ONE consistent way back.
+BTN_DASHBOARD = "↩️ الرجوع إلى القائمة الرئيسية للإدارة"
 
 
 # ── Message / keyboard builders (presentation only) ──────────────────

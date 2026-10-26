@@ -86,6 +86,10 @@ OP_APPROVE = "approve"
 OP_FIELD = "field"
 OP_RETURN = "return"
 OP_REJECT = "reject"
+# Navigation-only token: re-opens the MAIN admin system dashboard
+# (read-only, shared render via admin_control — no request row is
+# read, no decision is made).
+OP_MENU = "menu"
 
 EDITABLE_FIELDS = ("title", "description", "target_ref", "reward")
 
@@ -129,6 +133,9 @@ BUTTON_RETURN = "↩️ إرجاع للتعديل"
 BUTTON_REJECT = "❌ رفض"
 BUTTON_LIST = "◀️ طلبات المعلّق"
 BUTTON_REFRESH = "🔄 تحديث"
+# Unified "return to the main admin dashboard" label — same wording on
+# every admin section, so the admin has ONE consistent way back.
+BTN_DASHBOARD = "↩️ الرجوع إلى القائمة الرئيسية للإدارة"
 PAGE_NEXT = "التالي ▶️"
 PAGE_PREV = "◀️ السابق"
 
@@ -203,6 +210,23 @@ def _callback(op: str, arg=None) -> str:
     return f"{CALLBACK_PREFIX}:{op}:{arg}"
 
 
+def menu_callback_data() -> str:
+    """Fixed navigation token → MAIN admin system dashboard."""
+    return _callback(OP_MENU)
+
+
+def _dashboard_row() -> list[InlineKeyboardButton]:
+    """One consistent back-to-dashboard button row (read-only nav)."""
+    return [
+        InlineKeyboardButton(BTN_DASHBOARD, callback_data=menu_callback_data())
+    ]
+
+
+def build_dashboard_back_keyboard() -> InlineKeyboardMarkup:
+    """Keyboard whose ONLY button returns to the main admin dashboard."""
+    return InlineKeyboardMarkup([_dashboard_row()])
+
+
 # ── Presentation builders (pure — no I/O, no authorization) ───────────
 
 
@@ -252,6 +276,7 @@ def build_list_keyboard(
     rows.append([InlineKeyboardButton(
         BUTTON_REFRESH, callback_data=_callback(OP_LIST)
     )])
+    rows.append(_dashboard_row())
     return InlineKeyboardMarkup(rows)
 
 
@@ -328,6 +353,7 @@ def build_detail_keyboard(request: TaskRequest) -> InlineKeyboardMarkup:
     rows.append([InlineKeyboardButton(
         BUTTON_LIST, callback_data=_callback(OP_LIST)
     )])
+    rows.append(_dashboard_row())
     return InlineKeyboardMarkup(rows)
 
 
@@ -343,16 +369,20 @@ def build_field_keyboard(request: TaskRequest) -> InlineKeyboardMarkup:
     rows.append([InlineKeyboardButton(
         BUTTON_LIST, callback_data=_callback(OP_LIST)
     )])
+    rows.append(_dashboard_row())
     return InlineKeyboardMarkup(rows)
 
 
 def build_prompt_keyboard(request: TaskRequest) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton(
-            "◀️ رجوع للطلب",
-            callback_data=_callback(OP_VIEW, request.request_id),
-        )
-    ]])
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(
+                "◀️ رجوع للطلب",
+                callback_data=_callback(OP_VIEW, request.request_id),
+            )
+        ],
+        _dashboard_row(),
+    ])
 
 
 def build_decided_text(request: TaskRequest, header: str) -> str:
@@ -425,7 +455,10 @@ async def taskrequests_command(update, context) -> None:
         await message.reply_text(MSG_ERROR)
         return
     if not items:
-        await message.reply_text(MSG_NO_REQUESTS)
+        await message.reply_text(
+            MSG_NO_REQUESTS,
+            reply_markup=build_dashboard_back_keyboard(),
+        )
         return
     await message.reply_text(
         build_list_text(items, page, pages),
@@ -443,7 +476,9 @@ async def _render_list(query, page: int) -> None:
         await _safe_answer(query, MSG_ERROR)
         return
     if not items:
-        await _safe_edit(query, MSG_NO_REQUESTS)
+        await _safe_edit(
+            query, MSG_NO_REQUESTS, build_dashboard_back_keyboard()
+        )
         return
     await _safe_edit(
         query,
@@ -598,6 +633,18 @@ async def task_request_callback(update, context) -> None:
     actor = _actor_id(update)
     if actor is None or not is_admin(actor):
         await _safe_answer(query, MSG_ADMIN_ONLY)
+        return
+
+    # ── NAVIGATION-ONLY: back to the MAIN admin dashboard ───────────
+    # Fixed token, no request data — the shared admin_control render
+    # re-checks authorization itself.
+    if getattr(query, "data", None) == menu_callback_data():
+        import admin_control  # local: admin_control imports this module
+
+        if not await admin_control.open_dashboard_reply(update, context):
+            await _safe_answer(query, MSG_ERROR)
+        else:
+            await _safe_answer(query, "↩️")
         return
 
     parsed = parse_callback(query.data)

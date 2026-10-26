@@ -1446,6 +1446,36 @@ class TestBackToMainDashboard(SupportTestBase):
         self.assertIsNone(_answered(update.callback_query))
         update.callback_query.message.reply_text.assert_not_awaited()
 
+    def test_queue_empty_and_cards_carry_dashboard_button(self) -> None:
+        # Empty queue → dashboard-ONLY keyboard.
+        text, markup = support_service.build_queue_page([], 1)
+        self.assertIn("لا توجد", text)
+        flat = [
+            b.callback_data
+            for row in markup.inline_keyboard
+            for b in row
+        ]
+        self.assertEqual(flat, [support_service.menu_callback_data()])
+
+        # Open inquiry card → back button present next to reply/close.
+        inquiry = self._closed_inquiry()
+        keyboard = support_service.build_inquiry_keyboard(inquiry)
+        flat = [
+            b.callback_data
+            for row in keyboard.inline_keyboard
+            for b in row
+        ]
+        self.assertIn(support_service.menu_callback_data(), flat)
+
+        # Reply prompt → back button present.
+        reply_kbd = support_service.build_reply_keyboard(inquiry.id)
+        flat = [
+            b.callback_data
+            for row in reply_kbd.inline_keyboard
+            for b in row
+        ]
+        self.assertIn(support_service.menu_callback_data(), flat)
+
 
 if __name__ == "__main__":
     unittest.main()

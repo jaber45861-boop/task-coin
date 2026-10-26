@@ -1755,5 +1755,36 @@ def test_dp_menu_group_chat_stays_silent(env) -> None:
     update.callback_query.message.reply_text.assert_not_awaited()
 
 
+def test_dp_empty_list_carries_dashboard_only_keyboard() -> None:
+    """The empty queue still offers a clear way back (no mutations)."""
+    text, markup = deposit_proof_admin.build_list_page([], 1)
+    assert text == deposit_proof_admin.MSG_NO_PENDING
+    assert _dashboard_buttons(markup) == [
+        deposit_proof_admin.menu_callback_data()
+    ]
+
+
+def test_dp_list_detail_and_confirm_carry_dashboard(env) -> None:
+    """Every review screen of the deposits section carries the button."""
+    req = _request(env)
+    proof = _new_proof(req.request_id, user_id=USER_A)
+
+    # Queue list (non-empty) → dashboard row present.
+    text, markup = deposit_proof_admin.build_list_page([proof], 1)
+    assert deposit_proof_admin.menu_callback_data() in _dashboard_buttons(markup)
+
+    # Detail card → dashboard row present (back-to-list kept).
+    detail = deposit_proof_admin.build_detail_keyboard(proof)
+    flat = _dashboard_buttons(detail)
+    assert deposit_proof_admin.page_callback_data(1) in flat
+    assert deposit_proof_admin.menu_callback_data() in flat
+
+    # Confirmation card → dashboard row present.
+    confirm = deposit_proof_admin.build_confirm_keyboard(proof, approve=True)
+    flat = _dashboard_buttons(confirm)
+    assert deposit_proof_admin.view_callback_data(proof.proof_id) in flat
+    assert deposit_proof_admin.menu_callback_data() in flat
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

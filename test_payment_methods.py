@@ -669,13 +669,19 @@ class TestListOrdering(PaymentMethodTestBase):
         self.assertLess(text.index("Alpha"), text.index("Beta"))
         self.assertLess(text.index("Beta"), text.index("Gamma"))
 
-        # Empty state is a concise Arabic message with no keyboard.
+        # Empty state is a concise Arabic message WITH the back-to-main
+        # dashboard button (no decision/menu buttons).
         store.delete_payment_method(ids[0])
         store.delete_payment_method(ids[1])
         store.delete_payment_method(ids[2])
         update = self._press("pm:list")
         self.assertEqual(_edited(update.callback_query), admin.MSG_LIST_EMPTY)
-        self.assertIsNone(_markup_of_edit(update.callback_query))
+        flat = [
+            b.callback_data
+            for row in _markup_of_edit(update.callback_query).inline_keyboard
+            for b in row
+        ]
+        self.assertEqual(flat, [admin.menu_callback_data()])
 
     def test_explicit_sort_order_is_honored(self) -> None:
         """14a. sort_order drives display order (id breaks ties)."""
@@ -783,7 +789,10 @@ class TestPersistenceAndPanels(PaymentMethodTestBase):
             for row in markup.inline_keyboard
             for b in row
         ]
-        self.assertEqual(callbacks, ["pm:help", "pm:list"])
+        self.assertEqual(
+            callbacks,
+            ["pm:help", "pm:list", admin.menu_callback_data()],
+        )
 
         # pm:help renders the pipe-form instructions.
         help_update = self._press("pm:help")
@@ -1209,7 +1218,7 @@ class TestAddWizard(WizardTestBase):
         self.assertIn("الملاحظات: -", text)
         self.assertEqual(
             self._buttons(_markup_of_edit(review.callback_query)),
-            ["pm:wconfirm", "pm:wmenu", "pm:wcancel"],
+            ["pm:wconfirm", "pm:wmenu", "pm:wcancel", admin.menu_callback_data()],
         )
         # The review page wrote NOTHING before confirmation.
         self.assertEqual(self._rows(), [])
@@ -2390,6 +2399,72 @@ class TestBotRegistrations(unittest.TestCase):
         ]
         self.assertEqual(len(theirs), 1)
         self.assertNotEqual(mine[0][1], theirs[0][1])
+
+
+# ════════════════════════════════════════════════════════════════════
+# H. Unified back-to-main-dashboard (pm:menu)
+# ════════════════════════════════════════════════════════════════════
+
+
+class TestBackToMainDashboard(PaymentMethodTestBase):
+    """Every payment-methods admin screen offers the unified back-to-
+    main-dashboard button; pressing pm:menu re-opens the dashboard."""
+
+    @staticmethod
+    def _b(markup) -> list[str]:
+        return [
+            button.callback_data
+            for row in markup.inline_keyboard
+            for button in row
+        ]
+
+    def test_panel_and_empty_list_carry_dashboard_back(self) -> None:
+        # /paymethods panel → back button present.
+        update = _update(ADMIN_A, "/paymethods")
+        _run(admin.paymethods_command(update, MagicMock()))
+        markup = update.message.reply_text.call_args[1]["reply_markup"]
+        self.assertIn(admin.menu_callback_data(), self._b(markup))
+
+        # Empty list state → a dashboard-ONLY keyboard (no mutations).
+        update = self._press("pm:list")
+        self.assertEqual(_edited(update.callback_query), admin.MSG_LIST_EMPTY)
+        self.assertEqual(
+            self._b(_markup_of_edit(update.callback_query)),
+            [admin.menu_callback_data()],
+        )
+
+    def test_status_after_action_carries_dashboard_back(self) -> None:
+        self._create()
+        update = self._press("pm:off:1")  # deactivate → _list_again_button
+        markup = _markup_of_edit(update.callback_query)
+        self.assertIn(admin.menu_callback_data(), self._b(markup))
+        self.assertIn("pm:list", self._b(markup))
+
+    def test_pm_menu_reopens_main_dashboard(self) -> None:
+        import admin_control
+
+        update = _callback(ADMIN_A, admin.menu_callback_data())
+        update.callback_query.message.reply_text = AsyncMock()
+        _run(admin.payment_method_callback(update, MagicMock()))
+        text = update.callback_query.message.reply_text.call_args[0][0]
+        self.assertIn(admin_control.OVERVIEW_HEADER, text)
+        self.assertEqual(_answered(update.callback_query), "↩️")
+
+    def test_pm_menu_non_admin_refused_no_mutation(self) -> None:
+        update = _callback(STRANGER, admin.menu_callback_data())
+        update.callback_query.message.reply_text = AsyncMock()
+        _run(admin.payment_method_callback(update, MagicMock()))
+        self.assertEqual(_answered(update.callback_query), admin.MSG_ADMIN_ONLY)
+        update.callback_query.message.reply_text.assert_not_awaited()
+
+    def test_pm_menu_group_chat_stays_silent(self) -> None:
+        update = _callback(
+            ADMIN_A, admin.menu_callback_data(), chat_type="group"
+        )
+        update.callback_query.message.reply_text = AsyncMock()
+        _run(admin.payment_method_callback(update, MagicMock()))
+        self.assertIsNone(_answered(update.callback_query))
+        update.callback_query.message.reply_text.assert_not_awaited()
 
 
 if __name__ == "__main__":

@@ -836,6 +836,12 @@ async def addchannel_cancel(
 
 # ── Admin: List Channels ─────────────────────────────────────────────
 
+# Unified "return to the main admin dashboard" label + its fixed
+# navigation token (read-only: opens the shared dashboard render).
+BTN_DASHBOARD = "↩️ الرجوع إلى القائمة الرئيسية للإدارة"
+CHANNEL_MENU_CALLBACK = "ch:menu"
+CHANNEL_MENU_RE = r"^ch:menu$"
+
 async def list_channels(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """List all mandatory subscription channels. Admin only.
 
@@ -859,7 +865,19 @@ async def list_channels(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
 
     if not CHANNELS:
-        await update.message.reply_text("📭 لا توجد قنوات اشتراك إجباري حالياً.")
+        await update.message.reply_text(
+            "📭 لا توجد قنوات اشتراك إجباري حالياً.",
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            BTN_DASHBOARD,
+                            callback_data=CHANNEL_MENU_CALLBACK,
+                        )
+                    ]
+                ]
+            ),
+        )
         return
 
     lines = ["📋 *قنوات الاشتراك الإجباري:*\n"]
@@ -873,8 +891,56 @@ async def list_channels(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             f"   required: {required_text}\n"
         )
 
-    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+    await update.message.reply_text(
+        "\n".join(lines),
+        parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        BTN_DASHBOARD,
+                        callback_data=CHANNEL_MENU_CALLBACK,
+                    )
+                ]
+            ]
+        ),
+    )
     logger.info("Channels listed by admin %d", user_id)
+
+
+async def channels_menu_callback(update, context) -> None:
+    """``ch:menu`` — read-only back to the MAIN admin system dashboard.
+
+    Private admin chat ONLY; re-checks authorization exactly like the
+    other admin sections and delegates the render to the SHARED
+    ``admin_control`` dashboard handler (no channel data is read).
+    """
+    query = getattr(update, "callback_query", None)
+    if query is None:
+        return
+    if _non_private_chat(update):
+        try:
+            await query.answer()
+        except Exception:  # pragma: no cover - fail-soft
+            pass
+        return
+    user_id = getattr(getattr(query, "from_user", None), "id", None)
+    if not isinstance(user_id, int) or not is_admin(user_id):
+        try:
+            await query.answer(text="⛔ هذا الأمر للمشرفين فقط.")
+        except Exception:  # pragma: no cover - fail-soft
+            pass
+        return
+    if not await admin_control.open_dashboard_reply(update, context):
+        try:
+            await query.answer(text="⛔ حدث خطأ، حاول مرة أخرى.")
+        except Exception:  # pragma: no cover - fail-soft
+            pass
+        return
+    try:
+        await query.answer(text="↩️")
+    except Exception:  # pragma: no cover - fail-soft
+        pass
 
 
 # ── Admin: Create Task ───────────────────────────────────────────────
@@ -2302,6 +2368,16 @@ def main() -> None:
     #    and approval flows through the ONE canonical creation service.
     app.add_handler(CallbackQueryHandler(
         task_request_admin.task_request_callback, pattern=r"^treq:",
+    ), group=5)
+
+    # Unified back-to-main-dashboard buttons: the rate section (rt:)
+    # and the channels section (ch:menu) render their section messages
+    # with a read-only button that re-opens the shared admin dashboard.
+    app.add_handler(CallbackQueryHandler(
+        rate_admin.rate_callback, pattern=r"^rt:",
+    ), group=5)
+    app.add_handler(CallbackQueryHandler(
+        channels_menu_callback, pattern=r"^ch:menu$",
     ), group=5)
 
     # MT-ADMIN-32/33: control-center navigation buttons (attention-

@@ -33,12 +33,18 @@ from __future__ import annotations
 
 import logging
 
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
 import rate_store
 from config import is_admin
 from rate_quote import RateQuoteError, canonical_timestamp_text
 from rate_store import RATE_TTL_SECONDS, RateStoreError
 
 logger = logging.getLogger(__name__)
+
+# ── Navigation-only callback vocabulary (rate section) ────────────────
+CB_PREFIX = "rt"
+OP_MENU = "menu"
 
 # ── Arabic UI strings ─────────────────────────────────────────────────
 MSG_ADMIN_ONLY = "⛔ هذا الأمر للمشرفين فقط."
@@ -104,6 +110,67 @@ def build_set_rate_text(quote) -> str:
     )
 
 
+BTN_DASHBOARD = "↩️ الرجوع إلى القائمة الرئيسية للإدارة"
+
+
+def menu_callback_data() -> str:
+    """Fixed navigation token → MAIN admin system dashboard."""
+    return f"{CB_PREFIX}:{OP_MENU}"
+
+
+def build_dashboard_back_keyboard() -> InlineKeyboardMarkup:
+    """Keyboard whose ONLY button returns to the main admin dashboard."""
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    BTN_DASHBOARD, callback_data=menu_callback_data()
+                )
+            ]
+        ]
+    )
+
+
+async def _safe_answer(query, text: str | None) -> None:
+    try:
+        if text:
+            await query.answer(text=text)
+        else:
+            await query.answer()
+    except Exception:
+        logger.debug("Could not answer rate callback", exc_info=True)
+
+
+async def rate_callback(update, context) -> None:
+    """``rt:`` navigation-only callbacks — back to the MAIN dashboard.
+
+    Private admin chat ONLY; re-checks authorization exactly like the
+    other sections, and delegates the render to the SHARED
+    ``admin_control`` dashboard handler.
+    """
+    query = getattr(update, "callback_query", None)
+    if query is None:
+        return
+    if _non_private_chat(update):
+        await _safe_answer(query, None)
+        return
+    if getattr(query, "data", None) != menu_callback_data():
+        await _safe_answer(query, MSG_EMERGENCY_ONLY)
+        return
+    actor = _actor_id(
+        getattr(getattr(query, "from_user", None), "id", None)
+    )
+    if actor is None or not is_admin(actor):
+        await _safe_answer(query, MSG_ADMIN_ONLY)
+        return
+    import admin_control  # local: admin_control imports this module
+
+    if not await admin_control.open_dashboard_reply(update, context):
+        await _safe_answer(query, MSG_ERROR)
+    else:
+        await _safe_answer(query, "↩️")
+
+
 # ── PTB handler ───────────────────────────────────────────────────────
 
 
@@ -132,7 +199,9 @@ async def setrate_command(update, context) -> None:
     # Exactly one token: "/setrate 48.5".  Extra words, missing args
     # and whitespace-wrapped junk are malformed input, not rates.
     if not body or len(body.split()) != 1:
-        await message.reply_text(MSG_USAGE)
+        await message.reply_text(
+            MSG_USAGE, reply_markup=build_dashboard_back_keyboard()
+        )
         return
 
     try:
@@ -140,7 +209,10 @@ async def setrate_command(update, context) -> None:
     except rate_store.ManualRateBlockedError:
         # Normal mode: the automatic source is healthy — this is an
         # operator-facing policy refusal, not a generic failure.
-        await message.reply_text(MSG_EMERGENCY_ONLY)
+        await message.reply_text(
+            MSG_EMERGENCY_ONLY,
+            reply_markup=build_dashboard_back_keyboard(),
+        )
         return
     except (RateQuoteError, RateStoreError) as exc:
         await message.reply_text(f"❌ {exc}")
@@ -151,4 +223,7 @@ async def setrate_command(update, context) -> None:
         await message.reply_text(MSG_ERROR)
         return
 
-    await message.reply_text(build_set_rate_text(quote))
+    await message.reply_text(
+        build_set_rate_text(quote),
+        reply_markup=build_dashboard_back_keyboard(),
+    )

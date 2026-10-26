@@ -573,5 +573,54 @@ class TestExistingFlowsUnchanged(ChannelsTestBase):
         self.assertIsNotNone(db.get_channel_from_db("ch_main"))
 
 
+# ════════════════════════════════════════════════════════════════════
+# I. Unified back-to-main-dashboard (channels section)
+# ════════════════════════════════════════════════════════════════════
+
+
+class TestChannelsBackToDashboard(ChannelsTestBase):
+    """The /listchannels admin screens (empty and populated) carry the
+    unified back-to-main-dashboard button; ch:menu re-opens it."""
+
+    def test_listchannels_empty_carries_back_button(self) -> None:
+        update = _update(ADMIN_ID, "/listchannels", chat_type="private")
+        _run(bot_mod.list_channels(update, self._ctx()))
+        text = update.message.reply_text.call_args[0][0]
+        self.assertIn("لا توجد قنوات", text)
+        markup = update.message.reply_text.call_args[1]["reply_markup"]
+        self.assertIn(bot_mod.CHANNEL_MENU_CALLBACK, self._buttons(markup))
+
+    def test_listchannels_populated_carries_back_button(self) -> None:
+        self._seed_channel()
+        update = _update(ADMIN_ID, "/listchannels", chat_type="private")
+        _run(bot_mod.list_channels(update, self._ctx()))
+        text = update.message.reply_text.call_args[0][0]
+        self.assertIn("Main Channel", text)
+        markup = update.message.reply_text.call_args[1]["reply_markup"]
+        self.assertIn(bot_mod.CHANNEL_MENU_CALLBACK, self._buttons(markup))
+
+    def test_ch_menu_reopens_main_dashboard(self) -> None:
+        update = _callback(ADMIN_ID, bot_mod.CHANNEL_MENU_CALLBACK)
+        update.callback_query.message.reply_text = mock.AsyncMock()
+        _run(bot_mod.channels_menu_callback(update, self._ctx()))
+        text = update.callback_query.message.reply_text.call_args[0][0]
+        self.assertIn(admin_control.OVERVIEW_HEADER, text)
+        self.assertEqual(_answered(update.callback_query), "↩️")
+
+    def test_ch_menu_non_admin_refused(self) -> None:
+        update = _callback(STRANGER, bot_mod.CHANNEL_MENU_CALLBACK)
+        update.callback_query.message.reply_text = mock.AsyncMock()
+        _run(bot_mod.channels_menu_callback(update, self._ctx()))
+        self.assertIn("للمشرفين", _answered(update.callback_query) or "")
+        update.callback_query.message.reply_text.assert_not_awaited()
+
+    def test_ch_menu_group_chat_stays_silent(self) -> None:
+        update = _callback(
+            ADMIN_ID, bot_mod.CHANNEL_MENU_CALLBACK, chat_type="group"
+        )
+        _run(bot_mod.channels_menu_callback(update, self._ctx()))
+        self.assertIsNone(_answered(update.callback_query))
+
+
 if __name__ == "__main__":
     unittest.main()

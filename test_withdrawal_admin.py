@@ -124,7 +124,9 @@ from withdrawal_admin import (  # isort: skip  (after fixtures)
     CONFIRM_REJECT_HEADER,
 )
 
-_CB_RE = re.compile(r"^wd:(page|view|askc|askr|doc|dor):[A-Za-z0-9_-]{1,64}$")
+_CB_RE = re.compile(
+    r"^wd:(page|view|askc|askr|doc|dor):[A-Za-z0-9_-]{1,64}$|^wd:menu$"
+)
 
 
 # ── Delegation spies (prove the handler calls the production service) ──
@@ -1112,6 +1114,43 @@ class TestBackToMainDashboard(AdminWithdrawalTestBase):
         _run(withdrawal_admin.withdrawal_callback(update, mock.MagicMock()))
         self.assertEqual(_answered(update.callback_query), MSG_ADMIN_ONLY)
         update.callback_query.message.reply_text.assert_not_awaited()
+
+    def test_46_list_page_and_detail_and_confirm_carry_dashboard(self) -> None:
+        # Queue list (populated) carries the back-to-dashboard row.
+        request = self._pending()
+        cmd = self._cmd()
+        list_markup = cmd.message.reply_text.call_args[1]["reply_markup"]
+        self.assertIn(
+            withdrawal_admin.menu_callback_data(), self._all_buttons(list_markup)
+        )
+
+        # Detail card carries it too.
+        detail = self._press(
+            withdrawal_admin.view_callback_data(request.request_id)
+        )
+        detail_markup = _markup_of_edit(detail.callback_query)
+        self.assertIn(
+            withdrawal_admin.menu_callback_data(),
+            self._all_buttons(detail_markup),
+        )
+
+        # Confirmation card carries it too.
+        confirm = self._press(
+            withdrawal_admin.ask_complete_callback_data(request.request_id)
+        )
+        confirm_markup = _markup_of_edit(confirm.callback_query)
+        self.assertIn(
+            withdrawal_admin.menu_callback_data(),
+            self._all_buttons(confirm_markup),
+        )
+
+    def test_47_empty_list_carries_dashboard_only_keyboard(self) -> None:
+        text, markup = withdrawal_admin.build_list_page([], 1)
+        self.assertEqual(text, withdrawal_admin.MSG_NO_PENDING)
+        self.assertEqual(
+            self._all_buttons(markup),
+            [withdrawal_admin.menu_callback_data()],
+        )
 
     def test_45_wd_menu_group_chat_stays_silent(self) -> None:
         update = _callback(

@@ -79,6 +79,10 @@ OP_DEPON = "depon"
 OP_DEPOFF = "depoff"
 OP_DEL = "del"
 OP_DEL_YES = "delyes"
+# Navigation-only token: re-opens the MAIN admin system dashboard
+# (read-only, shared render via admin_control — no method row is
+# read, no setting is changed).
+OP_MENU = "menu"
 
 # ── Interactive wizard ops (same pm: family, same strict grammar) ────
 # Wizard callbacks stay bounded lookup pointers: the staged state is
@@ -114,7 +118,7 @@ _WIZARD_OPS = _WIZARD_OPS_NO_ID | _WIZARD_OPS_WITH_ID
 _OPS_WITH_ID = frozenset(
     {OP_PAGE, OP_EDIT, OP_ON, OP_OFF, OP_DEPON, OP_DEPOFF, OP_DEL, OP_DEL_YES}
 ) | _WIZARD_OPS_WITH_ID
-_OPS_NO_ID = frozenset({OP_HELP, OP_LIST}) | _WIZARD_OPS_NO_ID
+_OPS_NO_ID = frozenset({OP_HELP, OP_LIST, OP_MENU}) | _WIZARD_OPS_NO_ID
 _ALL_OPS = _OPS_WITH_ID | _OPS_NO_ID
 
 # ── Bounds ────────────────────────────────────────────────────────────
@@ -177,6 +181,9 @@ BTN_DEPOSIT_ON = "🟢 تفعيل الإيداع"
 BTN_DEPOSIT_OFF = "🔴 تعطيل الإيداع"
 BTN_DELETE_CONFIRM = "🗑️ تأكيد الحذف"
 BTN_CANCEL = "↩️ إلغاء"
+# Unified "return to the main admin dashboard" label — same wording on
+# every admin section, so the admin has ONE consistent way back.
+BTN_DASHBOARD = "↩️ الرجوع إلى القائمة الرئيسية للإدارة"
 PAGE_NEXT = "التالي ▶️"
 PAGE_PREV = "◀️ السابق"
 
@@ -311,6 +318,23 @@ def parse_callback(data: object) -> tuple[str, int | None] | None:
     return op, value
 
 
+def menu_callback_data() -> str:
+    """Fixed navigation token → MAIN admin system dashboard."""
+    return f"{CB_PREFIX}:{OP_MENU}"
+
+
+def _dashboard_row() -> list[InlineKeyboardButton]:
+    """One consistent back-to-dashboard button row (read-only nav)."""
+    return [
+        InlineKeyboardButton(BTN_DASHBOARD, callback_data=menu_callback_data())
+    ]
+
+
+def build_dashboard_back_keyboard() -> InlineKeyboardMarkup:
+    """Keyboard whose ONLY button returns to the main admin dashboard."""
+    return InlineKeyboardMarkup([_dashboard_row()])
+
+
 def parse_add_form(body: object) -> tuple | None:
     """``cat | name | asset | network | provider | dest [| notes]``.
 
@@ -426,7 +450,8 @@ def build_panel_keyboard() -> InlineKeyboardMarkup:
             [
                 InlineKeyboardButton(BTN_ADD, callback_data=f"{CB_PREFIX}:{OP_HELP}"),
                 InlineKeyboardButton(BTN_LIST, callback_data=f"{CB_PREFIX}:{OP_LIST}"),
-            ]
+            ],
+            _dashboard_row(),
         ]
     )
 
@@ -501,7 +526,7 @@ def build_list_page(
     """One bounded page (oldest first).  Untrusted page ids clamped."""
     total = len(methods)
     if total == 0:
-        return MSG_LIST_EMPTY, None
+        return MSG_LIST_EMPTY, build_dashboard_back_keyboard()
 
     max_page = max(1, -(-total // PAGE_SIZE))  # ceil division
     try:
@@ -538,6 +563,7 @@ def build_list_page(
             )
         if nav:
             rows.append(nav)
+    rows.append(_dashboard_row())
     return "\n".join(lines).rstrip("\n"), InlineKeyboardMarkup(rows)
 
 
@@ -575,7 +601,8 @@ def build_delete_confirm(method: PaymentMethod) -> tuple[str, InlineKeyboardMark
                     InlineKeyboardButton(
                         BTN_CANCEL, callback_data=f"{CB_PREFIX}:{OP_LIST}"
                     ),
-                ]
+                ],
+                _dashboard_row(),
             ]
         ),
     )
@@ -593,13 +620,16 @@ def build_created_text(method: PaymentMethod) -> str:
 
 
 def _list_again_button() -> InlineKeyboardMarkup:
+    """Post-action keyboard: back to the methods list + clear way to the
+    main admin dashboard."""
     return InlineKeyboardMarkup(
         [
             [
                 InlineKeyboardButton(
                     BTN_LIST, callback_data=f"{CB_PREFIX}:{OP_LIST}"
                 )
-            ]
+            ],
+            _dashboard_row(),
         ]
     )
 
@@ -805,7 +835,8 @@ def _cancel_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(
                     BTN_WZ_CANCEL, callback_data=f"{CB_PREFIX}:{OP_WCANCEL}"
                 )
-            ]
+            ],
+            _dashboard_row(),
         ]
     )
 
@@ -840,6 +871,7 @@ def _options_keyboard(step: str, options: tuple[str, ...]) -> InlineKeyboardMark
             )
         ]
     )
+    rows.append(_dashboard_row())
     return InlineKeyboardMarkup(rows)
 
 
@@ -856,6 +888,7 @@ def _network_prompt_keyboard() -> InlineKeyboardMarkup:
                     BTN_WZ_CANCEL, callback_data=f"{CB_PREFIX}:{OP_WCANCEL}"
                 )
             ],
+            _dashboard_row(),
         ]
     )
 
@@ -873,6 +906,7 @@ def _instructions_keyboard() -> InlineKeyboardMarkup:
                     BTN_WZ_CANCEL, callback_data=f"{CB_PREFIX}:{OP_WCANCEL}"
                 )
             ],
+            _dashboard_row(),
         ]
     )
 
@@ -895,6 +929,7 @@ def build_review_keyboard() -> InlineKeyboardMarkup:
                     BTN_WZ_CANCEL, callback_data=f"{CB_PREFIX}:{OP_WCANCEL}"
                 )
             ],
+            _dashboard_row(),
         ]
     )
 
@@ -933,6 +968,7 @@ def _menu_keyboard(mode: str) -> InlineKeyboardMarkup:
                 ),
             ]
         )
+    rows.append(_dashboard_row())
     return InlineKeyboardMarkup(rows)
 
 
@@ -1795,6 +1831,18 @@ async def payment_method_callback(update, context) -> None:
         return
     op, ref = parsed
 
+    # ── NAVIGATION-ONLY: back to the MAIN admin dashboard ───────────
+    # Fixed token, no method reads — the shared admin_control render
+    # re-checks authorization itself.
+    if op == OP_MENU:
+        import admin_control  # local: admin_control imports this module
+
+        if not await admin_control.open_dashboard_reply(update, context):
+            await _safe_answer(query, MSG_ERROR)
+        else:
+            await _safe_answer(query, "↩️")
+        return
+
     try:
         # Wizard buttons: same pm: family, dispatched before the
         # method-id ops (their "ref" is an option/field index, never
@@ -1805,7 +1853,7 @@ async def payment_method_callback(update, context) -> None:
 
         if op == OP_HELP:
             await _safe_answer(query, None)
-            await _safe_edit(query, HELP_TEXT, None)
+            await _safe_edit(query, HELP_TEXT, build_dashboard_back_keyboard())
             return
 
         if op in (OP_LIST, OP_PAGE):
@@ -1825,7 +1873,9 @@ async def payment_method_callback(update, context) -> None:
 
         if op == OP_EDIT:
             await _safe_answer(query, None)
-            await _safe_edit(query, build_edit_template(method), None)
+            await _safe_edit(
+                query, build_edit_template(method), build_dashboard_back_keyboard()
+            )
             return
 
         if op in (OP_ON, OP_OFF):

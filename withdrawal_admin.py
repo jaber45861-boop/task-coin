@@ -139,9 +139,9 @@ BTN_CONFIRM_COMPLETE = "✅ تأكيد الإتمام"
 BTN_CONFIRM_REJECT = "✅ تأكيد الرفض"
 BTN_BACK = "⬅️ رجوع"
 BTN_LIST = "⬅️ القائمة"
-# Unified "return to the MAIN admin system dashboard" label — same
-# wording on every review module (deposit/withdrawal/support/task).
-BTN_DASHBOARD = "↩️ الرجوع إلى قائمة إدارة النظام"
+# Unified "return to the main admin dashboard" label — same wording on
+# every admin review section, so the admin has ONE consistent way back.
+BTN_DASHBOARD = "↩️ الرجوع إلى القائمة الرئيسية للإدارة"
 PAGE_NEXT = "التالي ▶️"
 PAGE_PREV = "◀️ السابق"
 
@@ -187,6 +187,18 @@ def do_reject_callback_data(request_id: str) -> str:
 def menu_callback_data() -> str:
     """Fixed navigation token → MAIN admin system dashboard."""
     return f"{CB_PREFIX}:{OP_MENU}"
+
+
+def _dashboard_row() -> list[InlineKeyboardButton]:
+    """One consistent back-to-dashboard button row (read-only nav)."""
+    return [
+        InlineKeyboardButton(BTN_DASHBOARD, callback_data=menu_callback_data())
+    ]
+
+
+def build_dashboard_back_keyboard() -> InlineKeyboardMarkup:
+    """Keyboard whose ONLY button returns to the main admin dashboard."""
+    return InlineKeyboardMarkup([_dashboard_row()])
 
 
 def parse_callback(data: object) -> tuple[str, object] | None:
@@ -266,7 +278,7 @@ def build_list_page(
     """
     total = len(requests)
     if total == 0:
-        return MSG_NO_PENDING, None
+        return MSG_NO_PENDING, build_dashboard_back_keyboard()
 
     max_page = max(1, -(-total // PAGE_SIZE))  # ceil division
     page = min(max(1, int(page)), max_page)
@@ -315,6 +327,7 @@ def build_list_page(
             )
         if nav:
             rows.append(nav)
+    rows.append(_dashboard_row())
 
     return "\n".join(lines), InlineKeyboardMarkup(rows)
 
@@ -387,6 +400,7 @@ def build_detail_keyboard(request) -> InlineKeyboardMarkup:
             )
         ]
     )
+    rows.append(_dashboard_row())
     return InlineKeyboardMarkup(rows)
 
 
@@ -423,7 +437,7 @@ def build_confirm_keyboard(request, *, complete: bool) -> InlineKeyboardMarkup:
     back = InlineKeyboardButton(
         BTN_BACK, callback_data=view_callback_data(request.request_id)
     )
-    return InlineKeyboardMarkup([[confirm], [back]])
+    return InlineKeyboardMarkup([[confirm], [back], _dashboard_row()])
 
 
 def _success_text(action: str, request_id: str) -> str:

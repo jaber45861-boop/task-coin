@@ -342,6 +342,7 @@ class TestDetailAndNavigation:
             f"treq:return:{rid}",
             f"treq:reject:{rid}",
             "treq:list",
+            admin.menu_callback_data(),
         ]
 
     def test_edit_opens_field_chooser(self, env):
@@ -462,9 +463,11 @@ class TestReturnAndReject:
         assert stored.decision_reason == "الصورة غير واضحة"
         assert stored.decided_by == ADMIN_A
         assert "ملاحظة: الصورة غير واضحة" in text
-        # decided request → only the list button remains
-        assert _buttons(reply.await_args.kwargs["reply_markup"]) == \
-            ["treq:list"]
+        # decided request → only the list + back-to-dashboard buttons
+        assert _buttons(reply.await_args.kwargs["reply_markup"]) == [
+            "treq:list",
+            admin.menu_callback_data(),
+        ]
         assert admin.INPUT_STATE_KEY not in context.user_data
 
     def test_reject_with_reason(self, env):
@@ -714,3 +717,70 @@ class TestRegistration:
         source = open(bot_mod.__file__, encoding="utf-8").read()
         assert source.count('"taskrequests"') == 1
         assert source.count("^treq:") == 1
+
+
+# ════════════════════════════════════════════════════════════════════
+# H. Unified back-to-main-dashboard (treq:menu)
+# ════════════════════════════════════════════════════════════════════
+
+
+class TestBackToMainDashboard:
+
+    def test_list_detail_prompt_carry_dashboard_back(self, env):
+        request = _create()
+
+        # Queue list → back button present next to the refresh button.
+        query, _ = _press("treq:list")
+        assert admin.menu_callback_data() in _buttons(_markup(query))
+
+        # Detail card → back button present.
+        query, _ = _press(f"treq:view:{request.request_id}")
+        assert admin.menu_callback_data() in _buttons(_markup(query))
+
+        # Field chooser → back button present.
+        query, _ = _press(f"treq:edit:{request.request_id}")
+        assert admin.menu_callback_data() in _buttons(_markup(query))
+
+        # Prompt (return note) → back button present.
+        context = _ctx()
+        query, _ = _press(
+            f"treq:return:{request.request_id}", context=context
+        )
+        assert admin.menu_callback_data() in _buttons(_markup(query))
+
+    def test_empty_queue_carries_dashboard_back(self, env):
+        reply = _command_reply()
+        text = _reply_text(reply)
+        assert text == admin.MSG_NO_REQUESTS
+        markup = reply.await_args.kwargs["reply_markup"]
+        assert _buttons(markup) == [admin.menu_callback_data()]
+
+    def test_treq_menu_reopens_main_dashboard(self, env):
+        import admin_control
+
+        query2 = mock.MagicMock()
+        query2.data = admin.menu_callback_data()
+        query2.answer = mock.AsyncMock()
+        query2.edit_message_text = mock.AsyncMock()
+        query2.message.reply_text = mock.AsyncMock()
+        update = mock.MagicMock()
+        update.callback_query = query2
+        update.effective_chat.type = "private"
+        update.effective_user.id = ADMIN_A
+        _run(admin.task_request_callback(update, _ctx()))
+        text = query2.message.reply_text.call_args[0][0]
+        assert admin_control.OVERVIEW_HEADER in text
+        assert _answered(query2) == "↩️"
+
+    def test_treq_menu_non_admin_refused(self, env):
+        query, _ = _press(admin.menu_callback_data(), actor=STRANGER)
+        assert _answered(query) == admin.MSG_ADMIN_ONLY
+
+    def test_treq_menu_group_chat_stays_silent(self, env):
+        query, _ = _press(
+            admin.menu_callback_data(),
+            actor=ADMIN_A,
+            chat_type="group",
+        )
+        assert _answered(query) is None
+

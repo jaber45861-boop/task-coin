@@ -134,9 +134,9 @@ BTN_OPEN = "فتح #{inquiry_id}"
 BTN_REPLY = "💬 رد"
 BTN_CLOSE = "✅ إغلاق"
 BTN_CANCEL_REPLY = "❌ إلغاء الرد"
-# Unified "return to the MAIN admin system dashboard" label — same
-# wording on every review module (deposit/withdrawal/support/task).
-BTN_DASHBOARD = "↩️ الرجوع إلى قائمة إدارة النظام"
+# Unified "return to the main admin dashboard" label — same wording on
+# every admin review section, so the admin has ONE consistent way back.
+BTN_DASHBOARD = "↩️ الرجوع إلى القائمة الرئيسية للإدارة"
 PAGE_NEXT = "التالي ▶️"
 PAGE_PREV = "◀️ السابق"
 
@@ -265,7 +265,7 @@ def build_queue_page(
     """
     total = len(inquiries)
     if total == 0:
-        return MSG_NO_INQUIRIES, None
+        return MSG_NO_INQUIRIES, InlineKeyboardMarkup([_dashboard_row()])
 
     max_page = max(1, -(-total // PAGE_SIZE))  # ceil division
     try:
@@ -311,6 +311,7 @@ def build_queue_page(
             )
         if nav:
             rows.append(nav)
+    rows.append(_dashboard_row())
 
     return "\n".join(lines), InlineKeyboardMarkup(rows)
 
@@ -346,7 +347,7 @@ def build_detail_text(
 def build_inquiry_keyboard(
     inquiry: SupportInquiry,
 ) -> InlineKeyboardMarkup | None:
-    """[ 💬 رد ] [ ✅ إغلاق ] — only while the inquiry is open."""
+    """[ 💬 رد ] [ ✅ إغلاق ] + back-to-dashboard — only while open."""
     if not inquiry.is_open:
         return None
     return InlineKeyboardMarkup(
@@ -360,7 +361,8 @@ def build_inquiry_keyboard(
                     BTN_CLOSE,
                     callback_data=admin_callback_data(OP_CLOSE, inquiry.id),
                 ),
-            ]
+            ],
+            _dashboard_row(),
         ]
     )
 
@@ -373,7 +375,8 @@ def build_reply_keyboard(inquiry_id: int) -> InlineKeyboardMarkup:
                     BTN_CANCEL_REPLY,
                     callback_data=admin_callback_data(OP_CANCEL, inquiry_id),
                 )
-            ]
+            ],
+            _dashboard_row(),
         ]
     )
 
@@ -383,12 +386,17 @@ def menu_callback_data() -> str:
     return f"{CB_ADMIN}:{OP_MENU}"
 
 
+def _dashboard_row() -> list[InlineKeyboardButton]:
+    """One consistent back-to-dashboard button row (read-only nav)."""
+    return [
+        InlineKeyboardButton(BTN_DASHBOARD, callback_data=menu_callback_data())
+    ]
+
+
 def build_closed_keyboard() -> InlineKeyboardMarkup:
     """Post-close keyboard: a clear way back to the MAIN admin system
     dashboard (the inquiry itself stays closed — no re-open buttons)."""
-    return InlineKeyboardMarkup(
-        [[InlineKeyboardButton(BTN_DASHBOARD, callback_data=menu_callback_data())]]
-    )
+    return InlineKeyboardMarkup([_dashboard_row()])
 
 
 def build_notification_text(
