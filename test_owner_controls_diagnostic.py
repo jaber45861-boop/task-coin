@@ -8,9 +8,11 @@ ever touched, and no session material is ever logged.
 
 Ownership source of truth (``tasks.advertiser_id`` does NOT exist —
 verified in db.py): ``task_funding.advertiser_id`` compared against
-the verified initData identity.  The page renders a display-only
-owner indicator from that boolean; no management controls exist
-because the backend exposes no owner task-management endpoint.
+the verified initData identity (with the task_data.approver creator
+identity as the primary source).  The page renders the owner
+indicator from that boolean and exposes the owner management controls
+(«تعديل» / pause / resume / archive) which call the real owner
+endpoints — every mutation is re-authorized server-side.
 
 Run:
     python3 -m pytest test_owner_controls_diagnostic.py -v
@@ -208,16 +210,23 @@ class TestFrontendOwnerIndicator:
                        "أنت مالك هذه المهمة"):
             assert marker in content, f"missing owner marker: {marker}"
 
-    def test_no_unimplemented_management_buttons(self):
-        """No edit/pause/resume/archive controls: the backend has no
-        owner task-management endpoint, so the page must not imply
-        one exists.  The only mutating calls remain start/submit."""
+    def test_owner_management_wired_to_real_endpoints(self):
+        """The owner management controls are rendered from the server
+        boolean and wired ONLY to the real owner task-management
+        endpoints.  No debt paths exist (archive is the POST-based
+        soft delete — no HTTP DELETE anywhere), and the plain user
+        read flow is untouched (one LIST_URL read, one start, two
+        submit call-sites)."""
         content = self._tasks_js()
-        for banned in ("task-edit", "task-delete", "task-pause",
-                       "task-resume", "task-archive", "task-manage",
-                       "PUT", "PATCH", "DELETE"):
-            assert banned not in content, \
-                f"unimplemented management control found: {banned}"
+        # The controls must be wired to their real backend endpoints.
+        assert "PATCH" in content
+        assert "/api/tasks/${task.id}/owner" in content
+        assert "/api/tasks/${task.id}/pause" in content
+        assert "/api/tasks/${task.id}/resume" in content
+        assert "/api/tasks/${task.id}/archive" in content
+        # Archive stays a confirmed POST (soft delete) — never DELETE.
+        assert '"DELETE"' not in content
+        # The normal user flow is unchanged:
         assert content.count("fetch(LIST_URL") == 1
         assert content.count("`/api/tasks/${task.id}/submit`") == 2
         assert content.count("`/api/tasks/${task.id}/start`") == 1
@@ -228,21 +237,20 @@ class TestFrontendOwnerIndicator:
         assert "task-owner-badge" not in completed, \
             "the owner indicator must not disturb the terminal state"
 
-    def test_index_html_loads_tasks_js_without_cache_buster(self):
+    def test_index_html_loads_tasks_js_with_cache_buster(self):
         """index.html must load js/tasks.js from a static path derived
-        from the test file location; only js/tasks.js or js/tasks.js?v=2
-        are allowed, no other path or cache-buster value."""
+        from the test file location, optionally with an integer
+        cache-buster (the version bump is what forces a browser to
+        refetch the fixed script — no other path is allowed)."""
         import re
 
         with _INDEX_HTML_PATH.open(encoding="utf-8") as fh:
             html = fh.read()
         # Expected script tag: <script src="js/tasks.js"></script>
-        # or <script src="js/tasks.js?v=2"></script>
+        # or <script src="js/tasks.js?v=3"></script>
         assert re.search(
-            r'src="js/tasks\.js(\?v=2)?"', html
+            r'src="js/tasks\.js(\?v=\d+)?"', html
         ), (
-            "index.html must load js/tasks.js (optionally ?v=2) "
-            f"from static path. HTML snippet: {html!r}"
+            "index.html must load js/tasks.js (optional integer "
+            f"cache-buster). HTML snippet: {html!r}"
         )
-        # No other cache-buster values allowed (the regex above already
-        # anchors to js/tasks.js optionally followed by ?v=2).

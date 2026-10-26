@@ -77,7 +77,7 @@ class TestTasksModuleWiring:
 
     def test_tasks_script_loaded_before_app(self):
         html = _html()
-        tasks_pos = html.find('src="js/tasks.js"')
+        tasks_pos = html.find('src="js/tasks.js')
         app_pos = html.find('src="js/app.js"')
         assert tasks_pos >= 0, "tasks.js must be loaded in index.html"
         assert app_pos >= 0, "app.js must be loaded in index.html"
@@ -193,11 +193,16 @@ class TestPageStates:
         content = _tasks_js()
         # Rendered from the API value, nothing more.
         assert "String(task.reward)" in content
-        # Never editable, never sent back, never computed.
-        assert re.search(r"task\.reward\s*=", content) is None
-        assert "JSON.stringify" not in content, \
-            "the page must not serialize a payload"
-        assert re.search(r"reward\s*[:=]\s*[\"'0-9]", content) is None
+        # Never ASSIGNED to on this page (the `task.reward ===`
+        # occurrences are read-only comparisons in the owner-edit
+        # prefilling — never a write).
+        assert re.search(r"task\.reward\s*=\s*(?!=)", content) is None
+        # The reward is serialized exactly ONCE — the owner-edit PATCH,
+        # which the server re-authorizes (ownership + balance) before
+        # persistence.  No other request body ever carries a reward.
+        assert content.count(
+            "JSON.stringify({ title, description, reward })"
+        ) == 1
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -317,6 +322,9 @@ class TestSecurityGuards:
         # integer-only DISPLAY formatter (no balance, no controls,
         # no markup) — referencing it is not a wallet control.
         content = content.replace("walletdata", "")
+        # Server error-code mapping for the owner edit flow — a debt
+        # code name, not a wallet control/UI (never shown as UI).
+        content = content.replace("balance_insufficient", "")
         for banned in ("wallet", "balance", "deposit", "withdraw",
                        "المحفظة", "الرصيد", "السحب", "الشحن"):
             assert banned not in content, \

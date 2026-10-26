@@ -51,7 +51,16 @@ const Tasks = (() => {
         task_modified_ok: 'تم تعديل المهمة بنجاح',
         task_paused_ok: 'تم إيقاف المهمة مؤقتاً',
         task_resumed_ok: 'تم استئناف المهمة',
-        task_deleted_ok: 'تم إلغاء المهمة بنجاح'
+        task_deleted_ok: 'تم إلغاء المهمة بنجاح',
+        not_owner: 'أنت لست صاحب هذه المهمة',
+        invalid_request: 'الطلب غير صالح',
+        invalid_payload: 'بيانات التعديل غير صالحة',
+        balance_insufficient: 'رصيدك غير كافٍ لتغطية الزيادة في المكافأة',
+        task_archived: 'لا يمكن تعديل مهمة مؤرشفة',
+        already_paused: 'المهمة متوقفة مؤقتاً مسبقاً',
+        not_paused: 'المهمة ليست متوقفة مؤقتاً',
+        already_archived: 'المهمة مؤرشفة مسبقاً',
+        confirmation_required: 'تأكيد مطلوب قبل الأرشفة'
     };
 
     // Exactly the three statuses the backend supports.
@@ -367,8 +376,8 @@ const Tasks = (() => {
                 mgmtBtns.appendChild(modifyBtn);
             }
 
-            // Store reference for later use - will be appended after awaiting_decision check
-            window.__taskOwnerManagement = mgmtBtns;
+            // The management controls live inside the card's action row.
+            actions.appendChild(mgmtBtns);
         }
 
         // A referral claim or manual proof is already awaiting its
@@ -605,6 +614,340 @@ const Tasks = (() => {
         }
         _showNotice(_messageFor(data), 'error');
     }
+
+    /* ── Owner task management (MT-MINIAPP-USER-TASK-MANAGEMENT) ──
+     * Rendered ONLY inside the ``is_owner`` branch; every mutation is
+     * re-authorized server-side (the task's stored creator / funder
+     * record) — the browser never chooses the owner.  The edit dialog
+     * opens prefilled with the task's current values and PATCHes the
+     * owner endpoint; pause/resume/archive POST their own endpoints.
+     */
+
+    function _openDialog(overlay) {
+        if (overlay && typeof document.body.appendChild === 'function') {
+            document.body.appendChild(overlay);
+        }
+        return overlay;
+    }
+
+    function _closeDialog(overlay) {
+        if (overlay && typeof overlay.remove === 'function') {
+            overlay.remove();
+        }
+    }
+
+    function _esc(value) {
+        const text = String(value == null ? '' : value);
+        return text
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;');
+    }
+
+    async function pauseTask(task, button) {
+        if (busy) {
+            return;
+        }
+        busy = true;
+        _haptic();
+        _hideNotice();
+        if (button) {
+            button.disabled = true;
+        }
+
+        let data = null;
+        let ok = false;
+        try {
+            const response = await fetch(`/api/tasks/${task.id}/pause`, {
+                method: 'POST',
+                headers: _headers()
+            });
+            data = await _parse(response);
+            ok = response.ok && data && data.ok === true;
+        } catch (error) {
+            ok = false;
+        }
+
+        busy = false;
+        if (button) {
+            button.disabled = false;
+        }
+
+        if (ok) {
+            _replaceTask(Object.assign({}, task, { paused: true }));
+            _showNotice(data.message || ERROR_MESSAGES.task_paused_ok, 'success');
+            return;
+        }
+        _showNotice(_messageFor(data), 'error');
+    }
+
+    async function resumeTask(task, button) {
+        if (busy) {
+            return;
+        }
+        busy = true;
+        _haptic();
+        _hideNotice();
+        if (button) {
+            button.disabled = true;
+        }
+
+        let data = null;
+        let ok = false;
+        try {
+            const response = await fetch(`/api/tasks/${task.id}/resume`, {
+                method: 'POST',
+                headers: _headers()
+            });
+            data = await _parse(response);
+            ok = response.ok && data && data.ok === true;
+        } catch (error) {
+            ok = false;
+        }
+
+        busy = false;
+        if (button) {
+            button.disabled = false;
+        }
+
+        if (ok) {
+            _replaceTask(Object.assign({}, task, { paused: false }));
+            _showNotice(data.message || ERROR_MESSAGES.task_resumed_ok, 'success');
+            return;
+        }
+        _showNotice(_messageFor(data), 'error');
+    }
+
+    async function archiveTask(task) {
+        if (busy) {
+            return;
+        }
+        busy = true;
+        _haptic();
+        _hideNotice();
+
+        let data = null;
+        let ok = false;
+        try {
+            const headers = _headers();
+            headers['Content-Type'] = 'application/json';
+            const response = await fetch(`/api/tasks/${task.id}/archive`, {
+                method: 'POST',
+                headers: headers,
+                body: '{"confirm":true}'
+            });
+            data = await _parse(response);
+            ok = response.ok && data && data.ok === true;
+        } catch (error) {
+            ok = false;
+        }
+
+        busy = false;
+
+        if (ok) {
+            tasksCache = tasksCache.filter((t) => t.id !== task.id);
+            _renderTasks(tasksCache);
+            _showNotice(data.message || ERROR_MESSAGES.task_deleted_ok, 'success');
+            return;
+        }
+        _showNotice(_messageFor(data), 'error');
+    }
+
+    function confirmDeleteTask(task, button) {
+        if (busy) {
+            return;
+        }
+        _haptic();
+
+        const overlay = document.createElement('div');
+        overlay.className = 'taskreq-overlay';
+        overlay.setAttribute('data-testid', 'taskdel-overlay');
+        overlay.innerHTML = `
+            <div class="taskreq-card" role="dialog" aria-modal="true"
+                 aria-label="حذف المهمة">
+                <div class="taskreq-head">
+                    <h3 class="taskreq-title">حذف المهمة</h3>
+                    <button type="button" class="taskreq-close"
+                            data-testid="taskdel-close" aria-label="إغلاق">✕</button>
+                </div>
+                <div class="taskedit-body">
+                    <p class="taskedit-confirm-text">${ERROR_MESSAGES.task_confirm_delete}</p>
+                    <div class="taskedit-actions">
+                        <button type="button" class="taskreq-submit taskedit-danger"
+                                data-testid="taskdel-confirm">نعم، احذف المهمة</button>
+                        <button type="button" class="taskedit-cancel"
+                                data-testid="taskdel-cancel">إلغاء</button>
+                    </div>
+                </div>
+            </div>`;
+        _openDialog(overlay);
+
+        const closeBtn = overlay.querySelector('[data-testid="taskdel-close"]');
+        if (closeBtn) {
+            closeBtn.addEventListener('click', () => _closeDialog(overlay));
+        }
+        const cancelBtn = overlay.querySelector('[data-testid="taskdel-cancel"]');
+        if (cancelBtn) {
+            cancelBtn.addEventListener('click', () => _closeDialog(overlay));
+        }
+        const confirmBtn = overlay.querySelector('[data-testid="taskdel-confirm"]');
+        if (confirmBtn) {
+            confirmBtn.addEventListener('click', () => {
+                _closeDialog(overlay);
+                archiveTask(task);
+            });
+        }
+    }
+
+
+    function modifyTask(task, button) {
+        if (busy) {
+            return;
+        }
+        _haptic();
+
+        const overlay = document.createElement('div');
+        overlay.className = 'taskreq-overlay';
+        overlay.setAttribute('data-testid', 'taskedit-overlay');
+        const currentReward = typeof task.reward === 'number'
+            ? task.reward
+            : (parseInt(task.reward, 10) || 0);
+        const currentTitle = _esc(task.title || '');
+        const currentDescription = _esc(task.description || '');
+
+        overlay.innerHTML = `
+            <div class="taskreq-card" role="dialog" aria-modal="true"
+                 aria-label="تعديل المهمة">
+                <div class="taskreq-head">
+                    <h3 class="taskreq-title">تعديل المهمة</h3>
+                    <button type="button" class="taskreq-close"
+                            data-testid="taskedit-close" aria-label="إغلاق">✕</button>
+                </div>
+                <div class="taskedit-body">
+                    <div class="taskreq-error taskedit-error"
+                         data-testid="taskedit-error" hidden></div>
+                    <label class="taskedit-label" for="taskedit-title">عنوان المهمة</label>
+                    <input type="text" id="taskedit-title" class="taskedit-input"
+                           data-testid="taskedit-title" maxlength="200"
+                           value="${currentTitle}">
+                    <label class="taskedit-label" for="taskedit-desc">وصف المهمة</label>
+                    <textarea id="taskedit-desc" class="taskedit-input taskedit-textarea"
+                              data-testid="taskedit-desc"
+                              maxlength="1000">${currentDescription}</textarea>
+                    <label class="taskedit-label" for="taskedit-reward">المكافأة (USDT)</label>
+                    <input type="number" id="taskedit-reward" class="taskedit-input"
+                           data-testid="taskedit-reward" min="0" step="1"
+                           value="${currentReward}">
+                    <p class="taskedit-hint">زيادة المكافأة تتطلب رصيداً كافياً في محفظتك.</p>
+                    <div class="taskedit-actions">
+                        <button type="button" class="taskreq-submit"
+                                data-testid="taskedit-save">حفظ التعديلات</button>
+                        <button type="button" class="taskedit-cancel"
+                                data-testid="taskedit-cancel">إلغاء</button>
+                    </div>
+                </div>
+            </div>`;
+        _openDialog(overlay);
+
+        const closeBtn = overlay.querySelector('[data-testid="taskedit-close"]');
+        if (closeBtn) {
+            closeBtn.addEventListener('click', () => _closeDialog(overlay));
+        }
+        const cancelBtn = overlay.querySelector('[data-testid="taskedit-cancel"]');
+        if (cancelBtn) {
+            cancelBtn.addEventListener('click', () => _closeDialog(overlay));
+        }
+        const saveBtn = overlay.querySelector('[data-testid="taskedit-save"]');
+        if (saveBtn) {
+            saveBtn.addEventListener('click', () => {
+                saveTaskEdits(task, overlay, saveBtn);
+            });
+        }
+    }
+
+    async function saveTaskEdits(task, overlay, saveBtn) {
+        if (busy) {
+            return;
+        }
+
+        const errorEl = overlay.querySelector('[data-testid="taskedit-error"]');
+        const showDialogError = (message) => {
+            if (!errorEl) {
+                return;
+            }
+            errorEl.textContent = message;
+            errorEl.hidden = false;
+        };
+
+        const titleValue = (overlay.querySelector('[data-testid="taskedit-title"]') || {}).value;
+        const descValue = (overlay.querySelector('[data-testid="taskedit-desc"]') || {}).value;
+        const rewardValue = (overlay.querySelector('[data-testid="taskedit-reward"]') || {}).value;
+        const title = String(titleValue == null ? '' : titleValue).trim();
+        const description = String(descValue == null ? '' : descValue).trim();
+        const rewardRaw = String(rewardValue == null ? '' : rewardValue).trim();
+
+        if (!title) {
+            showDialogError('عنوان المهمة لا يمكن أن يكون فارغاً');
+            return;
+        }
+        if (!description) {
+            showDialogError('وصف المهمة لا يمكن أن يكون فارغاً');
+            return;
+        }
+
+        let reward = rewardRaw === ''
+            ? (typeof task.reward === 'number' ? task.reward : (parseInt(task.reward, 10) || 0))
+            : parseInt(rewardRaw, 10);
+        if (Number.isNaN(reward) || reward < 0) {
+            showDialogError('المكافأة يجب أن تكون رقماً صحيحاً غير سالب');
+            return;
+        }
+
+        busy = true;
+        _haptic();
+        _hideNotice();
+        if (saveBtn) {
+            saveBtn.disabled = true;
+        }
+
+        let data = null;
+        let ok = false;
+        try {
+            const headers = _headers();
+            headers['Content-Type'] = 'application/json';
+            const response = await fetch(`/api/tasks/${task.id}/owner`, {
+                method: 'PATCH',
+                headers: headers,
+                body: JSON.stringify({ title, description, reward })
+            });
+            data = await _parse(response);
+            ok = response.ok && data && data.ok === true;
+        } catch (error) {
+            ok = false;
+        }
+
+        busy = false;
+
+        if (ok) {
+            _closeDialog(overlay);
+            const updated = data && data.task
+                ? Object.assign({}, task, data.task)
+                : Object.assign({}, task, { title, description, reward });
+            _replaceTask(updated);
+            _showNotice(
+                (data && data.message) || ERROR_MESSAGES.task_modified_ok,
+                'success'
+            );
+            return;
+        }
+
+        if (saveBtn) {
+            saveBtn.disabled = false;
+        }
+        showDialogError(_messageFor(data));
+    }
+
 
     return {
         render,

@@ -99,7 +99,7 @@ class TestReviewerModuleWiring:
 
     def test_review_script_loaded_before_app(self):
         html = _html()
-        tasks_pos = html.find('src="js/tasks.js"')
+        tasks_pos = html.find('src="js/tasks.js')
         review_pos = html.find('src="js/review.js"')
         app_pos = html.find('src="js/app.js"')
         assert review_pos >= 0, "review.js must be loaded in index.html"

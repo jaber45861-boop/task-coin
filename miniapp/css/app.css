@@ -1408,6 +1408,129 @@ body[data-page="profile"] .app-content {
     cursor: default;
 }
 
+/* ── Owner task management (MT-MINIAPP-USER-TASK-MANAGEMENT) ── */
+.task-owner-badge {
+    flex: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 32px;
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--gold-color);
+    background-color: rgba(250, 204, 21, 0.08);
+    border: 1px solid rgba(250, 204, 21, 0.35);
+    border-radius: 999px;
+    padding: 4px 12px;
+}
+
+.task-mgmt-buttons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    width: 100%;
+}
+
+.task-mgmt-btn {
+    flex: 1;
+    min-width: 88px;
+    min-height: 36px;
+    padding: 7px 10px;
+    border-radius: 10px;
+    border: 1px solid var(--text-secondary);
+    background-color: var(--bg-secondary);
+    color: var(--home-text);
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+}
+
+.task-mgmt-btn:disabled {
+    opacity: 0.55;
+    cursor: default;
+}
+
+.task-mgmt-modify {
+    border-color: var(--accent-color);
+    color: var(--accent-color);
+}
+
+.taskedit-body {
+    padding: 14px 16px 18px;
+}
+
+.taskedit-label {
+    display: block;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--home-text-secondary);
+    margin: 12px 0 5px;
+}
+
+.taskedit-input {
+    width: 100%;
+    box-sizing: border-box;
+    min-height: 40px;
+    padding: 8px 12px;
+    border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background-color: var(--bg-secondary);
+    color: var(--home-text);
+    font-size: 14px;
+}
+
+.taskedit-textarea {
+    min-height: 84px;
+    resize: vertical;
+}
+
+.taskedit-hint {
+    font-size: 12px;
+    color: var(--text-secondary);
+    margin: 8px 0 4px;
+}
+
+.taskedit-actions {
+    display: flex;
+    gap: 10px;
+    margin-top: 16px;
+}
+
+.taskedit-actions .taskreq-submit,
+.taskedit-cancel {
+    flex: 1;
+    min-width: 100px;
+    min-height: 42px;
+    padding: 9px 12px;
+    border-radius: 12px;
+    border: 0;
+    font-size: 14px;
+    font-weight: 700;
+    cursor: pointer;
+}
+
+.taskedit-cancel {
+    background-color: var(--bg-secondary);
+    color: var(--text-secondary);
+    border: 1px solid var(--text-secondary);
+}
+
+.taskedit-danger {
+    background-color: #dc2626 !important;
+    color: #fff !important;
+}
+
+.taskedit-confirm-text {
+    font-size: 14px;
+    line-height: 1.7;
+    color: var(--home-text);
+}
+
+.taskreq-error.taskedit-error {
+    margin: 0 0 4px;
+}
+
 .task-join-btn {
     border-color: var(--text-muted);
     box-shadow: none;

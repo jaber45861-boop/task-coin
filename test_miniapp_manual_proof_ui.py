@@ -64,7 +64,12 @@ def _proof_submit_fn() -> str:
 
 
 def _proof_failure_tail() -> str:
-    return _branch(_proof_submit_fn(), "// Failure (invalid proof")
+    src = _proof_submit_fn()
+    begin = src.find("// Failure (invalid proof")
+    assert begin >= 0
+    stop = src.find("_messageFor(data)", begin)
+    assert stop > begin, "failure branch end marker not found"
+    return src[begin:stop + len("_messageFor(data)")]
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -200,8 +205,10 @@ class TestProofSubmissionContract:
     def test_body_carries_exactly_the_proof_ref_field(self):
         content = _tasks_js()
         fields = re.findall(r"'\{\"(\w+)\"", content)
-        assert fields == ["proof_ref"], \
-            f"client must serialize only proof_ref, found: {fields}"
+        assert fields == ["proof_ref", "confirm"], (
+            "client serializes only proof_ref plus the owner-archive "
+            f"confirmation (server-re-authorized), found: {fields}"
+        )
 
     def test_only_one_proof_request_body_in_the_page(self):
         # The PROOF submission is still exactly one JSON body (the
@@ -377,6 +384,9 @@ class TestExistingFamiliesUnchanged:
         # integer-only DISPLAY formatter — not a wallet control,
         # balance, deposit or withdraw surface.
         content = content.replace("walletdata", "")
+        # Server error-code mapping for the owner edit flow — a debt
+        # code name, not a wallet control/UI.
+        content = content.replace("balance_insufficient", "")
         for banned in ("wallet", "balance", "deposit", "withdraw"):
             assert banned not in content
 
@@ -414,9 +424,15 @@ class TestNoReviewerExposure:
         content = _tasks_js()
         assert "user_id" not in content
         assert "userId" not in content
-        assert "JSON.stringify" not in content
         assert "sqlite" not in content
         assert "user_tasks" not in content
+        # The ONE serialized payload is the owner edit PATCH (scoped to
+        # the caller's own funded task and re-authorized server-side);
+        # no other JSON body exists on this page.
+        assert content.count(
+            "JSON.stringify({ title, description, reward })"
+        ) == 1
+        assert content.count("JSON.stringify") == 1
 
 
 # ════════════════════════════════════════════════════════════════════

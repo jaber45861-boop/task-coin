@@ -626,9 +626,11 @@ class TestUiAndApi:
         assert "String(task.reward)" in content
         assert "toFixed" not in content
         assert "parseFloat" not in content
-        # Never hardcoded reward data, never an assignment to reward.
+        # Never hardcoded reward data, never an assignment to reward
+        # (the `task.reward ===` occurrences are read-only comparisons
+        # in the owner-edit dialog prefilling — never writes).
         assert re.search(r"reward\s*[:=]\s*[\"'0-9]", content) is None
-        assert re.search(r"task\.reward\s*=", content) is None
+        assert re.search(r"task\.reward\s*=\s*(?!=)", content) is None
         # The integer-only formatter loads before the tasks page.
         html = _read("miniapp/index.html")
         assert html.index("js/wallet-data.js") < html.index("js/tasks.js")

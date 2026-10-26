@@ -83,6 +83,14 @@ function collect(node, testid, out) {
     for (const child of node._children || []) collect(child, testid, out);
 }
 
+function allTestIds(node, out) {
+    if (!node) return out;
+    const tid = node.getAttribute ? node.getAttribute('data-testid') : null;
+    if (tid) out.push(tid);
+    for (const child of node._children || []) allTestIds(child, out);
+    return out;
+}
+
 async function renderTasks(tasksPayload) {
     globalThis.document = { createElement: (tag) => makeEl(tag) };
     globalThis.window = {};
@@ -111,6 +119,7 @@ async function renderTasks(tasksPayload) {
         return {
             status: status,
             hasOwnerBadge: badges.length === 1,
+            allActionIds: allTestIds(actions, []),
             actionChildren: (actions ? actions._children : []).map(
                 (child) => child.getAttribute('data-testid')
             ),
@@ -174,14 +183,23 @@ class TestOwnerBadgeRendering:
         # the badge testid plus the start button for this status).
         assert "task-owner-badge" in card["actionChildren"]
         assert card["status"] == "available"
+        # The owner edit control must actually be in the DOM tree: the
+        # «تعديل» management button lives in its own container inside
+        # task-actions (recursively scanned ids).
+        assert "task-mgmt-modify" in card["allActionIds"]
+        assert "task-mgmt-delete" in card["allActionIds"]
 
     def test_non_owner_task_renders_no_badge(self, rendered):
         assert len(rendered["nonOwner"]) == 1
         card = rendered["nonOwner"][0]
         assert card["hasOwnerBadge"] is False
         assert "task-owner-badge" not in card["actionChildren"]
-        # Non-owner behavior is unchanged: the start button remains.
+        # Non-owner behavior is unchanged: the start button remains,
+        # and no management controls are offered.
         assert "task-start" in card["actionChildren"]
+        for banned in ("task-mgmt-modify", "task-mgmt-delete",
+                       "task-mgmt-pause"):
+            assert banned not in card["allActionIds"]
 
     def test_task_without_the_field_renders_no_badge(self, rendered):
         """A payload lacking is_owner (e.g. cached old API) shows
@@ -190,3 +208,6 @@ class TestOwnerBadgeRendering:
         card = rendered["legacy"][0]
         assert card["hasOwnerBadge"] is False
         assert "task-start" in card["actionChildren"]
+        for banned in ("task-mgmt-modify", "task-mgmt-delete",
+                       "task-mgmt-pause"):
+            assert banned not in card["allActionIds"]
