@@ -681,16 +681,26 @@ class TestHomeDarkPremiumTheme:
             "red must never be a default card border"
 
     def test_hero_card_reads_stronger_than_secondary_cards(self):
-        """The welcome (hero) card carries a primary-tinted edge and a
-        deeper lift than the secondary cards — colour/shadow only,
-        layout untouched."""
+        """The welcome (hero) card is the visually strongest card: the
+        original primary-tinted Dark Premium rule is kept intact, and
+        the Black & Gold layer re-frames it with the gold border/glow —
+        colour/shadow only, layout untouched."""
         css = _css()
-        idx = css.rfind(".page-home .welcome-card")
-        assert idx >= 0, "hero rule for .page-home .welcome-card missing"
-        hero = css[idx:css.find("}", idx)]
-        assert "rgba(56, 189, 248" in hero, \
-            "Hero card must carry the primary-tinted border/glow"
+
+        # Legacy rule kept (guards still watch the Dark Premium edge).
+        assert re.search(
+            r"\.page-home \.welcome-card \{[^}]*rgba\(56, 189, 248", css
+        ), "the original primary-tinted hero rule must stay"
+
+        # Black & Gold layer: gold frame + glow on the hero card.
+        gold = css[css.find("MT-UI-GOLD"):]
+        assert gold, "the Black & Gold layer must exist"
+        hero = gold[gold.find(".page-home .welcome-card"):]
+        hero = hero[:hero.find("}") + 1]
+        assert "--ui-gold-line" in hero, \
+            "Hero card must carry the gold-tinted border"
         assert "box-shadow" in hero, "Hero card must keep a deeper lift"
+
         # The secondary cards keep the plain shared border.
         grouped = css.find(".page-home .welcome-card,\n.page-home .balance-card")
         assert grouped >= 0

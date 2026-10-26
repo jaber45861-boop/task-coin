@@ -101,21 +101,37 @@ const Home = (() => {
             usernameHtml = `<span class="welcome-username" data-testid="home-username-handle">@${username}</span>`;
         }
 
+        // Premium hero card (reference design): the LARGE circular
+        // gold wallet button sits at the far LEFT of the card, the
+        // identity block (name + badge + level + avatar) at the RIGHT
+        // and the black/gold balance box under it.  RTL: the last flex
+        // child renders leftmost, so the DOM order below is
+        // profile → balance → wallet.
         section.innerHTML = `
             <div class="welcome-card">
-                <div class="welcome-avatar" data-testid="home-avatar">
-                    ${avatarHtml}
-                </div>
-                <div class="welcome-info">
-                    <span class="welcome-name" data-testid="home-username">${displayName}</span>
+                <div class="welcome-profile">
+                    <div class="welcome-name-row">
+                        <span class="welcome-avatar" data-testid="home-avatar">
+                            ${avatarHtml}
+                        </span>
+                        <span class="welcome-badge" aria-hidden="true">✦</span>
+                        <span class="welcome-name" data-testid="home-username">${displayName}</span>
+                    </div>
                     ${usernameHtml}
                     <span class="welcome-level" data-testid="home-level">المستوى: قريباً</span>
-                    <div class="welcome-balance" data-testid="home-wallet-balance">
+                </div>
+                <div class="welcome-balance" data-testid="home-wallet-balance">
+                    <div class="welcome-balance-figures">
                         <span class="welcome-balance-usdt" data-testid="home-wallet-usdt">${usdtText} USDT</span>
                         <span class="welcome-balance-egp" data-testid="home-wallet-egp">≈ ${egpText} EGP</span>
                     </div>
+                    <button type="button" class="balance-eye" data-testid="home-wallet-eye"
+                            aria-pressed="false" aria-label="إخفاء الرصيد">
+                        <span class="balance-eye-icon" aria-hidden="true">👁</span>
+                    </button>
                 </div>
-                <button type="button" class="wallet-button" data-testid="home-wallet-button">
+                <button type="button" class="wallet-button" data-testid="home-wallet-button"
+                        aria-label="المحفظة">
                     <span class="wallet-button-icon" aria-hidden="true">${walletIcon}</span>
                     <span class="wallet-button-label">المحفظة</span>
                 </button>
@@ -129,6 +145,45 @@ const Home = (() => {
             Navigation.navigateTo('wallet');
         });
 
+        // Show/hide the balance: presentation ONLY — the confirmed
+        // values are kept in the closure and restored verbatim; no
+        // request, no recalculation, no state change anywhere else.
+        const balanceBox = section.querySelector(
+            '[data-testid="home-wallet-balance"]');
+        const eye = section.querySelector('[data-testid="home-wallet-eye"]');
+        const figureNodes = {
+            usdt: section.querySelector('[data-testid="home-wallet-usdt"]'),
+            egp: section.querySelector('[data-testid="home-wallet-egp"]')
+        };
+        const confirmed = { usdt: null, egp: null };
+        let hidden = false;
+
+        function _paint() {
+            if (!figureNodes.usdt || !figureNodes.egp) {
+                return;
+            }
+            if (hidden) {
+                figureNodes.usdt.textContent = '••••••••';
+                figureNodes.egp.textContent = '••••';
+                return;
+            }
+            figureNodes.usdt.textContent =
+                (confirmed.usdt === null ? usdtText : confirmed.usdt) + ' USDT';
+            figureNodes.egp.textContent = '≈ ' +
+                (confirmed.egp === null ? egpText : confirmed.egp) + ' EGP';
+        }
+
+        if (eye && balanceBox) {
+            eye.addEventListener('click', () => {
+                hidden = !hidden;
+                balanceBox.classList.toggle('balance-hidden', hidden);
+                eye.setAttribute('aria-pressed', hidden ? 'true' : 'false');
+                eye.setAttribute('aria-label',
+                    hidden ? 'إظهار الرصيد' : 'إخفاء الرصيد');
+                _paint();
+            });
+        }
+
         // The real balance arrives asynchronously from the shared
         // WalletData source (GET /api/me).  The «—» above is the
         // loading state; it is replaced only with a confirmed value
@@ -140,18 +195,11 @@ const Home = (() => {
                         balance.availableUnits === undefined) {
                     return;
                 }
-                const usdtEl = section.querySelector(
-                    '[data-testid="home-wallet-usdt"]');
-                const egpEl = section.querySelector(
-                    '[data-testid="home-wallet-egp"]');
-                if (usdtEl) {
-                    usdtEl.textContent =
-                        WalletData.formatUsdt(balance.availableUnits) + ' USDT';
-                }
-                if (egpEl) {
-                    egpEl.textContent = '≈ ' +
-                        WalletData.formatEgp(balance.egpDisplayMinor) + ' EGP';
-                }
+                confirmed.usdt = WalletData.formatUsdt(
+                    balance.availableUnits);
+                confirmed.egp = WalletData.formatEgp(
+                    balance.egpDisplayMinor);
+                _paint();
             });
         }
 
@@ -168,15 +216,21 @@ const Home = (() => {
         // The markup ships with the neutral «—» placeholder: that is
         // what stays visible until (and unless) the backend read
         // answers, so an unknown value is never rendered as a number.
+        // Two gold-framed black cards side by side (RTL: the tasks
+        // card renders on the right, rewards on the left, matching the
+        // reference).  Hero icons are decorative (aria-hidden) so the
+        // cards' accessible names stay the numbers themselves.
         section.innerHTML = `
             <div class="balance-card">
                 <div class="balance-row">
-                    <div class="balance-item" data-testid="balance-reward">
-                        <span class="balance-label">المكافآت</span>
+                    <div class="balance-item" data-testid="balance-available">
+                        <span class="balance-item-icon" aria-hidden="true">💼</span>
+                        <span class="balance-label">المهام المتاحة</span>
                         <span class="balance-value balance-empty">—</span>
                     </div>
-                    <div class="balance-item" data-testid="balance-available">
-                        <span class="balance-label">المتاح</span>
+                    <div class="balance-item" data-testid="balance-reward">
+                        <span class="balance-item-icon" aria-hidden="true">🪙</span>
+                        <span class="balance-label">المكافآت</span>
                         <span class="balance-value balance-empty">—</span>
                     </div>
                 </div>
@@ -258,12 +312,16 @@ const Home = (() => {
         section.innerHTML = `
             <div class="section-card guide-card">
                 <div class="guide-header">
-                    <span class="section-icon">📖</span>
+                    <span class="section-icon" aria-hidden="true">📖</span>
                     <span class="section-title">الدليل الرسمي</span>
                 </div>
                 <div class="guide-body">
                     <button type="button" class="guide-open"
-                            data-testid="guide-open">📖 افتح الدليل</button>
+                            data-testid="guide-open" aria-label="فتح الدليل">
+                        <span class="cta-icon" aria-hidden="true">📖</span>
+                        <span class="cta-label">فتح الدليل</span>
+                        <span class="cta-chevron" aria-hidden="true">›</span>
+                    </button>
                 </div>
             </div>
         `;
@@ -293,11 +351,15 @@ const Home = (() => {
         section.innerHTML = `
             <div class="section-card add-task-card">
                 <div class="add-task-header">
-                    <span class="section-icon">➕</span>
+                    <span class="section-icon" aria-hidden="true">➕</span>
                     <span class="section-title">إضافة مهمة</span>
                 </div>
                 <div class="add-task-body">
-                    <button class="add-task-cta" data-testid="add-task-cta">➕ إضافة مهمة</button>
+                    <button class="add-task-cta" data-testid="add-task-cta">
+                        <span class="cta-icon" aria-hidden="true">➕</span>
+                        <span class="cta-label">إضافة مهمة</span>
+                        <span class="cta-chevron" aria-hidden="true">›</span>
+                    </button>
                 </div>
             </div>
         `;

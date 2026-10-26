@@ -2403,3 +2403,524 @@ a.review-proof {
     color: var(--bg-color);
     font-weight: 700;
 }
+
+/* ══════════════════════════════════════════════════════════════════
+   MT-UI-GOLD — Premium Black & Gold identity (reference redesign)
+   ------------------------------------------------------------------
+   A PRESENTATION-ONLY layer appended LAST so it wins over the Dark
+   Premium defaults above without editing a single one of them (their
+   guards keep watching the original declarations).  Nothing here
+   changes a data contract, a permission, a limit or a backend value:
+   colours, borders, sizes and layout only.  Animations are kept to a
+   single cheap transform/transition, and every surface keeps a strong
+   contrast (gold text on black, ink text on gold, neon green values).
+   ══════════════════════════════════════════════════════════════════ */
+
+:root {
+    /* Additive tokens only — the original palette stays untouched. */
+    --ui-ink: #05070A;
+    --ui-ink-2: #0A0E14;
+    --ui-gold: #FFD24A;
+    --ui-gold-soft: #F3C24C;
+    --ui-gold-line: rgba(255, 210, 74, 0.55);
+    --ui-gold-line-soft: rgba(255, 210, 74, 0.30);
+    --ui-gold-glow: rgba(255, 210, 74, 0.22);
+    --ui-green: #35F08A;
+    --ui-green-glow: rgba(53, 240, 138, 0.35);
+    --ui-ink-text: #1A1206;
+}
+
+/* ── Black canvas with measured gold light pools ─────────────────── */
+body {
+    background-color: var(--ui-ink);
+    background-image:
+        radial-gradient(circle at 12% 4%, rgba(255, 210, 74, 0.10), transparent 42%),
+        radial-gradient(circle at 90% 0%, rgba(255, 210, 74, 0.07), transparent 38%),
+        radial-gradient(circle at 50% 118%, rgba(255, 210, 74, 0.06), transparent 55%);
+    background-attachment: fixed;
+}
+
+.app-content {
+    background-color: transparent;
+    /* keep every control clear of the bottom bar (reference: nothing
+       hides under the navigation / Telegram chrome). */
+    margin-bottom: calc(var(--nav-height) + var(--safe-area-bottom) + 10px);
+}
+
+.page-home {
+    background-color: transparent;
+    color: #FFFFFF;
+}
+
+/* ── Hero card: black + thin glowing gold frame ──────────────────── */
+.page-home .welcome-card {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+        "profile wallet"
+        "balance wallet";
+    align-items: center;
+    gap: 10px 14px;
+    padding: 14px;
+    background: linear-gradient(160deg, #10141B 0%, #05070A 74%);
+    border: 1.5px solid var(--ui-gold-line);
+    border-radius: 18px;
+    box-shadow:
+        inset 0 0 0 1px rgba(255, 210, 74, 0.10),
+        0 10px 26px rgba(0, 0, 0, 0.55),
+        0 0 22px var(--ui-gold-glow);
+}
+
+/* Identity block (right side in RTL) */
+.welcome-profile {
+    grid-area: profile;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+    min-width: 0;
+}
+
+.welcome-name-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    max-width: 100%;
+}
+
+.page-home .welcome-name {
+    color: #FFFFFF;
+    font-size: 17px;
+    font-weight: 800;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.welcome-badge {
+    color: var(--ui-gold);
+    font-size: 13px;
+    line-height: 1;
+    flex-shrink: 0;
+}
+
+.page-home .welcome-avatar {
+    width: 46px;
+    height: 46px;
+    flex-shrink: 0;
+    background-color: var(--ui-ink-2);
+    border: 2px solid var(--ui-gold);
+    box-shadow: 0 0 12px var(--ui-gold-glow);
+}
+
+/* Level pill — gold on black */
+.page-home .welcome-level {
+    color: var(--ui-gold);
+    background-color: rgba(255, 210, 74, 0.10);
+    border: 1px solid var(--ui-gold-line-soft);
+    border-radius: 999px;
+    padding: 4px 10px;
+    font-weight: 700;
+    align-self: flex-start;
+}
+
+
+
+/* ── Wallet: LARGE circular gold-ring button (top-left of the card) ─ */
+.wallet-button {
+    grid-area: wallet;
+    width: 106px;
+    height: 106px;
+    flex-shrink: 0;
+    padding: 0;
+    border-radius: 50%;
+    background: radial-gradient(circle at 32% 26%, #2A2410 0%, #0B0F14 68%);
+    border: 2px solid var(--ui-gold);
+    box-shadow:
+        0 0 0 4px rgba(255, 210, 74, 0.10),
+        0 0 20px var(--ui-gold-glow),
+        inset 0 0 14px rgba(255, 210, 74, 0.16);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+    transition: transform 0.1s, box-shadow 0.2s;
+}
+
+.wallet-button:active {
+    transform: scale(0.94);
+    box-shadow:
+        0 0 0 5px rgba(255, 210, 74, 0.16),
+        0 0 26px rgba(255, 210, 74, 0.42),
+        inset 0 0 14px rgba(255, 210, 74, 0.22);
+}
+
+.wallet-button:focus-visible {
+    outline: 3px solid #FFFFFF;
+    outline-offset: 3px;
+}
+
+.wallet-button-icon {
+    display: block;
+    width: 62px;
+    height: 62px;
+    line-height: 0;
+}
+
+.wallet-button-label {
+    font-size: 12px;
+    font-weight: 800;
+    line-height: 1;
+    color: var(--ui-gold);
+}
+
+/* ── Balance box: black surface, gold frame, neon-green figure ───── */
+.page-home .welcome-balance {
+    grid-area: balance;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 12px;
+    background: linear-gradient(180deg, #0A0E14 0%, #05070A 100%);
+    border: 1.5px solid var(--ui-gold-line);
+    border-radius: 14px;
+    box-shadow: inset 0 0 12px rgba(255, 210, 74, 0.10);
+    min-width: 0;
+}
+
+.welcome-balance-figures {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    flex: 1;
+    min-width: 0;
+}
+
+.page-home .welcome-balance-usdt {
+    font-size: 20px;
+    font-weight: 800;
+    color: var(--ui-green);
+    text-shadow: 0 0 12px var(--ui-green-glow);
+    direction: ltr;
+    unicode-bidi: isolate;
+    white-space: nowrap;
+}
+
+.page-home .welcome-balance-egp {
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--ui-gold);
+    direction: ltr;
+    unicode-bidi: isolate;
+    white-space: nowrap;
+}
+
+.balance-eye {
+    flex-shrink: 0;
+    width: 40px;
+    height: 40px;
+    border-radius: 50%;
+    border: 1.5px solid var(--ui-gold-line-soft);
+    background-color: rgba(255, 210, 74, 0.08);
+    color: var(--ui-gold);
+    font-size: 18px;
+    line-height: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+}
+
+.balance-eye:active {
+    background-color: rgba(255, 210, 74, 0.20);
+}
+
+.balance-eye:focus-visible {
+    outline: 3px solid #FFFFFF;
+    outline-offset: 2px;
+}
+
+.balance-hidden .welcome-balance-usdt,
+.balance-hidden .welcome-balance-egp {
+    color: var(--ui-gold-soft);
+    text-shadow: none;
+}
+
+
+/* ── Generic cards: black panels with a thin gold frame ─────────── */
+.page-home .section-card {
+    background: linear-gradient(180deg, #0A0E14 0%, #05070A 100%);
+    border: 1.5px solid var(--ui-gold-line);
+    border-radius: 18px;
+    box-shadow: 0 0 16px rgba(255, 210, 74, 0.10);
+}
+
+.page-home .section-title {
+    color: #FFFFFF;
+    font-weight: 800;
+}
+
+.page-home .section-icon {
+    color: var(--ui-gold);
+}
+
+.page-home .guide-body,
+.page-home .add-task-body {
+    background: linear-gradient(180deg, #0A0E14 0%, #05070A 100%);
+    border: 1.5px solid var(--ui-gold-line-soft);
+    border-radius: 14px;
+    padding: 10px;
+}
+
+/* ── Two metric cards: gold frame, neon-green numbers ───────────── */
+.page-home .balance-card {
+    background: linear-gradient(180deg, #0A0E14 0%, #05070A 100%);
+    border: 1.5px solid var(--ui-gold-line);
+    border-radius: 18px;
+    box-shadow: 0 0 18px var(--ui-gold-glow);
+    padding: 14px;
+}
+
+.page-home .balance-item {
+    gap: 5px;
+    padding: 14px 10px;
+    background: linear-gradient(180deg, #0A0E14 0%, #05070A 100%);
+    border: 1.5px solid var(--ui-gold-line-soft);
+    border-radius: 14px;
+}
+
+.balance-item-icon {
+    font-size: 24px;
+    line-height: 1;
+}
+
+.page-home .balance-label {
+    color: var(--ui-gold-soft);
+    font-size: 13px;
+    font-weight: 700;
+}
+
+.page-home .balance-value {
+    color: var(--ui-green);
+    font-size: 22px;
+    font-weight: 800;
+    text-shadow: 0 0 12px var(--ui-green-glow);
+    direction: ltr;
+    unicode-bidi: isolate;
+}
+
+.page-home .balance-empty {
+    color: var(--home-text-secondary);
+    font-weight: 500;
+    text-shadow: none;
+}
+
+/* ── Gold primary buttons (guide / add task) ────────────────────── */
+.page-home .guide-open,
+.page-home .add-task-cta {
+    width: 100%;
+    min-height: 54px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    padding: 12px 16px;
+    border: 1.5px solid #FFE9A6;
+    border-radius: 14px;
+    background: linear-gradient(180deg, #FFE27A 0%, #F0C33C 46%, #C9901A 100%);
+    color: var(--ui-ink-text);
+    font-size: 16px;
+    font-weight: 800;
+    cursor: pointer;
+    box-shadow:
+        0 6px 16px rgba(0, 0, 0, 0.45),
+        inset 0 1px 0 rgba(255, 255, 255, 0.55);
+    -webkit-tap-highlight-color: transparent;
+    transition: transform 0.1s, filter 0.2s;
+}
+
+.page-home .guide-open:active,
+.page-home .add-task-cta:active {
+    transform: scale(0.985);
+}
+
+.page-home .guide-open:focus-visible,
+.page-home .add-task-cta:focus-visible {
+    outline: 3px solid #FFFFFF;
+    outline-offset: 2px;
+}
+
+.page-home .add-task-cta:disabled {
+    background: linear-gradient(180deg, #232323 0%, #141414 100%);
+    color: var(--text-muted);
+    border-color: var(--border-color);
+    box-shadow: none;
+    cursor: not-allowed;
+}
+
+.cta-icon {
+    font-size: 18px;
+    line-height: 1;
+}
+
+.cta-chevron {
+    font-size: 22px;
+    font-weight: 900;
+    line-height: 1;
+    opacity: 0.7;
+}
+
+/* ── Hot tasks panel (kept, restyled) ───────────────────────────── */
+.page-home .hot-tasks-body {
+    background: linear-gradient(180deg, #0A0E14 0%, #05070A 100%);
+    border: 1.5px solid var(--ui-gold-line-soft);
+    border-radius: 14px;
+}
+
+/* ── Bottom navigation: black bar, gold hairline, gold active ring ─ */
+.app-nav {
+    background: linear-gradient(180deg, #0B0F14 0%, #05070A 100%);
+    border-top: 1px solid var(--ui-gold-line);
+    border-radius: 18px 18px 0 0;
+    box-shadow: 0 -8px 20px rgba(0, 0, 0, 0.60),
+                0 -1px 0 rgba(255, 210, 74, 0.25);
+}
+
+.nav-item {
+    color: rgba(255, 210, 74, 0.55);
+    transition: color 0.2s;
+}
+
+.nav-item .nav-icon {
+    transition: transform 0.16s ease-out, box-shadow 0.2s, background-color 0.2s;
+}
+
+.nav-item.active {
+    color: var(--ui-gold);
+}
+
+.nav-item.active .nav-icon {
+    width: 46px;
+    height: 46px;
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: radial-gradient(circle at 32% 26%, #2A2410 0%, #0B0F14 70%);
+    border: 2px solid var(--ui-gold);
+    box-shadow:
+        0 0 14px var(--ui-gold-glow),
+        inset 0 0 10px rgba(255, 210, 74, 0.18);
+    transform: translateY(-6px);
+}
+
+.nav-item.active .nav-label {
+    font-weight: 800;
+}
+
+
+/* ── Responsive: narrow phones stack, wide screens centre ────────── */
+@media (max-width: 430px) {
+    .page-home .welcome-card {
+        grid-template-columns: minmax(0, 1fr) auto;
+        grid-template-areas:
+            "profile wallet"
+            "balance balance";
+        gap: 8px 10px;
+        padding: 12px;
+    }
+
+    .wallet-button {
+        width: 92px;
+        height: 92px;
+    }
+
+    .wallet-button-icon {
+        width: 52px;
+        height: 52px;
+    }
+
+    .wallet-button-label {
+        font-size: 11px;
+    }
+
+    .page-home .welcome-name {
+        font-size: 15px;
+    }
+
+    .page-home .welcome-avatar {
+        width: 40px;
+        height: 40px;
+    }
+
+    .page-home .welcome-balance-usdt {
+        font-size: 18px;
+    }
+
+    .page-home .balance-value {
+        font-size: 19px;
+    }
+
+    .page-home .balance-row {
+        gap: 10px;
+    }
+}
+
+@media (max-width: 340px) {
+    .page-home .balance-row {
+        flex-direction: column;
+    }
+
+    .wallet-button {
+        width: 78px;
+        height: 78px;
+    }
+
+    .wallet-button-icon {
+        width: 44px;
+        height: 44px;
+    }
+}
+
+@media (min-width: 720px) {
+    .page-home {
+        max-width: 760px;
+        margin-inline: auto;
+    }
+
+    .page-home .welcome-card {
+        padding: 18px;
+        gap: 12px 18px;
+    }
+
+    .wallet-button {
+        width: 122px;
+        height: 122px;
+    }
+
+    .wallet-button-icon {
+        width: 74px;
+        height: 74px;
+    }
+
+    .page-home .welcome-balance-usdt {
+        font-size: 24px;
+    }
+
+    .page-home .balance-value {
+        font-size: 26px;
+    }
+}
+
+@media (min-width: 1024px) {
+    .page-home {
+        max-width: 920px;
+    }
+}

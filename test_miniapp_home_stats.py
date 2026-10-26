@@ -360,8 +360,11 @@ class TestWiring:
         markup = content[idx:markup_end]
         assert 'data-testid="balance-reward"' in markup
         assert 'data-testid="balance-available"' in markup
+        # Gold-theme wording: the metrics are «المهام المتاحة» (the
+        # available-tasks count) and «المكافآت» (the reward sum) —
+        # same two backend values, same testids, new labels.
         assert ">المكافآت<" in markup
-        assert ">المتاح<" in markup
+        assert ">المهام المتاحة<" in markup
         assert markup.count("balance-value balance-empty") == 2, \
             "both cards keep the neutral placeholder markup"
         assert "—" in markup, "the em-dash placeholder markup must stay"
