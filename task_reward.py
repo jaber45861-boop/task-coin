@@ -75,8 +75,12 @@ Boundaries preserved:
     - ``task_verifier`` / ``VerificationResult`` stay side-effect free.
     - HTTP routes and Mini App JavaScript stay financially unaware —
       they only reach this code through TaskLifecycle → CompletionBridge.
-    - No withdrawals, deposits, fees, exchange rates, referral or
-      advertiser funding, EGP rewards, or floating-point money.
+    - No withdrawals, deposits, fees, exchange rates, or advertiser
+      funding happen here — but the REFERRAL commission (MT-REF-01) IS
+      settled here inside this same transaction via the dedicated
+      engine (never inline): it is part of the same settlement event,
+      shares the same cycle identity, and fails closed when the
+      platform net profit cannot be proven.  No floating-point money.
     - This module never opens a transaction, never commits, never rolls
       back: the outer ``db.transaction()`` owns the connection (no
       nested transactions), and all money SQL goes through the existing
@@ -91,6 +95,7 @@ from __future__ import annotations
 import logging
 
 import db
+import referral_commission
 import wallet
 from ledger import LedgerEntryNotFoundError, LedgerService
 from task_submission_store import SubmissionRecord, TaskSubmissionStore
@@ -290,6 +295,21 @@ class TaskRewardService:
             "Task reward credited: user=%d task=%d units=%d "
             "ledger_id=%s key=%s",
             user_id, task_id, units, entry.id, idempotency_key,
+        )
+
+        # 3) Referral commission (MT-REF-01): after the worker reward
+        #    succeeds on THIS same transaction, the referrer's 3 % share
+        #    of the PROVEN platform net profit is settled on the SAME
+        #    connection — or skipped (fail-closed) when the profit is
+        #    not provable.  Its resolve-phase never raises, so a
+        #    not-verifiable profit can never break the completion; its
+        #    write-phase failures propagate so the outer transaction
+        #    rolls completion + reward + commission back together.
+        referral_commission.run_after_completion(
+            connection,
+            referred_user_id=user_id,
+            task_id=task_id,
+            cycle_token=token,
         )
         return units
 

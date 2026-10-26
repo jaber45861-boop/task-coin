@@ -10,7 +10,7 @@ Coverage (task list):
 
   Fresh schema      table + columns, INTEGER-only value, ``typeof()``
                     CHECK rejects REAL/float, primary key on key,
-                    the three registered keys
+                    the four registered keys
   Migration         pre-MT-ADMIN-15 database gains the table +
                     defaults; existing financial rows untouched;
                     re-running init_db is idempotent and NEVER
@@ -27,7 +27,9 @@ Coverage (task list):
   Precision         sub-0.01 USDT values are exact (500000 = 0.005,
                     1 = 0.00000001) and survive a reopen
   Commission        30 % stored exactly as 3000 bp, scale documented
-                    (COMMISSION_SCALE = 10000 = 100 %)
+                    (COMMISSION_SCALE = 10000 = 100 %); MT-REF-01
+                    referral commission 3 % stored exactly as 300 bp
+                    (REFERRAL_COMMISSION_DEFAULT)
   Admin auth        non-admin mutation rejected via config.is_admin
                     (the ONE existing authorization model), reads stay
                     ungated, no public mutation path
@@ -64,7 +66,13 @@ UNIT_KEYS = (
     ps.MINIMUM_WITHDRAWAL_UNITS,
     ps.WITHDRAWAL_FEE_UNITS,
 )
-ALL_KEYS = UNIT_KEYS + (ps.ADVERTISER_COMMISSION,)
+# MT-REF-01: the four-registered-keys contract now ALSO includes the
+# referral commission (a basis-point rate — 300 bp = 3 % — of the
+# platform's PROVEN net profit).
+ALL_KEYS = UNIT_KEYS + (
+    ps.ADVERTISER_COMMISSION,
+    ps.REFERRAL_COMMISSION,
+)
 
 USDT_SCALE = 100_000_000
 
@@ -170,24 +178,30 @@ class TestFreshSchema(SettingsTestBase):
         finally:
             conn.close()
 
-    def test_registered_keys_are_exactly_the_required_three(self):
+    def test_registered_keys_are_exactly_the_required_four(self):
         """4. Exactly the required settings are registered.
 
-        Three keys — ``minimum_deposit_units`` was deliberately
+        Four keys — ``minimum_deposit_units`` was deliberately
         REMOVED from the global registry: the deposit minimum is per
         payment method (``payment_methods.min_deposit_units``, that
         method's own asset units), so one global USDT-denominated
         key could never serve two currencies.  The behavior was
-        replaced, not weakened.
+        replaced, not weakened.  MT-REF-01 added ``referral_commission``
+        (the referrer's share of the platform's PROVEN net profit).
         """
         self.assertEqual(set(ps.REGISTERED_SETTINGS), set(ALL_KEYS))
-        self.assertEqual(len(ps.REGISTERED_SETTINGS), 3)
+        self.assertEqual(len(ps.REGISTERED_SETTINGS), 4)
 
     def test_fresh_database_seeds_only_defined_defaults(self):
-        """5. Commission 30% seeded; no invented monetary defaults."""
+        """5. Commission 30 % + referral 3 % seeded; no invented
+        monetary defaults."""
         self.assertEqual(
             ps.get_setting(ps.ADVERTISER_COMMISSION, db_path=self.db_path),
             ps.COMMISSION_DEFAULT,
+        )
+        self.assertEqual(
+            ps.get_setting(ps.REFERRAL_COMMISSION, db_path=self.db_path),
+            ps.REFERRAL_COMMISSION_DEFAULT,
         )
         for key in UNIT_KEYS:
             self.assertIsNone(ps.get_setting(key, db_path=self.db_path))
@@ -391,6 +405,7 @@ class TestGetSet(SettingsTestBase):
             listed,
             {
                 ps.ADVERTISER_COMMISSION: ps.COMMISSION_DEFAULT,
+                ps.REFERRAL_COMMISSION: ps.REFERRAL_COMMISSION_DEFAULT,
                 ps.WITHDRAWAL_FEE_UNITS: 7,
             },
         )
