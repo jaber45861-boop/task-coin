@@ -85,8 +85,8 @@ def _make_pm(db_path: str, *, category: str, asset: str) -> int:
     return pm.id
 
 
-def _set_rate(db_path: str) -> None:
-    rate_store.set_rate(RATE_TEXT, admin_user_id=ADMIN_ID, db_path=db_path)
+def _set_rate(db_path: str, text: str = RATE_TEXT) -> None:
+    rate_store.set_rate(text, admin_user_id=ADMIN_ID, db_path=db_path)
 
 
 def _set_withdrawal_settings(
@@ -287,3 +287,49 @@ class TestWithdrawalSettingsGap:
         meth = client.get("/api/deposit/methods", headers=_auth(USER_B))
         assert meth.status_code == 200
         assert meth.get_json()["ok"] is True
+
+
+class TestEgpFeeDerived:
+    """End-to-end (real HTTP): the Vodafone EGP fee is derived at the
+    CURRENT approved rate from the admin's USDT fee setting — zero when
+    the setting is zero, and re-derived when the setting or the rate
+    changes."""
+
+    def test_zero_usdt_fee_gives_zero_egp_fee(self, client, env):
+        pm_id = _make_pm(env, category="cash", asset="EGP")
+        _set_rate(env)
+        _set_withdrawal_settings(env, fee_units=0)
+        _fund()
+        data = _post(client, pm_id, "30").get_json()
+        assert data["ok"] is True
+        assert Decimal(data["request"]["fee"]) == Decimal("0.00")
+        assert data["request"]["fee"] in ("0.00", "0")
+
+    def test_usdt_fee_change_re_derives_egp_fee(self, client, env):
+        pm_id = _make_pm(env, category="cash", asset="EGP")
+        _set_rate(env)                       # 54.9 EGP/USDT
+        _fund(USER_A)
+        _fund(USER_B)
+        # 0.5 USDT → 0.5 × 54.9 = 27.45 EGP
+        _set_withdrawal_settings(env, fee_units=50_000_000)
+        fee_a = Decimal(_post(client, pm_id, "30").get_json()["request"]["fee"])
+        assert fee_a == Decimal("27.45")
+        # 10 USDT → 549.00 EGP (new user: the old request holds a slot)
+        _set_withdrawal_settings(env, fee_units=1_000_000_000)
+        fee_b = Decimal(_post(client, pm_id, "30", user_id=USER_B)
+                        .get_json()["request"]["fee"])
+        assert fee_b == Decimal("549.00")
+
+    def test_rate_change_re_derives_egp_fee(self, client, env):
+        pm_id = _make_pm(env, category="cash", asset="EGP")
+        _set_withdrawal_settings(env, fee_units=50_000_000)
+        _fund(USER_A)
+        _fund(USER_B)
+        _set_rate(env)                        # 54.9 → 27.45 EGP
+        fee_high = Decimal(_post(client, pm_id, "30").get_json()["request"]["fee"])
+        assert fee_high == Decimal("27.45")
+        _set_rate(env, "30.0")                # 30.0 → 15.00 EGP
+        fee_low = Decimal(_post(client, pm_id, "30", user_id=USER_B)
+                          .get_json()["request"]["fee"])
+        assert fee_low == Decimal("15.00")
+

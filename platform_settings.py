@@ -144,7 +144,10 @@ SETTINGS: dict[str, SettingSpec] = {
         key=WITHDRAWAL_FEE_UNITS,
         **_USDT_SPEC,
         default=None,
-        description="رسوم السحب بوحدات USDT الذرية",
+        description=(
+            "رسوم السحب بوحدات USDT الذرية — رسوم سحب الجنيه (Vodafone) "
+            "تُشتق تلقائيًا من هذه القيمة بسعر اليوم المعتمد؛ صفر = بدون رسوم على القناتين"
+        ),
     ),
     ADVERTISER_COMMISSION: SettingSpec(
         key=ADVERTISER_COMMISSION,

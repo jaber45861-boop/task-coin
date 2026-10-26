@@ -58,6 +58,8 @@ from decimal import (
 from enum import Enum
 from typing import Callable, Optional, Protocol
 
+import wallet
+
 # ── Policy constants (single source of truth) ───────────────────────────
 
 MIN_WITHDRAW_EGP = Decimal("10")
@@ -330,6 +332,12 @@ def fee_native_for(
 ) -> Decimal:
     """Withdrawal fee in the method's own units (rules 4-5).
 
+    LEGACY reference constant for the OLD flat-fee rules.  New requests
+    DERIVE every fee from the admin-configured USDT fee setting
+    (``platform_settings.withdrawal_fee_units``) — see
+    :func:`egp_fee_from_usdt_units` — so this helper now only serves
+    test/back-compat code that still passes an explicit rate.
+
     Vodafone Cash: 1 EGP. USDT BEP-20: 1 EGP worth at ``rate_usdt_egp``
     using the very same rate as the minimum (rules 5-6).
     """
@@ -340,6 +348,43 @@ def fee_native_for(
     raise InvalidMethodError(
         f"unsupported method {method!r}; supported: {sorted(SUPPORTED_METHODS)}"
     )
+
+
+def egp_fee_from_usdt_units(
+    fee_units: object,
+    rate_usdt_egp: object,
+    *,
+    _usdt_scale: int = wallet.USDT_SCALE,
+) -> Decimal:
+    """Derive the EGP-denominated withdrawal fee from the configured
+    USDT fee (``platform_settings.withdrawal_fee_units``, atomic units)
+    at the CURRENT approved rate.
+
+    - ``fee_units == 0`` → ``Decimal(\"0.00\")`` — zero-fee withdrawals;
+      the rate is NEVER consulted, so a missing/unusable rate can never
+      force a wrong fee onto a zero-fee payout.
+    - otherwise: exact Decimal math converts the units to a USDT
+      decimal (integer ÷ scale — exact), multiplies by the rate and
+      rounds to the EGP quantum (0.01) with ``ROUND_HALF_UP`` — the same
+      financial convention as :func:`egp_equivalent`.  No floats.
+
+    Raises:
+        ValueError: ``fee_units`` is not a non-negative integer.
+        InvalidRateError: the rate is missing / non-positive / has the
+            wrong precision (never guessed, never a stale stored value).
+    """
+    if isinstance(fee_units, bool) or not isinstance(fee_units, int):
+        raise ValueError(
+            "fee_units must be a non-negative integer (atomic units)"
+        )
+    if fee_units < 0:
+        raise ValueError(
+            "fee_units must be a non-negative integer (atomic units)"
+        )
+    if fee_units == 0:
+        return Decimal("0.00")
+    fee_usdt = Decimal(fee_units) / Decimal(_usdt_scale)
+    return egp_equivalent(fee_usdt, _resolve_rate(rate_usdt_egp))
 
 
 def is_cooldown_over(

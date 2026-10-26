@@ -565,11 +565,14 @@ class WithdrawalService:
                     payment_method_id, connection=conn
                 )
 
-                # 5. minimum + fee: the configured USDT-unit settings
-                #    are authoritative for USDT (exact integers); the
-                #    Vodafone EGP contract is preserved unchanged
-                #    (part G — its units are incompatible with the
-                #    USDT-denominated settings).
+                # 5. minimum + fee: the configured USDT-unit settings are
+                #    authoritative for BOTH rails.  USDT charges the
+                #    exact atomic setting; the Vodafone EGP fee is
+                #    DERIVED at the CURRENT approved quote from the same
+                #    setting (``egp_fee_from_usdt_units``) — zero stays
+                #    zero and never consults a rate.  Nothing is a
+                #    hard-coded EGP constant and no stale stored rate is
+                #    ever reused.
                 if method == METHOD_VODAFONE_CASH:
                     min_native = withdrawal_rules.min_native_for(
                         method, quote.rate_usdt_egp
@@ -579,9 +582,12 @@ class WithdrawalService:
                             f"amount {dec_amount} is below the minimum "
                             f"{min_native} for {method}"
                         )
-                    fee_native = withdrawal_rules.fee_native_for(
-                        method, quote.rate_usdt_egp
+                    fee_egp_derived = (
+                        withdrawal_rules.egp_fee_from_usdt_units(
+                            withdrawal_fee_units, quote.rate_usdt_egp
+                        )
                     )
+                    fee_native = fee_egp_derived
                 else:  # METHOD_USDT_BEP20
                     # exact integer atomic units — the authoritative
                     # minimum check, never a Decimal comparison
@@ -597,6 +603,11 @@ class WithdrawalService:
                     fee_native = wallet.units_to_decimal(
                         withdrawal_fee_units
                     )
+                    fee_egp_derived = (
+                        withdrawal_rules.egp_fee_from_usdt_units(
+                            withdrawal_fee_units, quote.rate_usdt_egp
+                        )
+                    )
 
                 # 6. exact facts + the authoritative wallet debit
                 rate_fields = rate_quote.rate_persistence_fields(quote)
@@ -604,7 +615,7 @@ class WithdrawalService:
                     native_unit = "EGP"
                     amount_native = dec_amount
                     amount_egp = dec_amount
-                    fee_egp = withdrawal_rules.WITHDRAW_FEE_EGP
+                    fee_egp = fee_egp_derived
                     # payout-side rate column: None for Vodafone
                     # (the pinned rate belongs to the USDT payout)
                     rate_usdt_egp: Decimal | None = None
@@ -627,7 +638,7 @@ class WithdrawalService:
                     amount_egp = withdrawal_rules.egp_equivalent(
                         dec_amount, quote.rate_usdt_egp
                     )
-                    fee_egp = withdrawal_rules.WITHDRAW_FEE_EGP
+                    fee_egp = fee_egp_derived
                     rate_usdt_egp = quote.rate_usdt_egp
                     # plain integer sum: configured fee units, no rate
                     # and no EGP conversion anywhere in the debit

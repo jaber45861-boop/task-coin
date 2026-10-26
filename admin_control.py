@@ -3325,6 +3325,14 @@ def build_settings_text(snapshot: dict) -> str:
         f"{row['label']}: {row['display']}" for row in snapshot["rows"]
     ]
     lines += ["", "اختر إعدادًا لتعديله."]
+    # Transparency note (fee derivation): the Vodafone EGP fee is NOT an
+    # independent constant — it is derived from the USDT fee setting at
+    # the current approved rate (zero -> zero on both rails).
+    lines += [
+        "",
+        "💡 رسوم سحب الجنيه (Vodafone) تُشتق تلقائيًا من رسوم USDT "
+        "بسعر اليوم المعتمد؛ صفر = بدون رسوم على القناتين.",
+    ]
     return "\n".join(lines)
 
 

@@ -68,6 +68,7 @@ from platform_settings import (
     SettingValidationError,
 )
 from rate_quote import RateQuote
+import withdrawal_contract
 from withdrawal_rules import (
     METHOD_USDT_BEP20,
     METHOD_VODAFONE_CASH,
@@ -375,8 +376,10 @@ class TestConfiguredMinimumAndFee(_Base):
         )
 
     def test_04_configured_withdrawal_fee_is_used(self):
-        """4. The persisted fee is the configured value — not a
-        rate-derived one (123_457 ≠ ceil(1/48.5) = 2_061_856)."""
+        """4. The persisted USDT fee is the configured value — not a
+        rate-derived one (123_457 ≠ ceil(1/48.5) = 2_061_856).  The EGP
+        display fact for the USDT request is the DERIVED equivalent at
+        the current rate: round(0.00123457 × 48.5, 2) = 0.06 EGP."""
         self.add_user(501)
         self.fund(501, FUND)
         req = self.create(METHOD_USDT_BEP20, AMOUNT_1_5)
@@ -390,8 +393,8 @@ class TestConfiguredMinimumAndFee(_Base):
         self.assertNotEqual(row["fee_native_minor"],
                             RATE_DERIVED_FEE_485)
         self.assertEqual(req.fee_native, Decimal("0.00123457"))
-        # the EGP display facts keep the approved rule-4 value
-        self.assertEqual(row["fee_egp_minor"], 100)
+        # the EGP display fact for USDT is the fee's derived EGP value
+        self.assertEqual(row["fee_egp_minor"], 6)
 
     def test_05_usdt_debit_equals_amount_plus_configured_fee(self):
         """5. wallet_debit_units = requested units + configured fee
@@ -797,31 +800,55 @@ class TestSettingsContract(_Base):
 
 class TestMtAdmin23BehaviorPreserved(_Base):
 
-    def test_18_vodafone_contract_unchanged(self):
-        """18. Vodafone Cash keeps the approved EGP contract even
-        under adversarial USDT-denominated settings: 10 EGP + 1 EGP
-        convert ONCE to the same wallet debit.  (The setting's units
-        conflict with the EGP fee model, so they are not applied
-        there — reported with MT-ADMIN-24 instead.)"""
+    def test_18_vodafone_fee_derived_from_usdt_setting(self):
+        """18. The Vodafone EGP fee is DERIVED from the admin's USDT
+        fee setting at the CURRENT approved rate — it is no longer an
+        independent 1-EGP constant.  A zero setting gives a ZERO EGP
+        fee; a non-zero setting gives its equivalent EGP value, applied
+        to the wallet debit exactly once (no double fee).  The EGP
+        minimum stays the approved 10-EGP contract regardless of the
+        USDT-denominated minimum."""
         self.add_user(501)
         self.fund(501, FUND)
-        # 50 USDT minimum + a 9.99999999 USDT fee would dominate every
-        # USDT create — the EGP path must ignore both entirely
-        self.set_settings(
-            minimum_units=5_000_000_000,
-            fee_units=999_999_999,
-        )
+        # a 50-USDT minimum dominates USDT creates; the EGP minimum
+        # must still be the approved 10 EGP — and fee 0 -> EGP fee 0
+        self.set_settings(minimum_units=5_000_000_000, fee_units=0)
         req = self.create(METHOD_VODAFONE_CASH, Decimal("10.00"))
         row = self.raw_row(req.request_id)
         self.assertEqual(row["native_unit"], "EGP")
         self.assertEqual(row["amount_native_minor"], 1000)
-        self.assertEqual(row["fee_native_minor"], 100)
-        self.assertEqual(row["fee_egp_minor"], 100)
+        self.assertEqual(row["fee_native_minor"], 0)
+        self.assertEqual(row["fee_egp_minor"], 0)
         self.assertIsNone(row["rate_usdt_egp"])
-        self.assertEqual(row["wallet_debit_units"], VODAFONE_DEBIT)
+        expected_debit = withdrawal_contract.egp_minor_to_wallet_debit(
+            amount_egp_minor=1000, fee_egp_minor=0, quote=QUOTE,
+        )
+        self.assertEqual(row["wallet_debit_units"], expected_debit)
         self.assertEqual(
             self.wallet_state(501),
-            (FUND - VODAFONE_DEBIT, VODAFONE_DEBIT),
+            (FUND - expected_debit, expected_debit),
+        )
+
+        # a non-zero setting is converted to the EGP equivalent exactly
+        # once: round(0.00123457 × 48.5, 2) = 0.06 EGP → 6 EGP minor
+        self.set_settings(
+            minimum_units=5_000_000_000, fee_units=FEE_UNITS,
+        )
+        self.add_user(502)
+        self.fund(502, FUND)
+        req = self.create(
+            METHOD_VODAFONE_CASH, Decimal("10.00"), user_id=502,
+        )
+        row = self.raw_row(req.request_id)
+        self.assertEqual(row["fee_native_minor"], 6)
+        self.assertEqual(row["fee_egp_minor"], 6)
+        expected_debit = withdrawal_contract.egp_minor_to_wallet_debit(
+            amount_egp_minor=1000, fee_egp_minor=6, quote=QUOTE,
+        )
+        self.assertEqual(row["wallet_debit_units"], expected_debit)
+        self.assertEqual(
+            self.wallet_state(502),
+            (FUND - expected_debit, expected_debit),
         )
 
     def test_19_usdt_no_round_trip_behavior_preserved(self):

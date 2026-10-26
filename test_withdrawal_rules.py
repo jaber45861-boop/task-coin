@@ -616,6 +616,67 @@ class TestModuleDiscipline(_Base):
                 self.assertIsInstance(value, Decimal)
                 self.assertNotIsInstance(value, float)
 
+
+class TestEgpFeeDerivation(unittest.TestCase):
+    """``withdrawal_withdrawal_rules.egp_fee_from_usdt_units`` — the EGP fee is
+    derived from the admin's USDT fee setting at the current approved
+    rate (exact Decimal math, ROUND_HALF_UP to the EGP quantum)."""
+
+    def test_zero_fee_is_zero_without_any_rate(self):
+        # A missing/invalid rate must never matter for a zero fee.
+        self.assertEqual(
+            withdrawal_rules.egp_fee_from_usdt_units(0, None), Decimal("0.00")
+        )
+        self.assertEqual(
+            withdrawal_rules.egp_fee_from_usdt_units(0, "bad"), Decimal("0.00")
+        )
+
+    def test_positive_fee_derives_equivalent_egp(self):
+        # 0.00123457 USDT × 48.5 = 0.059876645 → 0.06 EGP (HALF_UP)
+        self.assertEqual(
+            withdrawal_rules.egp_fee_from_usdt_units(123_457, Decimal("48.5")),
+            Decimal("0.06"),
+        )
+
+    def test_fee_scales_with_rate_change(self):
+        fee_low = withdrawal_rules.egp_fee_from_usdt_units(
+            100_000_000, Decimal("30.00")     # 1 USDT × 30
+        )
+        fee_high = withdrawal_rules.egp_fee_from_usdt_units(
+            100_000_000, Decimal("50.00")     # 1 USDT × 50
+        )
+        self.assertEqual(fee_low, Decimal("30.00"))
+        self.assertEqual(fee_high, Decimal("50.00"))
+
+    def test_rounding_is_half_up(self):
+        # 0.005 USDT × 50.005 → 0.250025 → 0.25 (and a .xx5 tie rounds up)
+        self.assertEqual(
+            withdrawal_rules.egp_fee_from_usdt_units(500_000, Decimal("50.005")),
+            Decimal("0.25"),
+        )
+        # 0.00001 USDT × 50.5 = 0.000505 → 0.00
+        self.assertEqual(
+            withdrawal_rules.egp_fee_from_usdt_units(1_000, Decimal("50.5")),
+            Decimal("0.00"),
+        )
+
+    def test_invalid_units_rejected(self):
+        for bad in (-1, True, 1.5, "0"):
+            with self.assertRaises(ValueError):
+                withdrawal_rules.egp_fee_from_usdt_units(bad, Decimal("50"))
+
+    def test_invalid_rate_rejected(self):
+        # a missing rate raises the missing-rate contract; a bad rate
+        # raises the invalid-rate contract — never a guessed value
+        with self.assertRaises(withdrawal_rules.MissingRateError):
+            withdrawal_rules.egp_fee_from_usdt_units(100_000_000, None)
+        for bad in (0, "-5", "abc"):
+            with self.assertRaises(withdrawal_rules.InvalidRateError):
+                withdrawal_rules.egp_fee_from_usdt_units(100_000_000, bad)
+
+
+if __name__ == "__main__":
+    unittest.main()
     def test_request_is_immutable(self):
         self.fund()
         req = self.svc.create(1, METHOD_VODAFONE_CASH, "10", now=self.now)
