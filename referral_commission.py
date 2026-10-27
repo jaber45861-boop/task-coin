@@ -2,8 +2,7 @@
 Referral Commission Engine (MT-REF-01)
 ======================================
 
-Continuous ``3 %``-of-proven-platform-commission referral commissions on TOP
-of the existing attribution model (``users.referred_by``).  The design
+Referral commissions are calculated from the task's PROVEN platform commission snapshot (``task_funding.commission_units``) using the ``referral_commission`` setting in effect at settlement time, within the existing attribution model (``users.referred_by``).  The agreed initial default is ``300 bp = 3 %``.
 satisfies the money-safety brief:
 
 * NO fixed signup / registration / referral reward exists or is added:
@@ -42,8 +41,7 @@ satisfies the money-safety brief:
 * Integer accounting only: ``commission = profit_units × rate_bp //
   COMMISSION_SCALE`` with floor to the smallest wallet unit (1 USDT =
   100,000,000 atomic units, the existing no-float model).  Rates are
-  basis points from the registered ``referral_commission`` setting
-  (default 300 bp = 3 %), read server-side at settlement time.
+  basis points from the registered ``referral_commission`` setting, read server-side at settlement time.  The agreed initial default is ``300 bp = 3 %``; it is a default only and may be changed by an admin.
 
 Self-referral defence: the referrer relation is read server-side from
 ``users.referred_by`` inside the transaction and re-verified to be a
@@ -210,7 +208,7 @@ def settle(
     profit_units: int,
     rate_bp: int | None = None,
 ) -> int | None:
-    """Credit the referrer's 3 % share of a PROVEN profit, atomically.
+    """Credit the referrer's share of a proven platform commission snapshot, atomically.
 
     Runs on the caller's open ``db.transaction()`` connection.  Returns
     the credited units, or ``None`` when nothing is issued (no relation,

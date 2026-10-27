@@ -167,7 +167,7 @@ SETTINGS: dict[str, SettingSpec] = {
         description="عمولة المعلن بالنقطة العشرية (10000 = 100%)",
     ),
     # MT-REF-01 referral commission: the referrer's share of the
-    # platform's PROVEN eligible net profit — NOT of the task value,
+    # platform's PROVEN platform commission snapshot — NOT of the task value,
     # NOT of the advertiser fee.  Kind is basis points exactly like
     # the advertiser commission (10 000 bp = 100 %); the SAFE agreed
     # default is 3 % (300 bp).  The value is always read at the
@@ -180,7 +180,7 @@ SETTINGS: dict[str, SettingSpec] = {
         maximum=COMMISSION_SCALE,
         default=REFERRAL_COMMISSION_DEFAULT,
         description=(
-            "عمولة الإحالة بالنقطة العشرية من صافي ربح المنصة المثبت "
+            "تُحسب عمولة الإحالة كنسبة من عمولة المنصة المسجّلة للمهمة، وفق إعداد نسبة الإحالة الساري وقت التسوية."
             "(10000 = 100%)"
         ),
     ),
