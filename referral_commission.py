@@ -2,7 +2,7 @@
 Referral Commission Engine (MT-REF-01)
 ======================================
 
-Continuous ``3 %``-of-verified-net-profit referral commissions on TOP
+Continuous ``3 %``-of-proven-platform-commission referral commissions on TOP
 of the existing attribution model (``users.referred_by``).  The design
 satisfies the money-safety brief:
 
@@ -10,20 +10,19 @@ satisfies the money-safety brief:
   a referred registration only stores attribution.  Nothing is minted
   at signup.
 * The commission is NOT a percentage of the task value, the advertiser
-  balance or the advertiser commission — it is a percentage of a
-  PROVEN, already-booked platform net profit delivered explicitly to
-  :func:`settle` as ``profit_units``.  The engine never re-derives, re-
-  subtracts or invents that number (no double subtraction of a cost
+  balance or the advertiser commission — it is a percentage of the
+  task's PROVEN platform commission snapshot
+  (``task_funding.commission_units`` / ``tasks.commission_units``),
+  which is booked at funding time and delivered explicitly to
+  :func:`settle` as ``profit_units``.  The engine never re-derives,
+  re-subtracts or invents that number (no double subtraction of a cost
   that the profit figure already reflects).
-* FAIL-CLOSED production default: :func:`resolve_eligible_profit_units`
-  is the ONLY production source of the profit figure.  The current
-  ledger/books do NOT record the platform's per-task COSTS — without a
-  cost-side ledger neither the gross fee nor any partial sum PROVES a
-  net profit — so today the resolver returns ``None`` and NO commission
-  is ever minted in production.  This is the brief's mandated stop:
-  "لا تخترع تعريفًا لصافي الربح… أوقف احتساب العمولات الجديدة لحين
-  معالجة النقص".  When the project books costs, the resolver is the
-  single place to extend — no other code changes.
+* Eligible base: :func:`resolve_eligible_profit_units` returns
+  ``task_funding.commission_units`` when the task is funded and the
+  snapshot is a positive integer; otherwise it returns ``None``
+  (fail-closed) and NO commission is minted.  The engine never
+  recomputes a historical task at the live ``advertiser_commission``
+  rate — the snapshot is immutable per task.
 * Settlement-gated: the hook runs ONLY at the task settlement event
   (``TaskRewardService.settle_completion``, inside the CompletionGate's
   ``BEGIN IMMEDIATE`` transaction) — after the task is approved and
@@ -353,11 +352,17 @@ def run_after_completion(
 ) -> int | None:
     """Production entry — invoked once at the task settlement event.
 
-    Resolves the PROVEN platform net profit; with the current books the
-    resolver returns ``None`` (fail-closed) and nothing is written.  A
-    resolver error never breaks the completion/reward flow (read phase
-    is exception-safe).  The write phase (``settle``) propagates real
-    integrity failures so the whole settlement rolls back atomically.
+    Resolves the PROVEN platform commission base from
+    ``task_funding.commission_units`` (the immutable snapshot booked at
+    funding time).  When the task is funded and the snapshot is a
+    positive integer, the resolver returns that value and
+    :func:`settle` credits the referrer ``profit_units × rate_bp //
+    COMMISSION_SCALE``.  When the task is not funded or the snapshot is
+    missing / NULL / zero, the resolver returns ``None`` (fail-closed)
+    and nothing is written.  A resolver error never breaks the
+    completion/reward flow (read phase is exception-safe).  The write
+    phase (``settle``) propagates real integrity failures so the whole
+    settlement rolls back atomically.
     """
     profit = resolve_eligible_profit_units(connection, task_id)
     if profit is None:

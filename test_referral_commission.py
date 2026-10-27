@@ -31,8 +31,10 @@ against the REAL repository contracts:
     3 % is read server-side from the registered setting (admin-set)
 
   PRODUCTION / HISTORY SAFETY
-    the real CompletionGate flow fails CLOSED (no provable profit yet):
-      the task completes, the worker is paid, and NO commission is minted
+    the real CompletionGate flow mints a referral commission equal to
+    3 % of the task's PROVEN platform commission snapshot
+    (task_funding.commission_units) when the task is funded and the
+    worker is referred; otherwise NO commission is minted (fail-closed).
     task funding / deposits / withdrawals flows are untouched
     the additive migration never rewrites history and never backfills
 
@@ -166,7 +168,7 @@ class TestRegistrationRules:
         assert db.get_user(77001)["referred_by"] == REFERRER
         assert _balance(77001) is None           # no wallet was minted
         assert len(_raw("SELECT * FROM ledger")) == 0
-        # commission IS minted (platform commission is provable now)
+        # no task is completed here, so no commission is minted
 
     def test_signup_without_referrer_no_commission(self, env):
         """2. Registering without a referrer never creates a
@@ -178,7 +180,7 @@ class TestRegistrationRules:
             referred_user_id=77002, task_id=task_id, profit_units=10 * USDT
         ) is None
         assert _raw("SELECT * FROM referral_commissions") == []
-        # referral ledger entry IS written now (platform commission is provable)
+        # no referrer exists for this user, so no commission is minted
 
     def test_self_referral_rejected(self, env):
         """3. A user can never refer themselves."""
