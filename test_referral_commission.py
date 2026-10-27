@@ -990,3 +990,70 @@ def test_end_to_end_referral_via_completion_gate(env):
     print(f"  ✓ Referrer commission: recorded (audit={len(audit_rows)} rows, ledger={len(ledger_referral)} entries)")
     print(f"  ✓ Audit row count: {audit_count} (expected 1)")
     print(f"  ✓ Production DB isolated: {prod_db}")
+
+
+def test_referral_failure_rolls_back_worker_reward_and_completion(env, monkeypatch):
+    """If referral write phase raises after worker reward is written,
+    the outer transaction must roll back completely (no worker reward,
+    no reward ledger, no referral commission/audit, no committed completion)."""
+    from task_completion import CompletionGate
+    from task_verifier import VerificationResult, VerificationStatus
+
+    task_id = _funded_task()
+    try:
+        db.create_user_task(WORKER, task_id)
+    except Exception:
+        pass
+    try:
+        db.update_user_task_status(WORKER, task_id, db.USER_TASK_STATUS_STARTED)
+    except Exception:
+        pass
+    _passed = VerificationResult(status=VerificationStatus.PASSED)
+
+    original_settle = __import__('referral_commission').settle
+
+    def _raise_after_wallet(*args, **kwargs):
+        raise RuntimeError("injected referral failure")
+
+    monkeypatch.setattr(__import__('referral_commission'), 'settle', _raise_after_wallet)
+
+    try:
+        with pytest.raises(RuntimeError):
+            CompletionGate().complete(WORKER, task_id, _passed)
+    finally:
+        monkeypatch.setattr(__import__('referral_commission'), 'settle', original_settle)
+
+    with db.get_connection() as conn:
+        w = conn.execute("SELECT available_units FROM wallets WHERE user_id = ?", (WORKER,)).fetchone()
+        worker_bal = w[0] if w else None
+        reward_ledger = conn.execute("SELECT COUNT(*) FROM ledger WHERE user_id = ? AND reference_type='task'", (WORKER,)).fetchone()[0]
+        ref_audit = conn.execute("SELECT COUNT(*) FROM referral_commissions WHERE referred_user_id = ? AND task_id = ?", (WORKER, task_id)).fetchone()[0]
+        ref_ledger = conn.execute("SELECT COUNT(*) FROM ledger WHERE reference_type='referral' AND reference_id LIKE ?", (f"referral_commission:{WORKER}:{task_id}:%",)).fetchone()[0]
+        ut = conn.execute("SELECT status FROM user_tasks WHERE user_id = ? AND task_id = ?", (WORKER, task_id)).fetchone()
+
+    assert worker_bal in (None, 0), f"Worker balance should be rolled back: {worker_bal}"
+    assert reward_ledger == 0, f"Worker reward ledger entries should be rolled back: {reward_ledger}"
+    assert ref_audit == 0
+    assert ref_ledger == 0
+    assert ut is None or ut[0] != db.USER_TASK_STATUS_COMPLETED
+
+    try:
+        db.create_user_task(WORKER, task_id)
+    except Exception:
+        pass
+    try:
+        db.update_user_task_status(WORKER, task_id, db.USER_TASK_STATUS_STARTED)
+    except Exception:
+        pass
+    CompletionGate().complete(WORKER, task_id, _passed)
+
+    with db.get_connection() as conn:
+        worker_bal2 = conn.execute("SELECT available_units FROM wallets WHERE user_id = ?", (WORKER,)).fetchone()[0]
+        reward_ledger2 = conn.execute("SELECT COUNT(*) FROM ledger WHERE user_id = ? AND reference_type='task'", (WORKER,)).fetchone()[0]
+        ref_audit2 = conn.execute("SELECT COUNT(*) FROM referral_commissions WHERE referred_user_id = ? AND referrer_user_id = ? AND task_id = ?", (WORKER, REFERRER, task_id)).fetchone()[0]
+        ref_ledger2 = conn.execute("SELECT COUNT(*) FROM ledger WHERE reference_type='referral' AND reference_id LIKE ?", (f"referral_commission:{WORKER}:{task_id}:cycle:%",)).fetchone()[0]
+
+    assert worker_bal2 == 100_000_000
+    assert reward_ledger2 >= 1
+    assert ref_audit2 == 1
+    assert ref_ledger2 == 1
