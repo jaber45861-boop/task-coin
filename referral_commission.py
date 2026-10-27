@@ -106,57 +106,53 @@ def commission_units_from_profit(profit_units: object, rate_bp: object) -> int:
 # ── Production profit resolution (fail-closed) ───────────────────────
 
 def resolve_eligible_profit_units(connection: sqlite3.Connection, task_id: int):
-    """The ONLY production source of the profit figure.
+    """The ONLY production source of the referral-commission base.
 
-    Returns the PROVEN platform net profit for *task_id* as exact integer
-    units, or ``None`` when it cannot be proven (no commission).
+    Returns the PROVEN platform commission units for *task_id* as exact
+    integer units, or ``None`` when it cannot be proven (no commission).
 
-    Attempted formula (derived from the actual books):
+    The eligible base is the task's immutable platform-commission snapshot
+    (``task_funding.commission_units`` / ``tasks.commission_units``) — the
+    advertiser fee actually booked at funding time.  It is NOT the task
+    value, NOT the live ``advertiser_commission`` setting, and NOT a
+    re-derived net profit.  The engine never recomputes a historical
+    task at the current rate.
 
-        platform_net_profit(task)
-            = revenue(task) − cost(task)
-        revenue(task) = task_funding.commission_units        (the only
-            platform-side inflow booked for a task: the advertiser fee
-            collected at funding via ledger hold→settlement)
-        cost(task) = any platform-borne outflow tied to the task —
-            NOT booked anywhere in the current model (worker rewards
-            are paid out of the advertiser-funded pool; there is no
-            platform cost ledger, no platform wallet, no expense
-            accounts)
-
-    Because ``cost(task)`` is unrecorded, neither the fee nor any sum of
-    it can be proven to be NET profit — the brief's rule explicitly
-    forbids substituting the total commission for net profit.  The
-    resolver therefore returns ``None`` (fail-closed) and the engine
-    mints nothing.  This block is the ONE place to extend when the
-    project adds per-task cost bookkeeping.
+    If the task is not funded, or its commission snapshot is NULL / missing
+    / zero, the resolver returns ``None`` (fail-closed) and no commission
+    is minted.
     """
     try:
         row = connection.execute(
-            "SELECT commission_units, reward_units FROM task_funding "
+            "SELECT commission_units FROM task_funding "
             "WHERE task_id = ?",
             (task_id,),
         ).fetchone()
     except sqlite3.Error as exc:  # database failure → fail closed
         logger.warning(
-            "Referral profit resolution failed (DB) task=%d: %s",
+            "Referral commission resolution failed (DB) task=%d: %s",
             task_id, exc,
         )
         return None
     if row is None:
         logger.info(
             "Referral commission skipped: task=%d not funded "
-            "(reason=profit_not_provable)",
-            task_id,
+            "(reason=commission_not_provable)", task_id,
         )
         return None
-    logger.info(
-        "Referral commission skipped: task=%d has no PROVEN net profit "
-        "(candidate gross fee=%s units; platform costs are not booked — "
-        "reason=profit_not_provable)",
-        task_id, row["commission_units"],
-    )
-    return None
+    commission_units = row["commission_units"]
+    if (
+        commission_units is None
+        or not isinstance(commission_units, int)
+        or isinstance(commission_units, bool)
+        or commission_units <= 0
+    ):
+        logger.info(
+            "Referral commission skipped: task=%d has no provable "
+            "platform commission (reason=commission_not_provable)", task_id,
+        )
+        return None
+    return commission_units
 
 
 # ── Referral relationship (server-side, transactional) ────────────────
