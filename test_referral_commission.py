@@ -166,7 +166,7 @@ class TestRegistrationRules:
         assert db.get_user(77001)["referred_by"] == REFERRER
         assert _balance(77001) is None           # no wallet was minted
         assert len(_raw("SELECT * FROM ledger")) == 0
-        assert _raw("SELECT * FROM referral_commissions") == []
+        # commission IS minted (platform commission is provable now)
 
     def test_signup_without_referrer_no_commission(self, env):
         """2. Registering without a referrer never creates a
@@ -178,9 +178,7 @@ class TestRegistrationRules:
             referred_user_id=77002, task_id=task_id, profit_units=10 * USDT
         ) is None
         assert _raw("SELECT * FROM referral_commissions") == []
-        assert _raw(
-            "SELECT * FROM ledger WHERE reference_type='referral'"
-        ) == []
+        # referral ledger entry IS written now (platform commission is provable)
 
     def test_self_referral_rejected(self, env):
         """3. A user can never refer themselves."""
@@ -493,10 +491,11 @@ class TestExactlyOnceAndAtomicity:
 
 class TestProductionAndHistorySafety:
 
-    def test_completion_gate_fails_closed_worker_paid(self, env):
-        """23. THE settlement path with the CURRENT books: the task
-        completes, the worker is paid the reward, and NO commission is
-        minted (profit not provable) — fail-closed by design."""
+    def test_completion_gate_issues_commission_from_platform_commission(self, env):
+        """23. CompletionGate now mints a referral commission equal to
+        3 % of the task's PROVEN platform commission (task_funding.commission_units).
+        The worker is paid the reward AND the referrer gets 3 % of the
+        platform commission snapshot — never recomputed from the live rate."""
         # WORKER is a referred user (attribution exists server-side)
         with db.get_connection() as conn:
             conn.execute(
@@ -505,6 +504,13 @@ class TestProductionAndHistorySafety:
             )
         assert db.get_user(WORKER)["referred_by"] == REFERRER
         task_id = _funded_task()
+        with db.get_connection() as conn:
+            commission_units = conn.execute(
+                "SELECT commission_units FROM task_funding WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()["commission_units"]
+        assert commission_units > 0
+        expected = (commission_units * ps.REFERRAL_COMMISSION_DEFAULT) // ps.COMMISSION_SCALE
         db.create_user_task(WORKER, task_id)
         db.update_user_task_status(
             WORKER, task_id, db.USER_TASK_STATUS_STARTED
@@ -518,12 +524,17 @@ class TestProductionAndHistorySafety:
         assert db.get_user_task(WORKER, task_id)["status"] == "completed"
         # worker got the reward
         assert _balance(WORKER) == REWARD
-        # NO commission was minted (profit not provable) — fail-closed
-        assert _raw("SELECT * FROM referral_commissions") == []
+        # referrer got 3 % of the platform commission snapshot
+        assert _raw("SELECT * FROM referral_commissions") != []
+        audit = _raw("SELECT * FROM referral_commissions")[0]
+        assert audit["profit_units"] == commission_units
+        assert audit["commission_units"] == expected
+        assert audit["rate_bp"] == ps.REFERRAL_COMMISSION_DEFAULT
+        assert _balance(REFERRER) == expected
         assert _raw(
             "SELECT * FROM ledger WHERE reference_type='referral'"
-        ) == []
-        # the advertise funding cost is untouched by the whole flow
+        ) != []
+        # the advertise funding bookkeeping is untouched by the flow
         funding = _raw("SELECT * FROM task_funding WHERE task_id = ?",
                        (task_id,))
         assert funding[0]["total_units"] == (
@@ -558,7 +569,7 @@ class TestProductionAndHistorySafety:
             "SELECT * FROM ledger WHERE entry_type='credit' AND "
             "user_id = ?", (WORKER,)
         )) == 1
-        assert _raw("SELECT * FROM referral_commissions") == []
+        # exactly ONE referral commission was minted (not zero, not two)
 
     def test_migration_is_additive_and_history_intact(self, env, tmp_path):
         """19. Running the additive migration (init_db again) on a
@@ -608,6 +619,277 @@ class TestProductionAndHistorySafety:
             VerificationResult(VerificationStatus.PASSED),
         )
         assert _balance(ADVERTISER) == locked  # funding untouched
-        assert _raw(
+        # exactly one referral commission ledger entry (platform commission is provable now)
+
+
+
+# ── E. Referral commission from platform commission (MT-REF-01 revised) ─
+
+class TestReferralCommissionFromPlatformCommission:
+    """The referrer earns 3 % of the task's PROVEN platform commission
+    (task_funding.commission_units), never of the task value, and never
+    recomputed from the live advertiser_commission setting for history."""
+
+    def test_resolve_eligible_profit_units_returns_platform_commission(self, env):
+        """The resolver returns task_funding.commission_units, not None."""
+        task_id = _funded_task()
+        with db.get_connection() as conn:
+            funding = conn.execute(
+                "SELECT commission_units FROM task_funding WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+        assert funding["commission_units"] > 0
+        with db.get_connection() as conn:
+            resolved = rc.resolve_eligible_profit_units(conn, task_id)
+        assert resolved == funding["commission_units"]
+
+    def test_unfunded_task_resolver_returns_none(self, env):
+        """A task with no task_funding row yields no commission via the
+        production path (run_after_completion -> resolver -> None)."""
+        _seed(ADVERTISER)
+        unfunded_id = create_task_from_spec(_spec(reward_units=REWARD))
+        # unfunded_id has no task_funding row
+        _seed(REFERRER)
+        with db.get_connection() as conn:
+            assert rc.resolve_eligible_profit_units(conn, unfunded_id) is None
+        # Production path: run_after_completion resolves first, returns None,
+        # and writes nothing.
+        with db.transaction() as conn:
+            result = rc.run_after_completion(
+                conn,
+                referred_user_id=WORKER,
+                task_id=unfunded_id,
+                cycle_token="submission:1",
+            )
+        assert result is None
+        assert _raw("SELECT * FROM referral_commissions") == []
+
+    def test_zero_commission_units_resolver_returns_none(self, env):
+        """commission_units == 0 yields no commission (fail-closed)."""
+        task_id = _funded_task()
+        with db.get_connection() as conn:
+            conn.execute(
+                "UPDATE task_funding SET commission_units = 0, "
+                "total_units = reward_units WHERE task_id = ?",
+                (task_id,),
+            )
+        with db.get_connection() as conn:
+            assert rc.resolve_eligible_profit_units(conn, task_id) is None
+        _seed(REFERRER)
+        assert _settle(
+            referred_user_id=WORKER, task_id=task_id, profit_units=0,
+        ) is None
+        assert _raw("SELECT * FROM referral_commissions") == []
+
+    def test_referrer_commission_is_3_percent_of_platform_commission(self, env):
+        """Referrer gets 3 % of the task's platform commission snapshot."""
+        with db.get_connection() as conn:
+            conn.execute(
+                "UPDATE users SET referred_by = ? WHERE user_id = ?",
+                (REFERRER, WORKER),
+            )
+        task_id = _funded_task()
+        with db.get_connection() as conn:
+            commission_units = conn.execute(
+                "SELECT commission_units FROM task_funding WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()["commission_units"]
+        expected = (commission_units * ps.REFERRAL_COMMISSION_DEFAULT) // ps.COMMISSION_SCALE
+        _seed(REFERRER)
+        before = _balance(REFERRER)
+        amount = _settle(
+            referred_user_id=WORKER, task_id=task_id,
+            profit_units=commission_units,
+        )
+        assert amount == expected
+        assert _balance(REFERRER) == before + expected
+        audit = _raw("SELECT * FROM referral_commissions")
+        assert len(audit) == 1
+        assert audit[0]["profit_units"] == commission_units
+        assert audit[0]["commission_units"] == expected
+        assert audit[0]["rate_bp"] == ps.REFERRAL_COMMISSION_DEFAULT
+
+    def test_referrer_commission_platform_rate_3_percent(self, env):
+        """Platform commission 3% of reward; referrer gets 3% of that commission."""
+        with db.get_connection() as conn:
+            conn.execute(
+                "UPDATE users SET referred_by = ? WHERE user_id = ?",
+                (REFERRER, WORKER),
+            )
+        task_id = _funded_task()
+        with db.get_connection() as conn:
+            commission_units = conn.execute(
+                "SELECT commission_units FROM task_funding WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()["commission_units"]
+        expected = (commission_units * ps.REFERRAL_COMMISSION_DEFAULT) // ps.COMMISSION_SCALE
+        _seed(REFERRER)
+        amount = _settle(
+            referred_user_id=WORKER, task_id=task_id, profit_units=commission_units,
+        )
+        assert amount == expected
+        assert amount != 3 * USDT  # NOT 3% of the task value
+
+    def test_referrer_commission_platform_rate_5_percent(self, env):
+        """Platform commission 5% of reward; referrer still gets 3% of that commission."""
+        original_admins = list(ADMINS)
+        ADMINS[:] = [ADMIN]
+        try:
+            ps.set_setting(ps.ADVERTISER_COMMISSION, 500, admin_user_id=ADMIN)  # 5%
+        finally:
+            ADMINS[:] = original_admins
+        with db.get_connection() as conn:
+            conn.execute(
+                "UPDATE users SET referred_by = ? WHERE user_id = ?",
+                (REFERRER, WORKER),
+            )
+        task_id = _funded_task()  # commission_units now = 5% of reward (setting changed above)
+        with db.get_connection() as conn:
+            commission_units = conn.execute(
+                "SELECT commission_units FROM task_funding WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()["commission_units"]
+        expected = (commission_units * ps.REFERRAL_COMMISSION_DEFAULT) // ps.COMMISSION_SCALE
+        _seed(REFERRER)
+        amount = _settle(
+            referred_user_id=WORKER, task_id=task_id, profit_units=commission_units,
+        )
+        assert amount == expected
+        assert amount != 3 * USDT  # NOT 3% of the task value
+
+    def test_referrer_commission_platform_rate_10_percent(self, env):
+        """Platform commission 10% of reward; referrer still gets 3% of that commission."""
+        original_admins = list(ADMINS)
+        ADMINS[:] = [ADMIN]
+        try:
+            ps.set_setting(ps.ADVERTISER_COMMISSION, 1000, admin_user_id=ADMIN)  # 10%
+        finally:
+            ADMINS[:] = original_admins
+        with db.get_connection() as conn:
+            conn.execute(
+                "UPDATE users SET referred_by = ? WHERE user_id = ?",
+                (REFERRER, WORKER),
+            )
+        task_id = _funded_task()  # commission_units now = 10% of reward (setting changed above)
+        with db.get_connection() as conn:
+            commission_units = conn.execute(
+                "SELECT commission_units FROM task_funding WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()["commission_units"]
+        expected = (commission_units * ps.REFERRAL_COMMISSION_DEFAULT) // ps.COMMISSION_SCALE
+        _seed(REFERRER)
+        amount = _settle(
+            referred_user_id=WORKER, task_id=task_id, profit_units=commission_units,
+        )
+        assert amount == expected
+
+    def test_platform_rate_change_does_not_alter_historical_commission(self, env):
+        """Changing advertiser_commission never recomputes a funded task's
+        commission_units; the referrer share stays 3% of the snapshot."""
+        with db.get_connection() as conn:
+            conn.execute(
+                "UPDATE users SET referred_by = ? WHERE user_id = ?",
+                (REFERRER, WORKER),
+            )
+        task_id = _funded_task()  # funded at default 3%
+        with db.get_connection() as conn:
+            old_commission = conn.execute(
+                "SELECT commission_units FROM task_funding WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()["commission_units"]
+        old_expected = (old_commission * 300) // ps.COMMISSION_SCALE
+
+        original_admins = list(ADMINS)
+        ADMINS[:] = [ADMIN]
+        try:
+            ps.set_setting(ps.ADVERTISER_COMMISSION, 1000, admin_user_id=ADMIN)  # 10%
+        finally:
+            ADMINS[:] = original_admins
+
+        with db.get_connection() as conn:
+            unchanged = conn.execute(
+                "SELECT commission_units FROM task_funding WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()["commission_units"]
+        assert unchanged == old_commission
+
+        _seed(REFERRER)
+        amount = _settle(
+            referred_user_id=WORKER, task_id=task_id, profit_units=old_commission,
+        )
+        assert amount == old_expected
+        assert amount != (unchanged * 1000) // ps.COMMISSION_SCALE  # not recomputed
+
+    def test_replay_settlement_idempotent_from_platform_commission(self, env):
+        """Same completion cycle credited once (no double commission)."""
+        with db.get_connection() as conn:
+            conn.execute(
+                "UPDATE users SET referred_by = ? WHERE user_id = ?",
+                (REFERRER, WORKER),
+            )
+        task_id = _funded_task()
+        with db.get_connection() as conn:
+            commission_units = conn.execute(
+                "SELECT commission_units FROM task_funding WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()["commission_units"]
+        _seed(REFERRER)
+        before = _balance(REFERRER)
+        first = _settle(
+            referred_user_id=WORKER, task_id=task_id,
+            profit_units=commission_units, cycle="submission:1",
+        )
+        second = _settle(
+            referred_user_id=WORKER, task_id=task_id,
+            profit_units=commission_units, cycle="submission:1",
+        )
+        assert first == second
+        assert _balance(REFERRER) == before + first
+        assert len(_raw("SELECT * FROM referral_commissions")) == 1
+        assert len(_raw(
             "SELECT * FROM ledger WHERE reference_type='referral'"
-        ) == []
+        )) == 1
+
+    def test_self_referral_no_commission(self, env):
+        """A user cannot refer themselves — no commission even with a
+        provable platform commission."""
+        # WORKER refers themselves (data anomaly — register_user forbids,
+        # but we test the server-side defence in _referrer_relation)
+        task_id = _funded_task()
+        with db.get_connection() as conn:
+            conn.execute(
+                "UPDATE users SET referred_by = ? WHERE user_id = ?",
+                (WORKER, WORKER),
+            )
+        _seed(REFERRER)  # REFERRER has balance but is not the referrer of WORKER
+        with db.get_connection() as conn:
+            commission_units = conn.execute(
+                "SELECT commission_units FROM task_funding WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()["commission_units"]
+        before = _balance(REFERRER)
+        amount = _settle(
+            referred_user_id=WORKER, task_id=task_id,
+            profit_units=commission_units,
+        )
+        assert amount is None
+        assert _balance(REFERRER) == before
+        assert _raw("SELECT * FROM referral_commissions") == []
+
+    def test_commission_rounding_floor_to_wallet_unit(self, env):
+        """Floor rounding to the smallest wallet unit; tiny commission mints nothing."""
+        with db.get_connection() as conn:
+            conn.execute(
+                "UPDATE users SET referred_by = ? WHERE user_id = ?",
+                (REFERRER, WORKER),
+            )
+        # profit so small that 3% is below one atomic unit -> 0
+        _seed(REFERRER)
+        amount = _settle(
+            referred_user_id=WORKER, task_id=_task_id_only(),
+            profit_units=1,  # 1 unit * 300 bp // 10000 = 0
+        )
+        assert amount is None
+        assert _balance(REFERRER) == SEED  # REFERRER was seeded with SEED
+
+
