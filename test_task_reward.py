@@ -724,3 +724,93 @@ class TestConcurrency:
         entries = _ledger_rows()
         assert len(entries) == 1
         assert entries[0]["amount_units"] == REWARD_UNITS
+
+def test_failure_then_successful_retry(path, monkeypatch):
+        """Verify a real failure-injection-and-retry sequence.
+
+        Tests:
+        1. Failure injection causes rollback (task, wallet, ledger all roll back)
+        2. Retry after failure clears succeeds with exactly-one credit
+        3. No double-credit occurs (ledger has exactly one entry)
+        """
+        import sqlite3 as _sqlite
+
+        tid = _task(reward=REWARD_USDT)
+        _start(tid)
+
+        # A pre-existing balance must survive the rollback untouched.
+        with db.get_connection() as conn:
+            conn.execute(
+                "INSERT INTO wallets (user_id, available_units, held_units) "
+                "VALUES (?, 700000000, 0)",
+                (USER,),
+            )
+
+        # --- Step 1: initial submission succeeds ---
+        TaskSubmissionService.submit(
+            USER, tid, {"actual": "secret123"}, "ledger-key"
+        )
+
+        # --- Step 2: inject a one-time failure into LedgerService.record_credit ---
+        failure_raised = False
+        original_record_credit = LedgerService.record_credit
+
+        def boom(self, *args, **kwargs):
+            nonlocal failure_raised
+            # First call fails; subsequent calls succeed (single-use failure)
+            if not failure_raised:
+                failure_raised = True
+                raise _sqlite.OperationalError("simulated ledger failure")
+            # On subsequent calls, delegate to the original implementation
+            return original_record_credit(self, *args, **kwargs)
+
+        # Apply the monkeypatch AFTER the initial submission
+        monkeypatch.setattr(LedgerService, "record_credit", boom)
+
+        # --- Step 2: verify failure causes rollback ---
+        try:
+            CompletionGate().complete(USER, tid, PASSED)
+            raise AssertionError("Expected OperationalError")
+        except _sqlite.OperationalError:
+            # Expected — the first record_credit call fails, causing rollback
+            pass
+
+        # --- Step 3 (continued): verify rollback occurred ---
+        # completion, wallet credit and ledger insert all rolled back
+        row = db.get_user_task(USER, tid)
+        assert row["status"] == db.USER_TASK_STATUS_STARTED
+        assert row["completed_at"] is None
+        # A pre-existing balance must survive the rollback untouched.
+        wallet_rows = _wallet_rows()
+        assert len(wallet_rows) == 1
+        assert wallet_rows[0]["available_units"] == 700000000
+        assert wallet_rows[0]["held_units"] == 0
+        # No ledger entries should have been committed
+        assert _ledger_rows() == []
+
+        # --- Step 4: perform a normal completion after failure clears ---
+        # (the booming function now delegates to original record_credit)
+        CompletionGate().complete(USER, tid, PASSED)
+
+        # --- Step 4 (continued): verify task completed and reward credited once ---
+        row = db.get_user_task(USER, tid)
+        assert row["status"] == db.USER_TASK_STATUS_COMPLETED
+        assert row["completed_at"] is not None
+
+        wallet_rows = _wallet_rows()
+        assert len(wallet_rows) == 1
+        # Pre-existing balance (700M) + reward (5B) = 5.7B
+        assert wallet_rows[0]["available_units"] == 700000000 + REWARD_UNITS
+        assert wallet_rows[0]["held_units"] == 0
+
+        # --- Step 5: verify ledger has exactly one entry --- no double-credit ---
+        ledger_entries = _ledger_rows()
+        assert len(ledger_entries) == 1
+        assert ledger_entries[0]["amount_units"] == REWARD_UNITS
+        assert ledger_entries[0]["reference_type"] == "task"
+
+        # Wallet should have pre-existing balance + exactly one reward credit
+        wallet_after = _wallet_rows()
+        assert len(wallet_after) == 1
+        # Pre-existing balance (700M) + reward (5B) = 5.7B, not doubled
+        assert wallet_after[0]["available_units"] == 700000000 + REWARD_UNITS  # not 2 * (700M + 5B)
