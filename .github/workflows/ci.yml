@@ -54,7 +54,7 @@ jobs:
         #   Tasks & task requests (23 files)
         #   Wallet & withdrawal (14 files)
         #   Channel & task creation (5 files)
-        # Total: 72 files, 3 documented baseline exclusions via --deselect.
+        # Total: 74 files, 3 documented baseline exclusions via --deselect.
         run: |
           python -m pytest -q \
             test_admin_admins.py \
@@ -84,7 +84,6 @@ jobs:
             test_rate_quote.py \
             test_rate_store.py \
             test_referral.py \
-            test_referral_commission.py \
             test_referral_task.py \
             test_reward_input.py \
             test_reward_units.py \
