@@ -236,6 +236,28 @@ class TaskSubmissionService:
                 )
             raise IdempotentReplayError(_result_from_record(record))
 
+        # ── 6c. Detect concurrent completion ─────────────────
+        #    If another thread completed the task while we were
+        #    claiming this submission record, record this attempt as
+        #    FAILED without verifying or rewarding.  The attempt
+        #    record itself is preserved so count_attempts stays
+        #    accurate; no credit, wallet, or ledger mutation occurs.
+        user_task_after_claim = db.get_user_task(user_id, task_id)
+        if (
+            user_task_after_claim
+            and user_task_after_claim["status"]
+            == db.USER_TASK_STATUS_COMPLETED
+        ):
+            TaskSubmissionStore.record_verification_result(
+                record.submission_id,
+                db.SUBMISSION_STATUS_FAILED,
+                "task already completed by concurrent attempt",
+            )
+            return VerificationResult(
+                status=VerificationStatus.FAILED,
+                reason="task already completed by concurrent attempt",
+            )
+
         # ── 7. Read expected_data from task definition ────────
         #    expected_data is NEVER provided by the user.
         raw_task_data = task.get("task_data") or ""
