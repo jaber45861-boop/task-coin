@@ -54,7 +54,7 @@ jobs:
         #   Tasks & task requests (23 files)
         #   Wallet & withdrawal (14 files)
         #   Channel & task creation (5 files)
-        # Total: 74 files, 3 documented baseline exclusions via --deselect.
+        # Total: 74 files, 1 effective --deselect; 2 listed exclusions match no test in this set.
         run: |
           python -m pytest -q \
             test_admin_admins.py \
