@@ -7,6 +7,7 @@ the required-channel configuration and user referral data.
 
 import sqlite3
 import os
+import sys
 import logging
 import threading
 from typing import Iterator, Optional
@@ -19,6 +20,48 @@ from config import ADMINS, Channel, CHANNELS
 import wallet
 
 logger = logging.getLogger(__name__)
+
+
+def _running_under_pytest() -> bool:
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return True
+    for name in sys.modules:
+        if name == "pytest" or name.startswith("pytest."):
+            return True
+    return False
+
+
+# Preserve original application DB path at import time before any mutations
+def _get_original_app_db_path() -> str:
+    try:
+        env_path = os.environ.get("TASKCOIN_DB_PATH")
+        if env_path is not None and env_path != "":
+            base = env_path
+        else:
+            base = "task_coin.db"
+        # Resolve relative to current working directory at import time
+        return os.path.realpath(os.path.abspath(base))
+    except Exception:
+        raise
+
+
+_ORIGINAL_APP_DB_PATH = _get_original_app_db_path()
+
+
+def _is_application_db_path(path: str) -> bool:
+    if path is None:
+        return False
+    try:
+        target = os.path.realpath(os.path.abspath(str(path)))
+    except Exception:
+        return True  # fail closed
+    try:
+        if target == _ORIGINAL_APP_DB_PATH:
+            return True
+    except Exception:
+        return True  # fail closed
+    return False
+
 
 # ── Allowed user_task statuses ─────────────────────────────────────
 USER_TASK_STATUS_AVAILABLE = "available"
@@ -91,9 +134,25 @@ def _configure_connection(conn: sqlite3.Connection) -> None:
 @contextmanager
 def get_connection(db_path: str | None = None):
     """Get a SQLite connection with WAL mode for better concurrency."""
-    if db_path is None:
-        db_path = DB_PATH
-    conn = sqlite3.connect(db_path)
+    path = db_path if db_path is not None else DB_PATH
+    # Fail-fast guard: prevent tests from using the application database
+    if _running_under_pytest():
+        if _is_application_db_path(db_path):
+            raise RuntimeError(
+                "Tests must not connect to the application database."
+            )
+        if _is_application_db_path(path):
+            raise RuntimeError(
+                "Tests must not connect to the application database."
+            )
+        if db_path is not None:
+            conn = sqlite3.connect(db_path)
+        else:
+            conn = sqlite3.connect(path)
+    else:
+        if db_path is None:
+            db_path = DB_PATH
+        conn = sqlite3.connect(db_path)
     _configure_connection(conn)
     try:
         yield conn

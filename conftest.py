@@ -18,6 +18,7 @@ seeding done by a test's own ``setUp`` or fixtures still wins within
 that test.
 """
 
+import os
 import pytest
 
 
@@ -70,3 +71,31 @@ def rate_worker_start_guarded(request):
 
     with patch.object(rate_worker, "start"):
         yield
+
+
+@pytest.fixture(autouse=True)
+def _db_isolated_to_temp(tmp_path, monkeypatch, request):
+    """Globally isolate all tests to unique temporary databases."""
+    cls = getattr(request.node, "cls", None)
+    if cls is not None:
+        try:
+            import unittest
+        except ImportError:
+            raise
+        try:
+            if issubclass(cls, unittest.TestCase):
+                yield
+                return
+        except TypeError:
+            raise
+
+    try:
+        import db
+    except Exception:
+        raise
+
+    db_file = tmp_path / "taskcoin_test.db"
+    db_path_str = str(db_file.absolute())
+    monkeypatch.setattr(db, "DB_PATH", db_path_str)
+    monkeypatch.setenv("TASKCOIN_DB_PATH", db_path_str)
+    yield db_path_str
