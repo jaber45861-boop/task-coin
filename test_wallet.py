@@ -735,6 +735,12 @@ class TestScopePolicy(WalletTestBase):
         read is in flight and replace it only with a
         backend-confirmed value — no fetch of their own, no float
         maths, no invented values.
+        The black & gold design pass (brand palette) touches exactly one
+        more file: ``miniapp/js/telegram.js`` no longer copies Telegram's
+        theme parameters over the CSS palette — that used to replace the
+        gold accents with the client's own button colour — and now only
+        syncs the light/dark flag plus the client chrome colour
+        (presentation only, no wallet behaviour).
         Every other Mini App file must stay byte-identical.
         """
         repo_root = os.path.dirname(os.path.abspath(__file__))
@@ -761,6 +767,7 @@ class TestScopePolicy(WalletTestBase):
             "miniapp/js/deposit.js",    # receipt amount in the request's asset
             "miniapp/js/wallet-data.js",  # real balance from GET /api/me (approved fix)
             "miniapp/js/wallet.js",     # «رصيدك الحالي» card fills on balance arrival
+            "miniapp/js/telegram.js",   # brand theme: keep the fixed palette
         }
         changed = {
             # porcelain line: 2 status chars + 1 space + path — parse

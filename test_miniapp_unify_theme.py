@@ -170,7 +170,7 @@ class TestUnifiedTheme:
         block = _rule_block(".page-tasks .page-content")
         assert block, "Missing .page-tasks .page-content rule"
         assert "var(--border-color)" in block, \
-            "Tasks cards must use the shared Border #243447"
+            "Tasks cards must use the shared gold Border"
         assert "box-shadow" in block, \
             "Tasks cards must keep the Home elevation"
         assert "neon-red" not in block, \
@@ -180,7 +180,7 @@ class TestUnifiedTheme:
         block = _rule_block(".page-profile .page-content")
         assert block, "Missing .page-profile .page-content rule"
         assert "var(--border-color)" in block, \
-            "Account cards must use the shared Border #243447"
+            "Account cards must use the shared gold Border"
         assert "box-shadow" in block, \
             "Account cards must keep the Home elevation"
         assert "neon-red" not in block, \
@@ -205,16 +205,16 @@ class TestUnifiedTheme:
         css = _css()
         root = css[css.find(":root"):]
         root = root[:root.find("}")]
-        assert "--nav-active-color: #38BDF8" in root, \
-            "Active navigation state must be Primary #38BDF8"
+        assert "--nav-active-color: #F5C451" in root, \
+            "Active navigation state must be the brand gold #F5C451"
 
     def test_primary_active_nav_dark_theme(self):
         css = _css()
         idx = css.find("body.dark")
         assert idx >= 0, "Dark mode block missing"
         block = css[idx:css.find("}", idx)]
-        assert "--nav-active-color: #38BDF8" in block, \
-            "Active navigation state must be Primary #38BDF8 (dark theme)"
+        assert "--nav-active-color: #F5C451" in block, \
+            "Active navigation state must be the brand gold #F5C451 (dark theme)"
 
     def test_action_button_colors_retained(self):
         """Unification must not drop the red/green action gradients

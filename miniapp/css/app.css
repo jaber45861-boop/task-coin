@@ -1,34 +1,35 @@
 /* Task Coin Mini App Styles */
 
-/* CSS Variables — Dark Premium palette
+/* CSS Variables — Black & Gold (luxury) palette
    ═══════════════════════════════════════════════════════════
-   Background  #0B1118   Card            #111923
-   Card 2nd    #16212C   Border          #243447
-   Primary     #38BDF8   Primary Dark    #0EA5E9
+   Background  #070502   Card            #0F0B06
+   Card 2nd    #1A130A   Border (gold)   #C9A227
+   Primary     #F5C451   Primary Dark    #C9971F
    Success     #22C55E   Gold            #F5C451
    Warning     #F59E0B   Danger          #EF4444
-   Text        #F8FAFC   Text Secondary  #94A3B8
-   Text Muted  #64748B
-   Danger red (#EF4444) is reserved for error/destructive states —
-   never a default card border. */
+   Text        #FDF4DC   Text Secondary  #C8B78F
+   Text Muted  #8A7A5C
+   Every surface is black/bronze; every edge, glow and accent is
+   gold. Danger red (#EF4444) stays reserved for error/destructive
+   states and the withdraw action — never a default card border. */
 :root {
-    --bg-color: #0B1118;
-    --card-color: #111923;
-    --bg-secondary: #16212C;
-    --border-color: #243447;
-    --accent-color: #38BDF8;
-    --accent-dark: #0EA5E9;
+    --bg-color: #070502;
+    --card-color: #0F0B06;
+    --bg-secondary: #1A130A;
+    --border-color: #C9A227;
+    --accent-color: #F5C451;
+    --accent-dark: #C9971F;
     --success-color: #22C55E;
     --gold-color: #F5C451;
     --warning-color: #F59E0B;
     --danger-color: #EF4444;
-    --text-color: #F8FAFC;
-    --text-secondary: #94A3B8;
-    --text-muted: #64748B;
-    --header-bg: #0B1118;
-    --nav-bg: #0B1118;
-    --nav-active-color: #38BDF8;
-    --nav-inactive-color: #64748B;
+    --text-color: #FDF4DC;
+    --text-secondary: #C8B78F;
+    --text-muted: #8A7A5C;
+    --header-bg: #070502;
+    --nav-bg: #070502;
+    --nav-active-color: #F5C451;
+    --nav-inactive-color: #8A7A5C;
     --safe-area-top: env(safe-area-inset-top, 0px);
     --safe-area-bottom: env(safe-area-inset-bottom, 0px);
     --header-height: 56px;
@@ -37,17 +38,17 @@
 
 /* Dark Mode Support — same premium values (Telegram theme toggle). */
 body.dark {
-    --bg-color: #0B1118;
-    --card-color: #111923;
-    --bg-secondary: #16212C;
-    --border-color: #243447;
-    --text-color: #F8FAFC;
-    --text-secondary: #94A3B8;
-    --text-muted: #64748B;
-    --header-bg: #0B1118;
-    --nav-bg: #0B1118;
-    --nav-active-color: #38BDF8;
-    --nav-inactive-color: #64748B;
+    --bg-color: #070502;
+    --card-color: #0F0B06;
+    --bg-secondary: #1A130A;
+    --border-color: #C9A227;
+    --text-color: #FDF4DC;
+    --text-secondary: #C8B78F;
+    --text-muted: #8A7A5C;
+    --header-bg: #070502;
+    --nav-bg: #070502;
+    --nav-active-color: #F5C451;
+    --nav-inactive-color: #8A7A5C;
 }
 
 /* Reset & Base */
@@ -451,19 +452,19 @@ body {
 }
 
 /* ══════════════════════════════════════════════════════════════
-   Home UI Theme — Dark Premium (background #0B1118, cards #111923,
-   primary sky #38BDF8). Scoped to .page-home only.
+   Home UI Theme — Dark Premium (background #070502, cards #0F0B06,
+   primary gold #F5C451). Scoped to .page-home only.
    ══════════════════════════════════════════════════════════════ */
 
 :root {
     /* Legacy aliases → Dark Premium palette. Kept so older rules
        (and the guards that watch them) keep a single source of
        truth: every value below IS the palette value. */
-    --home-bg: #0B1118;
-    --home-card-bg: #111923;
-    --home-card-inner-bg: #16212C;
-    --home-text: #F8FAFC;
-    --home-text-secondary: #94A3B8;
+    --home-bg: #070502;
+    --home-card-bg: #0F0B06;
+    --home-card-inner-bg: #1A130A;
+    --home-text: #FDF4DC;
+    --home-text-secondary: #C8B78F;
     /* Danger red — error/destructive states ONLY. */
     --neon-red: #EF4444;
     --neon-red-glow: rgba(239, 68, 68, 0.35);
@@ -478,7 +479,7 @@ body {
     color: var(--home-text);
 }
 
-/* Home cards — Card #111923 with the shared Border #243447 and a
+/* Home cards — Card #0F0B06 with the shared Border #C9A227 and a
    soft elevation. Red is never a card border (danger-only rule). */
 .page-home .welcome-card,
 .page-home .balance-card,
@@ -493,13 +494,13 @@ body {
    deeper lift and a subtle top sheen. Colour/shadow only — the
    layout (padding, gaps, structure) is untouched. */
 .page-home .welcome-card {
-    background: linear-gradient(165deg, #16212C 0%, #111923 62%);
-    border-color: rgba(56, 189, 248, 0.45);
+    background: linear-gradient(165deg, #1A130A 0%, #0F0B06 62%);
+    border-color: rgba(245, 196, 81, 0.45);
     box-shadow: 0 10px 26px rgba(0, 0, 0, 0.45),
-                0 0 18px rgba(56, 189, 248, 0.12);
+                0 0 18px rgba(245, 196, 81, 0.12);
 }
 
-/* Inner tiles — Card Secondary #16212C on the shared border */
+/* Inner tiles — Card Secondary #1A130A on the shared border */
 .page-home .balance-item,
 .page-home .add-task-body,
 .page-home .account-linking-body,
@@ -510,15 +511,15 @@ body {
 
 .page-home .checkin-body,
 .page-home .guide-body {
-    background-color: rgba(56, 189, 248, 0.07);
-    border: 1px solid rgba(56, 189, 248, 0.30);
+    background-color: rgba(245, 196, 81, 0.07);
+    border: 1px solid rgba(245, 196, 81, 0.30);
 }
 
 /* Avatar ring — primary accent */
 .page-home .welcome-avatar {
     background-color: var(--home-card-inner-bg);
     border: 2px solid var(--accent-color);
-    box-shadow: 0 0 10px rgba(56, 189, 248, 0.30);
+    box-shadow: 0 0 10px rgba(245, 196, 81, 0.30);
 }
 
 /* Home text colors */
@@ -615,7 +616,7 @@ body[data-page="profile"] .app-content {
     color: var(--home-text);
 }
 
-/* Cards — Card #111923, shared Border #243447, soft elevation */
+/* Cards — Card #0F0B06, shared Border #C9A227, soft elevation */
 .page-tasks .page-content,
 .page-profile .page-content {
     background-color: var(--home-card-bg);
@@ -632,7 +633,7 @@ body[data-page="profile"] .app-content {
 /* ── Account page identity (profile.js) ──────────────────
    Same Dark Premium tokens as Home: the identity card
    reuses the welcome-card family, the detail rows are
-   inner tiles on the shared Border #243447. */
+   inner tiles on the shared Border #C9A227. */
 .profile-section {
     margin-bottom: 12px;
 }
@@ -647,7 +648,7 @@ body[data-page="profile"] .app-content {
 .page-profile .welcome-avatar {
     background-color: var(--home-card-inner-bg);
     border: 2px solid var(--accent-color);
-    box-shadow: 0 0 10px rgba(56, 189, 248, 0.30);
+    box-shadow: 0 0 10px rgba(245, 196, 81, 0.30);
 }
 
 /* Account text colors */
@@ -708,7 +709,7 @@ body[data-page="profile"] .app-content {
     border-radius: 50%;
     background-color: var(--card-color);
     border: 2px solid var(--accent-color);
-    box-shadow: 0 0 10px rgba(56, 189, 248, 0.30);
+    box-shadow: 0 0 10px rgba(245, 196, 81, 0.30);
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -721,7 +722,7 @@ body[data-page="profile"] .app-content {
 
 .wallet-button:active {
     transform: scale(0.94);
-    box-shadow: 0 0 16px rgba(56, 189, 248, 0.45);
+    box-shadow: 0 0 16px rgba(245, 196, 81, 0.45);
 }
 
 .wallet-button:focus-visible {
@@ -822,7 +823,7 @@ body[data-page="profile"] .app-content {
 }
 
 .wallet-back:active {
-    background-color: rgba(56, 189, 248, 0.15);
+    background-color: rgba(245, 196, 81, 0.15);
     transform: scale(0.94);
 }
 
@@ -855,11 +856,11 @@ body[data-page="profile"] .app-content {
     gap: 6px;
     margin-bottom: 16px;
     padding: 22px 14px;
-    background: linear-gradient(165deg, #16212C 0%, #111923 62%);
-    border: 1px solid rgba(56, 189, 248, 0.35);
+    background: linear-gradient(165deg, #1A130A 0%, #0F0B06 62%);
+    border: 1px solid rgba(245, 196, 81, 0.35);
     border-radius: 16px;
     box-shadow: 0 10px 26px rgba(0, 0, 0, 0.45),
-                0 0 18px rgba(56, 189, 248, 0.10);
+                0 0 18px rgba(245, 196, 81, 0.10);
 }
 
 .wallet-balance-title {
@@ -986,8 +987,8 @@ body[data-page="profile"] .app-content {
     padding: 24px 12px;
     font-size: 14px;
     color: var(--text-secondary);
-    background-color: rgba(148, 163, 184, 0.05);
-    border: 1px dashed rgba(148, 163, 184, 0.30);
+    background-color: rgba(200, 183, 143, 0.05);
+    border: 1px dashed rgba(200, 183, 143, 0.30);
     border-radius: 12px;
 }
 
@@ -1012,7 +1013,7 @@ body[data-page="profile"] .app-content {
 
 .wallet-history-more:active {
     transform: scale(0.98);
-    box-shadow: 0 0 10px rgba(56, 189, 248, 0.30);
+    box-shadow: 0 0 10px rgba(245, 196, 81, 0.30);
 }
 
 .wallet-history-more:focus-visible {
@@ -1179,7 +1180,7 @@ body[data-page="profile"] .app-content {
     border-radius: 10px;
     background-color: var(--bg-secondary);
     border: 1px solid var(--accent-color);
-    box-shadow: 0 0 10px rgba(56, 189, 248, 0.25);
+    box-shadow: 0 0 10px rgba(245, 196, 81, 0.25);
     color: var(--text-color);
     font-size: 13px;
     font-weight: 700;
@@ -1189,7 +1190,7 @@ body[data-page="profile"] .app-content {
 }
 
 .social-connect-btn:hover {
-    box-shadow: 0 0 14px rgba(56, 189, 248, 0.45);
+    box-shadow: 0 0 14px rgba(245, 196, 81, 0.45);
 }
 
 .social-connect-btn:active {
@@ -1236,7 +1237,7 @@ body[data-page="profile"] .app-content {
     border-radius: 10px;
     background-color: var(--bg-secondary);
     border: 1px solid var(--accent-color);
-    box-shadow: 0 0 10px rgba(56, 189, 248, 0.25);
+    box-shadow: 0 0 10px rgba(245, 196, 81, 0.25);
     color: var(--text-color);
     font-size: 13px;
     font-weight: 700;
@@ -1320,8 +1321,8 @@ body[data-page="profile"] .app-content {
 
 .task-status-started {
     color: var(--accent-color);
-    background-color: rgba(56, 189, 248, 0.10);
-    border: 1px solid rgba(56, 189, 248, 0.35);
+    background-color: rgba(245, 196, 81, 0.10);
+    border: 1px solid rgba(245, 196, 81, 0.35);
 }
 
 .task-status-completed {
@@ -1349,8 +1350,8 @@ body[data-page="profile"] .app-content {
 .task-type-badge {
     font-size: 12px;
     color: var(--text-secondary);
-    background-color: rgba(56, 189, 248, 0.07);
-    border: 1px solid rgba(56, 189, 248, 0.22);
+    background-color: rgba(245, 196, 81, 0.07);
+    border: 1px solid rgba(245, 196, 81, 0.22);
     border-radius: 999px;
     padding: 3px 10px;
 }
@@ -1376,7 +1377,7 @@ body[data-page="profile"] .app-content {
     border-radius: 10px;
     background-color: var(--bg-secondary);
     border: 1px solid var(--accent-color);
-    box-shadow: 0 0 10px rgba(56, 189, 248, 0.25);
+    box-shadow: 0 0 10px rgba(245, 196, 81, 0.25);
     color: var(--home-text);
     font-size: 13px;
     font-weight: 700;
@@ -1391,7 +1392,7 @@ body[data-page="profile"] .app-content {
 }
 
 .task-action-btn:hover {
-    box-shadow: 0 0 14px rgba(56, 189, 248, 0.45);
+    box-shadow: 0 0 14px rgba(245, 196, 81, 0.45);
 }
 
 .task-action-btn:active {
@@ -1500,7 +1501,7 @@ body[data-page="profile"] .app-content {
     border-radius: 10px;
     background-color: var(--bg-secondary);
     border: 1px solid var(--accent-color);
-    box-shadow: 0 0 10px rgba(56, 189, 248, 0.25);
+    box-shadow: 0 0 10px rgba(245, 196, 81, 0.25);
     color: var(--text-color);
     font-size: 14px;
     font-weight: 700;
@@ -1510,7 +1511,7 @@ body[data-page="profile"] .app-content {
 }
 
 .review-entry:hover {
-    box-shadow: 0 0 14px rgba(56, 189, 248, 0.45);
+    box-shadow: 0 0 14px rgba(245, 196, 81, 0.45);
 }
 
 .review-entry:active {
@@ -1571,7 +1572,7 @@ body[data-page="profile"] .app-content {
 .review-claim {
     border-radius: 10px;
     border: 1px solid var(--border-color);
-    background-color: rgba(148, 163, 184, 0.05);
+    background-color: rgba(200, 183, 143, 0.05);
     padding: 10px 12px;
 }
 
@@ -1933,7 +1934,7 @@ a.review-proof {
 
 .taskreq-chip-pending {
     color: var(--accent-color);
-    border-color: rgba(56, 189, 248, 0.35);
+    border-color: rgba(245, 196, 81, 0.35);
 }
 
 .taskreq-chip-approved {
@@ -2210,9 +2211,9 @@ a.review-proof {
 .guide-intro {
     margin: 0 0 16px;
     padding: 12px;
-    border: 1px solid rgba(56, 189, 248, 0.30);
+    border: 1px solid rgba(245, 196, 81, 0.30);
     border-radius: 10px;
-    background-color: rgba(56, 189, 248, 0.07);
+    background-color: rgba(245, 196, 81, 0.07);
 }
 
 .guide-block {
@@ -2268,4 +2269,251 @@ a.review-proof {
     background-color: var(--accent-color);
     color: var(--bg-color);
     font-weight: 700;
+}
+
+/* ══════════════════════════════════════════════════════════════
+   BLACK & GOLD SKIN — material layer
+   ──────────────────────────────────────────────────────────────
+   The palette above already re-themes every existing surface to
+   black/bronze with gold edges.  This section adds the material
+   details that make it read as the reference design: warm ambient
+   glow behind each page, gilded (gradient) primary actions, a gold
+   halo on the active navigation item, and a soft inner sheen on
+   the cards.  Colour, shadow and radius only — no layout, no
+   markup, no behaviour is changed here.
+   ══════════════════════════════════════════════════════════════ */
+
+:root {
+    /* Gilded material tokens (single source for the gold skin). */
+    --gold-bright: #F7D97A;
+    --gold-mid: #E0B33C;
+    --gold-deep: #B98515;
+    --gold-line: #F7E3A8;
+    --gold-glow: rgba(245, 196, 81, 0.35);
+    --gold-halo: rgba(245, 196, 81, 0.12);
+    --gold-ink: #1A1206;
+}
+
+/* ── Ambient light: a warm halo behind every page ─────────────── */
+.page-home,
+.page-tasks,
+.page-profile,
+.page-wallet {
+    background-color: var(--home-bg);
+    background-image:
+        radial-gradient(120% 58% at 50% 0%,
+            rgba(245, 196, 81, 0.13) 0%,
+            rgba(7, 5, 2, 0) 62%),
+        radial-gradient(90% 48% at 50% 100%,
+            rgba(245, 196, 81, 0.09) 0%,
+            rgba(7, 5, 2, 0) 66%);
+    background-repeat: no-repeat;
+    background-attachment: local;
+}
+
+/* ── Chrome: header + bottom navigation in brushed gold ───────── */
+.app-header {
+    background-image: linear-gradient(180deg, #0D0904 0%, #070502 100%);
+    border-bottom: 1px solid var(--border-color);
+    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.55),
+                0 1px 0 var(--gold-halo) inset;
+}
+
+.app-nav {
+    background-image: linear-gradient(180deg, #0C0803 0%, #050402 100%);
+    border-top: 1px solid var(--border-color);
+    box-shadow: 0 -10px 26px rgba(0, 0, 0, 0.6),
+                0 1px 0 var(--gold-halo) inset;
+}
+
+.nav-item {
+    transition: color 0.2s, text-shadow 0.2s;
+}
+
+.nav-item.active {
+    color: var(--nav-active-color);
+    text-shadow: 0 0 12px var(--gold-glow);
+}
+
+.nav-item.active .nav-label {
+    font-weight: 800;
+}
+
+/* ── Cards: black-bronze body, gold edge, inner top sheen ─────── */
+.page-home .welcome-card,
+.page-home .balance-card,
+.page-home .section-card,
+.page-tasks .page-content,
+.page-profile .page-content,
+.page-profile .welcome-card,
+.wallet-balance-card {
+    background-image: linear-gradient(170deg, #1A130A 0%, #0F0B06 68%);
+    border: 1px solid var(--border-color);
+    border-radius: 18px;
+    box-shadow: 0 1px 0 rgba(255, 233, 173, 0.22) inset,
+                0 14px 30px rgba(0, 0, 0, 0.55),
+                0 0 22px var(--gold-halo);
+}
+
+/* Gilded crown line across the hero / balance cards */
+.page-home .welcome-card,
+.wallet-balance-card {
+    position: relative;
+    overflow: hidden;
+}
+
+.page-home .welcome-card::after,
+.wallet-balance-card::after {
+    content: '';
+    position: absolute;
+    top: 0;
+    left: 12%;
+    right: 12%;
+    height: 2px;
+    border-radius: 2px;
+    background: linear-gradient(90deg,
+        rgba(247, 217, 122, 0) 0%,
+        var(--gold-bright) 50%,
+        rgba(247, 217, 122, 0) 100%);
+    opacity: 0.9;
+    pointer-events: none;
+}
+
+/* Inner tiles stay darker than their card, on the same gold edge */
+.page-home .balance-item,
+.page-home .add-task-body,
+.page-home .account-linking-body,
+.page-home .hot-tasks-body,
+.profile-field {
+    background-image: linear-gradient(170deg, #1A130A 0%, #100C07 100%);
+    border: 1px solid var(--border-color);
+}
+
+/* ── Primary actions: solid gold gradient with a dark ink label ─ */
+.add-task-cta,
+.guide-open,
+.task-action-btn,
+.task-mgmt-btn {
+    background-image: linear-gradient(180deg,
+        var(--gold-bright) 0%,
+        var(--gold-mid) 46%,
+        var(--gold-deep) 100%);
+    border: 1px solid var(--gold-line);
+    color: var(--gold-ink);
+    font-weight: 800;
+    box-shadow: 0 6px 16px rgba(0, 0, 0, 0.45),
+                0 0 18px var(--gold-glow),
+                0 1px 0 rgba(255, 255, 255, 0.5) inset;
+}
+
+.add-task-cta:active,
+.guide-open:active,
+.task-action-btn:active,
+.task-mgmt-btn:active {
+    transform: scale(0.98);
+    box-shadow: 0 3px 10px rgba(0, 0, 0, 0.5),
+                0 0 10px var(--gold-glow),
+                0 1px 0 rgba(255, 255, 255, 0.35) inset;
+}
+
+/* Secondary / navigation-style action: gold outline on black */
+.task-join-btn {
+    background-image: none;
+    background-color: rgba(245, 196, 81, 0.08);
+    border: 1px solid var(--border-color);
+    color: var(--gold-color);
+    box-shadow: 0 0 12px var(--gold-halo);
+}
+
+/* Destructive management action stays red — never gold */
+.task-mgmt-delete {
+    background-image: linear-gradient(180deg, #EF4444 0%, #B91C1C 100%);
+    border-color: #FCA5A5;
+    color: #FFF5F5;
+}
+
+.add-task-cta:disabled,
+.add-task-cta:disabled:active {
+    background-image: none;
+    background-color: var(--bg-secondary);
+    border: 1px solid var(--border-color);
+    color: var(--text-muted);
+    box-shadow: none;
+    transform: none;
+}
+
+/* ── Headings, icons and pills get the gold accent ───────────── */
+.page-home .section-title,
+.page-tasks .page-header h2,
+.page-profile .page-header h2,
+.wallet-title {
+    color: var(--gold-color);
+    letter-spacing: 0.2px;
+    text-shadow: 0 0 14px rgba(245, 196, 81, 0.18);
+}
+
+.page-home .section-icon {
+    color: var(--gold-color);
+    filter: drop-shadow(0 0 6px var(--gold-glow));
+}
+
+/* Avatar ring — gold halo (Home + Account) */
+.page-home .welcome-avatar,
+.page-profile .welcome-avatar {
+    border: 2px solid var(--gold-color);
+    box-shadow: 0 0 14px var(--gold-glow);
+}
+
+/* Level pill keeps the success green from the reference design */
+.page-home .welcome-level {
+    color: #D9F99D;
+    background-color: rgba(34, 197, 94, 0.12);
+    border: 1px solid rgba(74, 222, 128, 0.55);
+    box-shadow: 0 0 12px rgba(34, 197, 94, 0.25);
+}
+
+/* Balance block under the level pill — gold edge (reference design) */
+.welcome-balance {
+    background-color: #0F0B06;
+    background-image: linear-gradient(170deg, #1A130A 0%, #0F0B06 100%);
+    border: 1px solid var(--border-color);
+    box-shadow: 0 0 14px var(--gold-halo),
+                0 1px 0 rgba(255, 233, 173, 0.20) inset;
+}
+
+/* Amounts: warm white figures, gold secondary currency */
+.page-home .balance-value,
+.wallet-balance-value,
+.profile-field-value {
+    color: var(--text-color);
+    text-shadow: 0 0 10px rgba(245, 196, 81, 0.12);
+}
+
+/* Inputs and pickers sit on black with a gold edge */
+.task-proof-input,
+.task-proof-file,
+.proof-input,
+.deposit-amount-input,
+.withdrawal-input,
+select,
+textarea {
+    background-color: #0B0804;
+    border: 1px solid var(--border-color);
+    color: var(--text-color);
+}
+
+.task-proof-input::placeholder,
+.proof-input::placeholder,
+.deposit-amount-input::placeholder,
+.withdrawal-input::placeholder {
+    color: var(--text-muted);
+}
+
+.task-proof-input:focus-visible,
+.task-proof-file:focus-visible,
+.proof-input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+    outline: 2px solid var(--gold-color);
+    outline-offset: 2px;
 }
