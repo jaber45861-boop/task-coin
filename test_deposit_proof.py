@@ -398,8 +398,11 @@ class TestAuthentication:
         # a SECOND authenticated user's upload is a different identity
         db.register_user(USER_B, "bob", "Bob")
         req_b = _request(env, user_id=USER_B)
+        # Distinct evidence bytes: the cross-account fingerprint guard
+        # (proof_content_index) rejects the SAME image from a different
+        # account, which test_multi_account_guards covers separately.
         response_b = _upload(
-            client, req_b.request_id, _png(), headers=_auth(USER_B)
+            client, req_b.request_id, _png(width=65), headers=_auth(USER_B)
         )
         assert response_b.status_code == 200
         assert _proof_rows(env, req_b.request_id)[0]["user_id"] == USER_B

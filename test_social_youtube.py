@@ -465,9 +465,17 @@ class TestLinkUniqueness:
         assert _outcome(_link(client, user_id=USER_A)) == "linked"
 
         rows = _rows(env, USER_A)
-        assert len(rows) == 1, "exactly one active link per user/provider"
-        assert rows[0]["provider_user_id"] == "UC0TestChannelId00000002"
-        assert len(_rows(env)) == 1
+        linked = [r for r in rows if r["status"] == "linked"]
+        assert len(linked) == 1, "exactly one active link per user/provider"
+        assert linked[0]["provider_user_id"] == "UC0TestChannelId00000002"
+        # The replaced link is retired, never deleted: the row keeps the
+        # channel claim (tokens wiped) so another account can never
+        # re-claim that channel (multi-account farming guard).
+        retired = [r for r in rows if r["status"] == "revoked"]
+        assert len(retired) == 1
+        assert retired[0]["provider_user_id"] == "UC0TestChannelId00000001"
+        assert retired[0]["access_token_encrypted"] is None
+        assert len(_rows(env)) == 2
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -702,14 +710,22 @@ class TestOwnershipAndUnlink:
         assert len(_rows(env, USER_A)) == 1
         assert revocations == []
 
-        # Alice unlinks her own account: row and tokens are destroyed.
+        # Alice unlinks her own account: the tokens are destroyed and the
+        # link stops being active.  The ROW stays (revoked) on purpose —
+        # it is the platform's record that this channel belongs to Alice,
+        # which is what stops another account from claiming it later.
         resp_a = client.post(
             UNLINK_PATH, headers={INIT_DATA_HEADER: _make_init_data(user_id=USER_A)}
         )
         assert resp_a.get_json() == {"ok": True, "removed": True}
-        assert _rows(env, USER_A) == []
+        rows_a = _rows(env, USER_A)
+        assert len(rows_a) == 1
+        assert rows_a[0]["status"] == "revoked"
+        assert rows_a[0]["access_token_encrypted"] is None
+        assert rows_a[0]["refresh_token_encrypted"] is None
         assert revocations == [REFRESH_TOKEN]
         assert SocialAccountService.get(USER_A, PROVIDER_YOUTUBE) is None
+        assert SocialAccountService.list_accounts(USER_A) == []
 
 
 # ══════════════════════════════════════════════════════════════════════

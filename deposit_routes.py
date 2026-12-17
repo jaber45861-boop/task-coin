@@ -70,6 +70,7 @@ import deposit_proof_store
 import deposit_store
 import miniapp_auth
 import payment_method_store
+import proof_content_index
 from deposit_store import (
     DepositBelowMinimumError,
     DepositConfigurationError,
@@ -117,6 +118,10 @@ _MSG_PROOF_REQUEST_NOT_FOUND = "طلب الإيداع غير موجود"
 _MSG_PROOF_FORBIDDEN = "لا يمكنك إرسال إثبات لهذا الطلب"
 _MSG_PROOF_REQUEST_PROCESSED = "تمت معالجة طلب الإيداع بالفعل"
 _MSG_PROOF_PENDING = "إثبات الدفع قيد المراجعة بالفعل"
+_MSG_DUPLICATE_PROOF = (
+    "هذه الصورة مستخدمة بالفعل في حساب آخر — "
+    "أرسل صورة التحويل الخاصة بك"
+)
 
 
 # ── Authentication (existing miniapp_auth initData validation) ────────
@@ -487,6 +492,30 @@ def submit_deposit_proof():
     except Exception:
         logger.exception(
             "Deposit proof read failed: request=%s user=%s",
+            request_id, user_id,
+        )
+        return _server_error()
+
+    # ── cross-account evidence fingerprint (Sybil guard) ─────────
+    # The same bytes may never be presented as evidence by a
+    # DIFFERENT Telegram account; the owner may re-submit freely.
+    # Runs before the file is written, so a rejected duplicate
+    # leaves no orphan evidence on disk.
+    try:
+        proof_content_index.claim(
+            data, kind=proof_content_index.KIND_DEPOSIT, user_id=user_id
+        )
+    except proof_content_index.DuplicateProofContent:
+        logger.info(
+            "Duplicate deposit evidence rejected: request=%s user=%s",
+            request_id, user_id,
+        )
+        return _error("duplicate_proof", _MSG_DUPLICATE_PROOF, 409)
+    except proof_content_index.ProofContentError:
+        return _server_error()
+    except Exception:
+        logger.exception(
+            "Deposit evidence fingerprint failed: request=%s user=%s",
             request_id, user_id,
         )
         return _server_error()

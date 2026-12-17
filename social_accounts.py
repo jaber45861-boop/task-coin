@@ -258,12 +258,29 @@ class SocialAccountService:
                         "to another user"
                     )
 
-                # One active link per (user, provider): replace the old one.
+                # One active link per (user, provider): retire the old
+                # one WITHOUT deleting it.  The row is the platform's
+                # record that this provider account was once claimed (status
+                # 'revoked' — the same value a dead token uses), and
+                # the global (provider, provider_user_id) index is what
+                # stops the same channel being re-claimed by another
+                # Telegram account later (multi-account farming of a
+                # YouTube-subscribe task).  Tokens are wiped immediately.
                 conn.execute(
-                    "DELETE FROM social_accounts "
+                    "UPDATE social_accounts "
+                    "SET status = ?, access_token_encrypted = NULL, "
+                    "    refresh_token_encrypted = NULL, "
+                    "    token_expires_at = NULL, updated_at = ? "
                     "WHERE user_id = ? AND provider = ? AND status = ? "
                     "AND provider_user_id <> ?",
-                    (user_id, provider, STATUS_LINKED, provider_user_id),
+                    (
+                        STATUS_REVOKED,
+                        _utc_now(),
+                        user_id,
+                        provider,
+                        STATUS_LINKED,
+                        provider_user_id,
+                    ),
                 )
 
                 conn.execute(
@@ -379,10 +396,25 @@ class SocialAccountService:
         never unlink another user's account.
         """
         with db.transaction(db_path) as conn:
+            # Soft unlink: the tokens die here, the CLAIM does not.  The
+            # row keeps (provider, provider_user_id) owned by this user,
+            # so the same YouTube channel can never be linked to another
+            # Telegram account afterwards — closing the "link here, farm
+            # there, unlink, repeat" loop.  Re-linking the same channel
+            # by the same user simply flips the row back to linked.
             cursor = conn.execute(
-                "DELETE FROM social_accounts "
+                "UPDATE social_accounts "
+                "SET status = ?, access_token_encrypted = NULL, "
+                "    refresh_token_encrypted = NULL, "
+                "    token_expires_at = NULL, updated_at = ? "
                 "WHERE user_id = ? AND provider = ? AND status = ?",
-                (user_id, provider, STATUS_LINKED),
+                (
+                    STATUS_REVOKED,
+                    _utc_now(),
+                    user_id,
+                    provider,
+                    STATUS_LINKED,
+                ),
             )
             removed = cursor.rowcount > 0
         if removed:

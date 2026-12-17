@@ -129,6 +129,7 @@ import task_request_notifications
 import wallet
 from urllib.parse import urlsplit
 
+import proof_content_index
 import task_proof_storage
 import task_request_rate_limit
 import task_request_store
@@ -202,6 +203,10 @@ _MSG_INVALID_IMAGE = "الصورة غير صالحة أو غير مدعومة"
 _MSG_INVALID_UPLOAD = "ملف غير صالح"
 _MSG_FILE_TOO_LARGE = "حجم الصورة كبير جداً"
 _MSG_PROOF_IMAGE_READY = "تم تجهيز الصورة، أرسل الإثبات الآن"
+_MSG_DUPLICATE_PROOF = (
+    "هذه الصورة مستخدمة بالفعل في حساب آخر — "
+    "أرسل لقطة شاشة خاصة بك"
+)
 
 _MSG_STARTED_OK = "تم بدء المهمة"
 _MSG_COMPLETED_OK = "تم إنجاز المهمة بنجاح"
@@ -1010,6 +1015,29 @@ def upload_task_proof_image(task_id: int):
     except Exception:
         logger.exception(
             "Task proof read failed: task=%s user=%s", task_id, user_id
+        )
+        return _server_error()
+
+    # ── cross-account evidence fingerprint (Sybil guard) ─────────
+    # Same rule as the deposit proof: one image belongs to the
+    # account that submitted it first.  Checked before writing the
+    # file so a duplicate never leaves orphan evidence on disk.
+    try:
+        proof_content_index.claim(
+            data, kind=proof_content_index.KIND_TASK, user_id=user_id
+        )
+    except proof_content_index.DuplicateProofContent:
+        logger.info(
+            "Duplicate task evidence rejected: task=%s user=%s",
+            task_id, user_id,
+        )
+        return _error("duplicate_proof", _MSG_DUPLICATE_PROOF, 409)
+    except proof_content_index.ProofContentError:
+        return _server_error()
+    except Exception:
+        logger.exception(
+            "Task evidence fingerprint failed: task=%s user=%s",
+            task_id, user_id,
         )
         return _server_error()
 

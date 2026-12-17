@@ -1722,6 +1722,32 @@ def init_db(db_path: str | None = None) -> None:
             ON deposit_proofs (status, created_at)
         """)
 
+        # ── Cross-account evidence fingerprint index (Sybil guard) ────
+        # A SHA-256 of the evidence BYTES (never the file itself — the
+        # image lives on disk) recorded against the submitting account.
+        # Its only job is to prove that the same screenshot was never
+        # submitted by a DIFFERENT Telegram account, which is the
+        # multi-account fraud shape this platform can actually observe
+        # server-side.  The same user may legitimately re-submit the
+        # same image (retries, a second deposit request), so the rule is
+        # enforced in proof_content_index.claim() — not by a UNIQUE
+        # constraint that would also punish the owner.  Rows are
+        # append-only: the FIRST account to submit a given image owns
+        # the record, and nothing here ever credits, debits or decides.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS proof_content_index (
+                content_sha256 TEXT PRIMARY KEY,
+                kind TEXT NOT NULL
+                    CHECK (kind IN ('deposit', 'task')),
+                user_id INTEGER NOT NULL,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_proof_content_index_user
+            ON proof_content_index (user_id, created_at)
+        """)
+
         # ── Admin platform settings (MT-ADMIN-15) ─────────────────
         # Additive migration only: a brand-new table — no existing
         # table, column or row is touched, and no financial data is
@@ -2631,6 +2657,8 @@ def register_user(user_id: int, username: str | None, first_name: str | None, re
     Rules:
     - First referrer wins (no changes after initial registration)
     - Self-referral is blocked
+    - A referrer that does not exist is ignored (never an error), so a
+      bogus invite link can never block first registration
     - Duplicate registrations are idempotent
 
     Concurrency: the existence check and the insert are ONE atomic
@@ -2649,6 +2677,18 @@ def register_user(user_id: int, username: str | None, first_name: str | None, re
         referred_by = None
 
     with get_connection() as conn:
+        # A referrer that does not exist is IGNORED, never fatal: the
+        # foreign key would otherwise abort the INSERT and a single
+        # crafted/typo'd invite link (`/start 999999`) would make the
+        # user unregisterable.  Attribution only ever points at a real
+        # account — the same rule the referral-claim path relies on.
+        if referred_by is not None:
+            referrer = conn.execute(
+                "SELECT 1 FROM users WHERE user_id = ?", (referred_by,)
+            ).fetchone()
+            if referrer is None:
+                referred_by = None
+
         cursor = conn.execute(
             "INSERT INTO users (user_id, username, first_name, referred_by) "
             "VALUES (?, ?, ?, ?) "

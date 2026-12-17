@@ -834,3 +834,44 @@ def resolve_active_payment_method(
         return payment_method_store.get_active_payment_method(
             method_id, db_path=db_path
         )
+
+
+# ── Cross-account payout-destination signal (multi-account / Sybil) ──
+#
+# The same person operating several Telegram accounts tends to funnel
+# every payout into ONE wallet / wallet-number.  The platform never
+# blocks that automatically (a family can legitimately share a wallet,
+# and a false block is worse than a manual review), so this is a
+# read-only SIGNAL for the reviewer: how many distinct accounts have
+# used exactly this destination.
+#
+# Comparison is deliberately forgiving about presentation only — spaces
+# and dashes are ignored ("0100 000 0000" == "0100-000-0000") — because
+# those are typing differences, never a different destination.  Nothing
+# is normalised for storage: the persisted text stays what the user
+# typed and what the admin must pay to.
+_DESTINATION_KEY_SQL = (
+    "REPLACE(REPLACE(COALESCE(user_destination, ''), ' ', ''), '-', '')"
+)
+
+
+def count_accounts_using_destination(
+    destination: object, db_path: str | None = None
+) -> int:
+    """Distinct accounts that used ``destination`` on a withdrawal.
+
+    Returns ``0`` for an empty/absent destination.  Read-only; carries no
+    financial meaning and never participates in a decision.
+    """
+    if not isinstance(destination, str):
+        return 0
+    key = destination.replace(" ", "").replace("-", "").strip()
+    if not key:
+        return 0
+    with db.get_connection(db_path) as conn:
+        row = conn.execute(
+            f"SELECT COUNT(DISTINCT user_id) AS accounts "
+            f"FROM withdrawal_requests WHERE {_DESTINATION_KEY_SQL} = ?",
+            (key,),
+        ).fetchone()
+    return int(row["accounts"] or 0)
