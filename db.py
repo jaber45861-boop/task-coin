@@ -12,6 +12,7 @@ import threading
 from typing import Iterator, Optional
 from contextlib import contextmanager
 
+import file_permissions
 from config import ADMINS, Channel, CHANNELS
 # USDT scale authority (1 USDT = 100,000,000 atomic units).  Importing
 # the module (not its attributes) keeps the runtime-only cycle safe in
@@ -88,12 +89,28 @@ def _configure_connection(conn: sqlite3.Connection) -> None:
     conn.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
 
 
+def _restrict_db_permissions(db_path: str) -> None:
+    """Tighten the SQLite file to owner-only (``0o600``).
+
+    The database carries user rows and the Fernet-encrypted OAuth
+    tokens; SQLite creates it with the process umask (usually ``0644``)
+    so any other local account could read it.  Called right after every
+    connect (the file is guaranteed to exist by then) and best-effort —
+    a platform without ``chmod`` must not fail a request.
+    """
+    try:
+        file_permissions.restrict_file_permissions(db_path)
+    except Exception:  # pragma: no cover - absolute fail-soft guard
+        logger.debug("could not restrict permissions on %s", db_path)
+
+
 @contextmanager
 def get_connection(db_path: str | None = None):
     """Get a SQLite connection with WAL mode for better concurrency."""
     if db_path is None:
         db_path = DB_PATH
     conn = sqlite3.connect(db_path)
+    _restrict_db_permissions(db_path)
     _configure_connection(conn)
     try:
         yield conn
@@ -164,6 +181,7 @@ def transaction(db_path: str | None = None) -> Iterator[sqlite3.Connection]:
     # isolation_level=None switches off sqlite3's implicit BEGIN/COMMIT so
     # this helper — and only this helper — controls transaction boundaries.
     conn = sqlite3.connect(db_path, isolation_level=None)
+    _restrict_db_permissions(db_path)
     try:
         _configure_connection(conn)
         _transaction_state.active = True

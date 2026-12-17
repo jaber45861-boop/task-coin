@@ -47,6 +47,7 @@ import re
 import uuid
 from pathlib import Path
 
+import file_permissions
 from deposit_proof_storage import (
     MAX_IMAGE_BYTES,
     ProofImageError,
@@ -128,9 +129,13 @@ def save_image(
     path = _validated_path(filename)
     root = storage_root()
     root.mkdir(parents=True, exist_ok=True)
+    # Evidence is private: owner-only directory and file modes
+    # (best-effort; the storage layer never fails on chmod).
+    file_permissions.restrict_dir_permissions(root)
     # exclusive — never overwrites an existing key
     with open(path, "xb") as handle:
         handle.write(bytes(data))
+    file_permissions.restrict_file_permissions(path)
     return filename
 
 

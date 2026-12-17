@@ -43,6 +43,8 @@ import re
 import struct
 from pathlib import Path
 
+import file_permissions
+
 # ── Bounds ───────────────────────────────────────────────────────────
 
 # Hard byte ceiling for one screenshot upload (5 MiB).
@@ -231,8 +233,12 @@ def save_image(data: bytes, *, proof_id: str, ext: str) -> str:
     path = _validated_path(filename)
     root = storage_root()
     root.mkdir(parents=True, exist_ok=True)
+    # Evidence is private: owner-only directory and file modes
+    # (best-effort; the storage layer never fails on chmod).
+    file_permissions.restrict_dir_permissions(root)
     with open(path, "xb") as handle:  # exclusive — never overwrites
         handle.write(bytes(data))
+    file_permissions.restrict_file_permissions(path)
     return filename
 
 

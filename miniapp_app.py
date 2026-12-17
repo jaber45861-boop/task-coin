@@ -35,6 +35,8 @@ import os
 
 from flask import Flask, send_from_directory
 
+import app_security
+
 # Absolute path of the static Mini App root (index.html + css/ + js/).
 MINIAPP_DIR = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "miniapp"
@@ -60,6 +62,10 @@ def create_mini_app() -> Flask:
     from withdrawal_routes import withdrawal_bp
 
     mini_app = Flask(__name__)
+    # Security response headers + a bounded request body (see
+    # app_security).  Applied to the single production application, so
+    # every entry point that serves it inherits both.
+    app_security.install_security_headers(mini_app)
     mini_app.register_blueprint(tasks_bp)
     mini_app.register_blueprint(withdrawal_bp)
     mini_app.register_blueprint(deposit_bp)
