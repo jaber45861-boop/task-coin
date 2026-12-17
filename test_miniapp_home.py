@@ -630,12 +630,12 @@ class TestProfileSummaryTelegramIntegration:
 
 
 # ══════════════════════════════════════════════════════════════════
-# 14. Home Dark Premium palette (background #0B1118, primary #38BDF8)
+# 14. Home Black & Gold palette (background #070502, primary #F5C451)
 # ══════════════════════════════════════════════════════════════════
 class TestHomeDarkPremiumTheme:
-    """Verify the Home UI uses the Dark Premium palette: dark
-    background, shared card borders, primary accents — red reserved
-    for danger/error only."""
+    """Verify the Home UI uses the Black & Gold palette: black
+    background, gold card edges, gold accents — red reserved for
+    danger/error only."""
 
     def _home_theme(self) -> str:
         """Return the Home-theme portion of the stylesheet."""
@@ -644,10 +644,10 @@ class TestHomeDarkPremiumTheme:
         return css[idx:] if idx >= 0 else ""
 
     def test_home_bg_variable_is_dark_premium_background(self):
-        """Home background variable must be the Premium #0B1118."""
+        """Home background variable must be the brand black #070502."""
         css = _css()
-        assert re.search(r"--home-bg:\s*#0B1118", css), \
-            "--home-bg must be #0B1118 (Dark Premium background)"
+        assert re.search(r"--home-bg:\s*#070502", css), \
+            "--home-bg must be #070502 (black & gold background)"
 
     def test_page_home_uses_dark_background(self):
         """.page-home must paint the dark background."""
@@ -660,21 +660,21 @@ class TestHomeDarkPremiumTheme:
         """The Dark Premium palette (and its legacy aliases) must be
         defined."""
         css = _css()
-        for token in ("--bg-color: #0B1118", "--card-color: #111923",
-                      "--accent-color: #38BDF8", "--danger-color: #EF4444",
+        for token in ("--bg-color: #070502", "--card-color: #0F0B06",
+                      "--accent-color: #F5C451", "--danger-color: #EF4444",
                       "--success-color: #22C55E", "--gold-color: #F5C451",
                       "--neon-red", "--neon-red-glow"):
             assert token in css, f"CSS must define {token}"
 
     def test_home_cards_have_premium_border_and_elevation(self):
-        """Home cards use the shared Border #243447 + soft elevation.
+        """Home cards use the shared gold Border + soft elevation.
         Red is NEVER a default card border (danger/error only)."""
         theme = self._home_theme()
         idx = theme.find(".page-home .welcome-card")
         assert idx >= 0, "Home cards must be styled within .page-home"
         block = theme[idx:idx + 500]
         assert "var(--border-color)" in block, \
-            "Home cards should use the shared Border #243447"
+            "Home cards should use the shared gold Border"
         assert "box-shadow" in block, \
             "Home cards should keep an elevation shadow"
         assert "neon-red" not in block and "rgba(255, 45, 45" not in block, \
@@ -685,11 +685,18 @@ class TestHomeDarkPremiumTheme:
         deeper lift than the secondary cards — colour/shadow only,
         layout untouched."""
         css = _css()
-        idx = css.rfind(".page-home .welcome-card")
-        assert idx >= 0, "hero rule for .page-home .welcome-card missing"
-        hero = css[idx:css.find("}", idx)]
-        assert "rgba(56, 189, 248" in hero, \
-            "Hero card must carry the primary-tinted border/glow"
+        hero = ""
+        start = 0
+        while True:
+            idx = css.find(".page-home .welcome-card", start)
+            if idx < 0:
+                break
+            block = css[idx:css.find("}", idx)]
+            if "rgba(245, 196, 81" in block:
+                hero = block
+                break
+            start = idx + 1
+        assert hero, "hero rule for .page-home .welcome-card missing"
         assert "box-shadow" in hero, "Hero card must keep a deeper lift"
         # The secondary cards keep the plain shared border.
         grouped = css.find(".page-home .welcome-card,\n.page-home .balance-card")

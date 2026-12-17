@@ -823,3 +823,64 @@ class TestSharedNotifierUnchanged(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ════════════════════════════════════════════════════════════════════
+# Cross-account evidence guard (multi-account / Sybil, S3)
+# ════════════════════════════════════════════════════════════════════
+
+
+class TaskProofCrossAccountGuardTest(TaskProofImageTestBase):
+    """The same screenshot may never serve two Telegram accounts.
+
+    Complements ``test_multi_account_guards`` (which proves the deposit
+    route and the fingerprint primitive): this pins the SECOND call
+    site — the manual-task proof endpoint — so a future edit cannot
+    drop the check from one of the two upload paths.
+    """
+
+    OTHER = WORKER + 500
+
+    def _started_claim_for_other_account(self) -> int:
+        db.register_user(self.OTHER, "other", "Other")
+        db.create_user_task(self.OTHER, self.task_id)
+        db.update_user_task_status(self.OTHER, self.task_id, "started")
+        return self.OTHER
+
+    def _upload_as_other(self, data: bytes):
+        serve_miniapp.app.config["TESTING"] = True
+        client = serve_miniapp.app.test_client()
+        return client.post(
+            f"/api/tasks/{self.task_id}/proof-image",
+            data={"file": (io.BytesIO(data), "shot.png")},
+            content_type="multipart/form-data",
+            headers={
+                INIT_DATA_HEADER: _make_init_data(user_id=self.OTHER),
+            },
+        )
+
+    def test_second_account_cannot_reuse_the_same_screenshot(self):
+        payload = _png(width=3, height=2)
+        self.assertEqual(self._upload(payload).status_code, 201)
+
+        self._started_claim_for_other_account()
+        response = self._upload_as_other(payload)
+
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.get_json()["error"], "duplicate_proof")
+
+    def test_rejected_duplicate_leaves_no_evidence_file(self):
+        payload = _png(width=4, height=2)
+        self._upload(payload)
+        root = task_proof_storage.storage_root()
+        before = sorted(os.listdir(root))
+
+        self._started_claim_for_other_account()
+        self._upload_as_other(payload)
+
+        self.assertEqual(sorted(os.listdir(root)), before)
+
+    def test_the_same_account_may_upload_the_same_image_twice(self):
+        payload = _png(width=5, height=2)
+        self.assertEqual(self._upload(payload).status_code, 201)
+        self.assertEqual(self._upload(payload).status_code, 201)

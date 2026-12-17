@@ -36,38 +36,33 @@ const TelegramApp = (() => {
     }
 
     /**
-     * Apply Telegram theme to the page
+     * Apply the app's theme.
+     *
+     * The Mini App owns a FIXED brand theme (black & gold), so the
+     * Telegram theme parameters are no longer copied over the palette:
+     * doing that replaced the gold accents with whatever button colour
+     * the user's Telegram client happened to use, and the interface
+     * stopped matching the approved design.  Only the light/dark flag is
+     * synced, and the client chrome (header/background) is asked to match
+     * the brand black so the Telegram frame blends with the app.
      */
     function applyTheme() {
         if (!tg) return;
 
-        const themeParams = tg.themeParams;
-        const root = document.documentElement;
-
-        // Set CSS variables from Telegram theme
-        if (themeParams.bg_color) {
-            root.style.setProperty('--bg-color', themeParams.bg_color);
-        }
-        if (themeParams.text_color) {
-            root.style.setProperty('--text-color', themeParams.text_color);
-        }
-        if (themeParams.hint_color) {
-            root.style.setProperty('--text-secondary', themeParams.hint_color);
-        }
-        if (themeParams.secondary_bg_color) {
-            root.style.setProperty('--bg-secondary', themeParams.secondary_bg_color);
-        }
-        if (themeParams.button_color) {
-            root.style.setProperty('--accent-color', themeParams.button_color);
-        }
-        if (themeParams.button_text_color) {
-            // Use button text color for nav active state
-            root.style.setProperty('--nav-active-color', themeParams.button_text_color);
-        }
-
-        // Detect dark mode
         const isDark = tg.colorScheme === 'dark';
         document.body.classList.toggle('dark', isDark);
+
+        try {
+            if (typeof tg.setHeaderColor === 'function') {
+                tg.setHeaderColor('#070502');
+            }
+            if (typeof tg.setBackgroundColor === 'function') {
+                tg.setBackgroundColor('#070502');
+            }
+        } catch (error) {
+            // Older Telegram clients do not implement these calls — the
+            // CSS theme still applies, so this is not an error state.
+        }
     }
 
     /**

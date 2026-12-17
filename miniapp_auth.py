@@ -25,11 +25,15 @@ from urllib.parse import unquote
 
 from flask import Flask, jsonify, request
 
+import app_security
 import db
 
 logger = logging.getLogger(__name__)
 
-app = Flask(__name__)
+# Headers + body cap are installed here as well: this module owns a
+# standalone Flask app (used by the auth tests and as a mountable
+# endpoint) and must not be the one place that answers without them.
+app = app_security.install_security_headers(Flask(__name__))
 
 # Maximum age of auth_date in seconds (default: 24 hours)
 MAX_AUTH_AGE = int(os.environ.get("MINIAPP_AUTH_MAX_AGE", 86400))

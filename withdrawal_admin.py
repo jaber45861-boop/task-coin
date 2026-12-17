@@ -64,6 +64,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 import db
 import withdrawal_rules
 import withdrawal_service
+import withdrawal_store
 from config import is_admin
 from withdrawal_service import MissingWalletDebitError
 from withdrawal_store import SqliteWithdrawalRepository
@@ -222,6 +223,21 @@ def _method_label(request) -> str:
     return request.pm_display_name or request.method
 
 
+def _shared_destination_accounts(destination: object) -> int:
+    """How many distinct accounts used this payout destination.
+
+    Reviewer SIGNAL only (multi-account abuse): a family sharing a wallet
+    is legitimate, so nothing is blocked automatically — the card just
+    says how many accounts point at the same place.  Fail-soft: a lookup
+    problem must never hide the review card itself.
+    """
+    try:
+        return withdrawal_store.count_accounts_using_destination(destination)
+    except Exception:  # pragma: no cover - display must never break
+        logger.debug("Destination signal lookup failed", exc_info=True)
+        return 0
+
+
 def _user_who(user_id: int) -> str:
     """Trusted user data (username / first name) — never a secret."""
     try:
@@ -332,6 +348,16 @@ def build_detail_text(request) -> str:
         f"الرسوم: {request.fee_egp} EGP",
         f"خصم المحفظة: {debit}",
         f"وجهة دفع المستخدم: {request.user_destination or '—'}",
+    ]
+    # Multi-account signal: the destination is shared with other
+    # accounts (rendered only when true — never a silent extra line).
+    shared_accounts = _shared_destination_accounts(request.user_destination)
+    if shared_accounts > 1:
+        lines.append(
+            f"⚠️ تنبيه: وجهة الدفع هذه مستخدمة في {shared_accounts} "
+            "حساب مختلف"
+        )
+    lines += [
         f"الحالة: {status_label(request.status)}",
         f"تاريخ الإنشاء: {request.created_at}",
         f"السعر المحفوظ (EGP/USDT): {request.wallet_rate_usdt_egp} — "

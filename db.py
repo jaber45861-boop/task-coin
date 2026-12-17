@@ -12,6 +12,7 @@ import threading
 from typing import Iterator, Optional
 from contextlib import contextmanager
 
+import file_permissions
 from config import ADMINS, Channel, CHANNELS
 # USDT scale authority (1 USDT = 100,000,000 atomic units).  Importing
 # the module (not its attributes) keeps the runtime-only cycle safe in
@@ -88,12 +89,28 @@ def _configure_connection(conn: sqlite3.Connection) -> None:
     conn.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
 
 
+def _restrict_db_permissions(db_path: str) -> None:
+    """Tighten the SQLite file to owner-only (``0o600``).
+
+    The database carries user rows and the Fernet-encrypted OAuth
+    tokens; SQLite creates it with the process umask (usually ``0644``)
+    so any other local account could read it.  Called right after every
+    connect (the file is guaranteed to exist by then) and best-effort —
+    a platform without ``chmod`` must not fail a request.
+    """
+    try:
+        file_permissions.restrict_file_permissions(db_path)
+    except Exception:  # pragma: no cover - absolute fail-soft guard
+        logger.debug("could not restrict permissions on %s", db_path)
+
+
 @contextmanager
 def get_connection(db_path: str | None = None):
     """Get a SQLite connection with WAL mode for better concurrency."""
     if db_path is None:
         db_path = DB_PATH
     conn = sqlite3.connect(db_path)
+    _restrict_db_permissions(db_path)
     _configure_connection(conn)
     try:
         yield conn
@@ -164,6 +181,7 @@ def transaction(db_path: str | None = None) -> Iterator[sqlite3.Connection]:
     # isolation_level=None switches off sqlite3's implicit BEGIN/COMMIT so
     # this helper — and only this helper — controls transaction boundaries.
     conn = sqlite3.connect(db_path, isolation_level=None)
+    _restrict_db_permissions(db_path)
     try:
         _configure_connection(conn)
         _transaction_state.active = True
@@ -1704,6 +1722,32 @@ def init_db(db_path: str | None = None) -> None:
             ON deposit_proofs (status, created_at)
         """)
 
+        # ── Cross-account evidence fingerprint index (Sybil guard) ────
+        # A SHA-256 of the evidence BYTES (never the file itself — the
+        # image lives on disk) recorded against the submitting account.
+        # Its only job is to prove that the same screenshot was never
+        # submitted by a DIFFERENT Telegram account, which is the
+        # multi-account fraud shape this platform can actually observe
+        # server-side.  The same user may legitimately re-submit the
+        # same image (retries, a second deposit request), so the rule is
+        # enforced in proof_content_index.claim() — not by a UNIQUE
+        # constraint that would also punish the owner.  Rows are
+        # append-only: the FIRST account to submit a given image owns
+        # the record, and nothing here ever credits, debits or decides.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS proof_content_index (
+                content_sha256 TEXT PRIMARY KEY,
+                kind TEXT NOT NULL
+                    CHECK (kind IN ('deposit', 'task')),
+                user_id INTEGER NOT NULL,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_proof_content_index_user
+            ON proof_content_index (user_id, created_at)
+        """)
+
         # ── Admin platform settings (MT-ADMIN-15) ─────────────────
         # Additive migration only: a brand-new table — no existing
         # table, column or row is touched, and no financial data is
@@ -2613,6 +2657,8 @@ def register_user(user_id: int, username: str | None, first_name: str | None, re
     Rules:
     - First referrer wins (no changes after initial registration)
     - Self-referral is blocked
+    - A referrer that does not exist is ignored (never an error), so a
+      bogus invite link can never block first registration
     - Duplicate registrations are idempotent
 
     Concurrency: the existence check and the insert are ONE atomic
@@ -2631,6 +2677,18 @@ def register_user(user_id: int, username: str | None, first_name: str | None, re
         referred_by = None
 
     with get_connection() as conn:
+        # A referrer that does not exist is IGNORED, never fatal: the
+        # foreign key would otherwise abort the INSERT and a single
+        # crafted/typo'd invite link (`/start 999999`) would make the
+        # user unregisterable.  Attribution only ever points at a real
+        # account — the same rule the referral-claim path relies on.
+        if referred_by is not None:
+            referrer = conn.execute(
+                "SELECT 1 FROM users WHERE user_id = ?", (referred_by,)
+            ).fetchone()
+            if referrer is None:
+                referred_by = None
+
         cursor = conn.execute(
             "INSERT INTO users (user_id, username, first_name, referred_by) "
             "VALUES (?, ?, ?, ?) "

@@ -396,11 +396,11 @@ class TestResponsiveAndTheme:
         page_wallet = page_wallet[:page_wallet.find("}") + 1]
         assert "var(--home-bg)" in page_wallet, \
             "Wallet page must use the shared dark background"
-        # hero balance card: primary-tinted edge + deeper elevation
+        # hero balance card: gold-tinted edge + deeper elevation
         balance = css[css.find(".wallet-balance-card"):]
         balance = balance[:balance.find("}") + 1]
-        assert "rgba(56, 189, 248" in balance, \
-            "Balance card must carry the primary-tinted edge"
+        assert "rgba(245, 196, 81" in balance, \
+            "Balance card must carry the gold-tinted edge"
         assert "box-shadow" in balance, \
             "Balance card must keep the hero elevation"
         # wallet button ring matches the avatar ring language
