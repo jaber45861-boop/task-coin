@@ -10,6 +10,7 @@ Run:
 import os
 import sqlite3
 import tempfile
+import threading
 import unittest
 
 from config import CHANNELS, Channel
@@ -513,11 +514,44 @@ class TestForeignKeyEnforcement(unittest.TestCase):
         db.get_connection = spy_get_connection
         try:
             db.register_user(1001, "fk_user", "FK User")
-            # register_user calls get_connection twice: once in get_user(), once in itself
+            # One atomic statement: exactly one connection is opened, and
+            # the foreign-key pragma must be ON on it.
             self.assertTrue(all(v == 1 for v in pragma_values))
-            self.assertGreaterEqual(len(pragma_values), 2)
+            self.assertEqual(len(pragma_values), 1)
         finally:
             db.get_connection = original_get_connection
+
+    def test_concurrent_first_registration_never_raises(self):
+        """12 parallel first requests for the same NEW user_id.
+
+        The Mini App fires several API calls at once, so registration must
+        be atomic: exactly one caller reports "created", every other caller
+        reports "already registered", and no IntegrityError escapes.
+        """
+        db.init_db(self.test_db_path)
+
+        results = []
+        errors = []
+        barrier = threading.Barrier(12)
+
+        def _register():
+            try:
+                barrier.wait(timeout=5)
+                results.append(db.register_user(9001, "race", "Race"))
+            except Exception as exc:  # pragma: no cover - failure path
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_register) for _ in range(12)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 12)
+        self.assertEqual(results.count(True), 1)
+        self.assertEqual(results.count(False), 11)
+        self.assertEqual(db.count_users(), 1)
 
     def test_foreign_key_enforcement_rejects_invalid_referral(self):
         """INSERT with referred_by pointing to non-existent user is rejected."""

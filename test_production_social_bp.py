@@ -20,27 +20,44 @@ from bot import create_mini_app
 
 
 class TestSocialBlueprintRegistrationSource:
-    """bot.py must import and register social_bp inside create_mini_app()."""
+    """The ONE Mini App factory must register social_bp.
 
-    def test_bot_source_registers_social_bp(self):
-        with open("bot.py", "r", encoding="utf-8") as f:
+    The factory moved from ``bot.py`` into ``miniapp_app.py`` so the
+    production process and the standalone server cannot drift apart;
+    ``bot.create_mini_app`` is now a thin wrapper around it.
+    """
+
+    def test_factory_source_registers_social_bp(self):
+        with open("miniapp_app.py", "r", encoding="utf-8") as f:
             source = f.read()
         assert "from social_routes import social_bp" in source, (
-            "bot.py must import social_bp from social_routes"
+            "miniapp_app.py must import social_bp from social_routes"
         )
         assert "register_blueprint(social_bp)" in source, (
-            "bot.py must register social_bp on the production mini app"
+            "miniapp_app.py must register social_bp on the Mini App"
         )
 
     def test_registration_is_inside_create_mini_app(self):
+        with open("miniapp_app.py", "r", encoding="utf-8") as f:
+            source = f.read()
+        start = source.index("def create_mini_app(")
+        end = source.index("return mini_app", start)
+        body = source[start:end]
+        assert "register_blueprint(social_bp)" in body, (
+            "social_bp must be registered inside create_mini_app()"
+        )
+
+    def test_bot_delegates_to_the_one_factory(self):
         with open("bot.py", "r", encoding="utf-8") as f:
             source = f.read()
         start = source.index("def create_mini_app()")
         end = source.index("def create_mini_app_server")
         body = source[start:end]
-        assert "register_blueprint(social_bp)" in body, (
-            "social_bp must be registered inside create_mini_app(), "
-            "not (only) elsewhere"
+        assert "miniapp_app.create_mini_app()" in body, (
+            "bot.create_mini_app must delegate to the shared factory"
+        )
+        assert "register_blueprint" not in body, (
+            "bot.py must not register blueprints a second time"
         )
 
 

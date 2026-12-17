@@ -41,6 +41,10 @@ def _make_update(user_id: int = 999, text: str | None = None) -> MagicMock:
     update = MagicMock()
     update.effective_user = MagicMock()
     update.effective_user.id = user_id
+    # Telegram models give str | None here; a MagicMock cannot be bound
+    # as a SQLite parameter when the user row does not exist yet.
+    update.effective_user.username = None
+    update.effective_user.first_name = None
     update.message = MagicMock()
     update.message.reply_text = AsyncMock()
     update.callback_query = None
@@ -678,9 +682,19 @@ class TestExistingFunctionalityIntact(unittest.IsolatedAsyncioTestCase):
         """The /start anti-bot conversation still works."""
         from bot import start
         import db as _db
+        import os
+        import tempfile
 
         # Persist a language so /start goes straight to the Anti-Bot step.
-        _db.init_db()
+        # Isolated temp DB: the process-global path may point at another
+        # test's already-deleted file.
+        handle = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        handle.close()
+        original_path = _db.DB_PATH
+        _db.DB_PATH = handle.name
+        self.addCleanup(setattr, _db, "DB_PATH", original_path)
+        self.addCleanup(os.unlink, handle.name)
+        _db.init_db(handle.name)
         _db.register_user(_TEST_ADMIN_ID, None, None)
         _db.set_user_language(_TEST_ADMIN_ID, "ar")
 

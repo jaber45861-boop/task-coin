@@ -36,10 +36,11 @@ import asyncio
 import signal
 import threading
 
-from flask import Flask, send_from_directory
+from flask import Flask
 from waitress import create_server
 
 import db
+import miniapp_app
 import admin_control
 import admin_review_queue
 import admin_task_wizard
@@ -1579,41 +1580,15 @@ _SINGLE_ENTRY_RUNNING = False
 
 
 def create_mini_app() -> Flask:
-    """Create the Flask application that serves the Mini App static files.
+    """Return the Mini App WSGI application (ONE definition, shared).
 
-    Serves ``miniapp/index.html`` at ``/`` and all static assets (CSS, JS,
-    images) under ``/<path>``.  The production Task pipeline endpoints
-    (MT-TASK-03) are registered here so the WispByte single-entry
-    process serves the Tasks page API as well.
+    The Flask app itself — static files plus the task / withdrawal /
+    deposit / social API blueprints — lives in ``miniapp_app`` so this
+    process and ``serve_miniapp.py`` can never drift apart.  Kept as a
+    thin wrapper here because this is the documented factory of the
+    single-entry runtime.
     """
-    from task_routes import tasks_bp
-    # MT-ADMIN-25: user withdrawal API (methods + create).
-    from withdrawal_routes import withdrawal_bp
-    # MT-ADMIN-28: user deposit API (methods + pending intent).
-    from deposit_routes import deposit_bp
-    # Production social accounts API (YouTube OAuth, accounts list).
-    from social_routes import social_bp
-
-    mini_app = Flask(__name__)
-    mini_app.register_blueprint(tasks_bp)
-    mini_app.register_blueprint(withdrawal_bp)
-    mini_app.register_blueprint(deposit_bp)
-    mini_app.register_blueprint(social_bp)
-    miniapp_dir = os.path.join(
-        os.path.dirname(os.path.abspath(__file__)), "miniapp"
-    )
-
-    @mini_app.route("/")
-    def mini_app_index():
-        """Serve the Mini App entry point."""
-        return send_from_directory(miniapp_dir, "index.html")
-
-    @mini_app.route("/<path:path>")
-    def mini_app_static(path):
-        """Serve static assets (CSS, JS, images, etc.)."""
-        return send_from_directory(miniapp_dir, path)
-
-    return mini_app
+    return miniapp_app.create_mini_app()
 
 
 def create_mini_app_server(host: str = "0.0.0.0", port: "int | None" = None):
