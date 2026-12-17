@@ -72,6 +72,10 @@ const Tasks = (() => {
     let pageEl = null;
     let tasksCache = [];
     let busy = false;
+    // Server-returned storage key of a screenshot uploaded during the
+    // CURRENT press only.  It is never persisted (no local storage) and
+    // is cleared as soon as the submit call finishes.
+    let stagedProofRef = '';
 
     /** Verified Telegram initData, using the existing auth infrastructure. */
     function _initData() {
@@ -112,9 +116,14 @@ const Tasks = (() => {
      * existing submit endpoint reads (proof_ref), escaped for JSON.
      * Nothing else — no identity, no status, no reward — is ever
      * serialized by this page.
+     *
+     * When a screenshot was uploaded for this press, the reference the
+     * SERVER returned is what travels as proof_ref; otherwise the typed
+     * text/URL reference is used exactly as before.
      */
     function _proofBody(value) {
-        const escaped = String(value)
+        const raw = stagedProofRef ? stagedProofRef : value;
+        const escaped = String(raw)
             .replace(/\\/g, '\\\\')
             .replace(/"/g, '\\"')
             .replace(/\n/g, '\\n')
@@ -125,6 +134,28 @@ const Tasks = (() => {
 
     function _node(testid) {
         return pageEl ? pageEl.querySelector(`[data-testid="${testid}"]`) : null;
+    }
+
+    /**
+     * Reset the screenshot controls of ONE card.  Purely visual: no
+     * server call, no navigation, nothing remembered.  Clearing the file
+     * value lets the user re-pick the same file.
+     */
+    function _clearImage(fileInput, preview, removeBtn, statusEl) {
+        if (preview) {
+            preview.hidden = true;
+            preview.removeAttribute('src');
+        }
+        if (removeBtn) {
+            removeBtn.hidden = true;
+        }
+        if (statusEl) {
+            statusEl.hidden = true;
+            statusEl.textContent = '';
+        }
+        if (fileInput) {
+            fileInput.value = '';
+        }
     }
 
     function _show(node, visible) {
@@ -422,13 +453,71 @@ const Tasks = (() => {
                 proofInput.maxLength = 500;
                 proofInput.placeholder = 'رابط الإثبات أو نصاً واضحاً';
 
+                // Optional screenshot evidence (MT-ADMIN-34): a SEPARATE
+                // file control.  The file is uploaded on press to the
+                // task-scoped evidence endpoint, and the reference it
+                // returns is what the existing submit call then carries.
+                // Picking a file never submits and never navigates.
+                const fileInput = document.createElement('input');
+                fileInput.type = 'file';
+                fileInput.className = 'task-proof-file';
+                fileInput.setAttribute('data-testid', 'task-proof-file');
+                fileInput.accept = 'image/png,image/jpeg,image/gif';
+
+                const preview = document.createElement('img');
+                preview.className = 'task-proof-preview';
+                preview.setAttribute('data-testid', 'task-proof-preview');
+                preview.alt = 'معاينة الصورة';
+                preview.hidden = true;
+
+                const removeBtn = document.createElement('button');
+                removeBtn.type = 'button';
+                removeBtn.className = 'task-proof-remove';
+                removeBtn.setAttribute('data-testid', 'task-proof-remove');
+                removeBtn.textContent = 'إزالة الصورة';
+                removeBtn.hidden = true;
+
+                const statusEl = document.createElement('span');
+                statusEl.className = 'task-proof-upload-status';
+                statusEl.setAttribute('data-testid', 'task-proof-upload-status');
+                statusEl.hidden = true;
+
+                fileInput.addEventListener('change', () => {
+                    const file = fileInput.files && fileInput.files[0];
+                    if (!file) {
+                        _clearImage(fileInput, preview, removeBtn, statusEl);
+                        return;
+                    }
+                    removeBtn.hidden = false;
+                    statusEl.hidden = true;
+                    preview.hidden = false;
+                    // Local preview only — the image bytes stay in the
+                    // browser until the user presses send.
+                    const reader = new FileReader();
+                    reader.onload = () => {
+                        preview.src = String(reader.result || '');
+                    };
+                    reader.readAsDataURL(file);
+                });
+
+                removeBtn.addEventListener('click', () => {
+                    _haptic();
+                    _clearImage(fileInput, preview, removeBtn, statusEl);
+                });
+
                 const proofBtn = document.createElement('button');
                 proofBtn.type = 'button';
                 proofBtn.className = 'task-action-btn';
                 proofBtn.setAttribute('data-testid', 'task-proof-submit');
                 proofBtn.textContent = 'إرسال الإثبات';
-                proofBtn.addEventListener('click', () => submitProof(task, proofInput, proofBtn));
+                proofBtn.addEventListener('click', () => submitProof(
+                    task, proofInput, proofBtn, fileInput, statusEl
+                ));
                 actions.appendChild(proofInput);
+                actions.appendChild(fileInput);
+                actions.appendChild(preview);
+                actions.appendChild(removeBtn);
+                actions.appendChild(statusEl);
                 actions.appendChild(proofBtn);
                 return;
             }
@@ -551,12 +640,66 @@ const Tasks = (() => {
     }
 
     /**
+     * Upload ONE screenshot as task evidence (MT-ADMIN-34) and return
+     * the server-generated reference.
+     *
+     * multipart/form-data only — the file itself is sent, never a proof
+     * payload.  The client never decides whether the image is valid: the
+     * server sniffs the bytes and answers with its own Arabic message,
+     * which is what this function surfaces when the upload fails.
+     */
+    async function _uploadScreenshot(task, fileInput, statusEl) {
+        const payload = new FormData();
+        payload.append('file', fileInput.files[0]);
+
+        if (statusEl) {
+            statusEl.hidden = false;
+            statusEl.textContent = 'جارٍ رفع الصورة…';
+        }
+
+        let data = null;
+        let response = null;
+        try {
+            response = await fetch(`/api/tasks/${task.id}/proof-image`, {
+                method: 'POST',
+                headers: _headers(),
+                body: payload
+            });
+            data = await _parse(response);
+        } catch (error) {
+            if (statusEl) {
+                statusEl.textContent = ERROR_MESSAGES.network;
+            }
+            throw new Error(ERROR_MESSAGES.network);
+        }
+
+        if (!response.ok || !data || data.ok !== true
+            || typeof data.proof_ref !== 'string' || !data.proof_ref) {
+            const message = _messageFor(data);
+            if (statusEl) {
+                statusEl.textContent = message;
+            }
+            throw new Error(message);
+        }
+
+        if (statusEl) {
+            statusEl.textContent = 'تم رفع الصورة';
+        }
+        return data.proof_ref;
+    }
+
+    /**
      * Manual proof submission (MT-TASK-17): posts the bounded
      * proof_ref to the existing submit endpoint. Every outcome —
      * validation, waiting state, review decision — comes from the
      * server response; this function only renders it.
+     *
+     * When a screenshot was picked, it is uploaded FIRST to the
+     * task-scoped evidence endpoint and the reference it returns is the
+     * proof_ref the existing submit call carries.  A failed upload
+     * aborts the submission — an empty proof is never sent.
      */
-    async function submitProof(task, input, button) {
+    async function submitProof(task, input, button, fileInput, statusEl) {
         if (busy) {
             return;
         }
@@ -565,6 +708,25 @@ const Tasks = (() => {
         _hideNotice();
         if (button) {
             button.disabled = true;
+        }
+
+        stagedProofRef = '';
+        if (fileInput && fileInput.files && fileInput.files[0]) {
+            try {
+                stagedProofRef = await _uploadScreenshot(task, fileInput, statusEl);
+            } catch (error) {
+                _showNotice(
+                    error && typeof error.message === 'string' && error.message
+                        ? error.message
+                        : ERROR_MESSAGES.network,
+                    'error'
+                );
+                if (button) {
+                    button.disabled = false;
+                }
+                busy = false;
+                return;
+            }
         }
 
         let data = null;
@@ -584,6 +746,7 @@ const Tasks = (() => {
             ok = false;
         }
 
+        stagedProofRef = '';
         busy = false;
 
         if (ok) {

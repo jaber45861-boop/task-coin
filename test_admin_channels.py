@@ -465,11 +465,14 @@ class TestNoDuplication(unittest.TestCase):
         self.source = inspect.getsource(admin_control)
 
     def test_26_no_sql_in_admin_control(self) -> None:
+        # SQL-shaped tokens only: a bare "DELETE " also matches an
+        # identifier such as ``MSG_DEPENDENCIES_BLOCK_DELETE = (``, which
+        # is a message constant, not SQL.
         for token in (
-            "SELECT",
-            "INSERT",
+            "SELECT ",
+            "INSERT INTO",
             "UPDATE ",
-            "DELETE ",
+            "DELETE FROM",
             "db.transaction(",
         ):
             self.assertNotIn(token, self.source, token)

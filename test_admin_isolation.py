@@ -28,6 +28,8 @@ import time
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+
 from telegram import Update
 from telegram.ext import (
     ChatMemberHandler,
@@ -49,6 +51,26 @@ from subscription import is_locked, lock_user, unlock_user
 _TEST_USER_ID = 555555
 _TEST_GROUP_ID = -100999
 _REQUIRED_CHANNEL_ID = -100111
+
+
+# ── Per-test database isolation ──────────────────────────────────────
+# Every test in this module gets its OWN initialized database.  Without
+# this, a class that forgot the temp-DB mixin inherited whatever
+# ``db.DB_PATH`` an earlier test module left behind (often a deleted
+# temp file), so ``/start`` could see an uninitialized schema and skip
+# straight past the language gate — a failure that depended purely on
+# execution order.
+
+@pytest.fixture(autouse=True)
+def isolated_database(tmp_path):
+    original_path = bot_mod.db.DB_PATH
+    path = tmp_path / "admin_isolation.db"
+    bot_mod.db.DB_PATH = str(path)
+    bot_mod.db.init_db(str(path))
+    try:
+        yield path
+    finally:
+        bot_mod.db.DB_PATH = original_path
 
 
 # ── Test helpers ─────────────────────────────────────────────────────

@@ -61,30 +61,51 @@ class TestMiniAppServing:
             path = f"miniapp/js/{js_file}"
             assert os.path.exists(path), f"{path} not found"
 
-    def test_server_serves_index_at_root(self):
-        """Server should serve index.html at root path."""
+    def test_server_uses_the_one_shared_application(self):
+        """The standalone server reuses the shared Flask factory.
+
+        Routes and static paths live in ``miniapp_app`` only — the server
+        file must not register a second copy of them, because a route
+        added to one copy used to be silently missing from the other.
+        """
         with open("serve_miniapp.py", "r", encoding="utf-8") as f:
             content = f.read()
-        # Check that root route serves index.html
-        assert '@app.route("/")' in content or "@app.route('/')" in content, \
-            "Server must have root route"
+        assert "create_mini_app" in content, \
+            "Server must build the app through miniapp_app.create_mini_app"
+        assert "register_blueprint" not in content, \
+            "Server must not register blueprints itself (single source of truth)"
+        assert "send_from_directory" not in content, \
+            "Static routes belong to miniapp_app, not to this file"
+
+    def test_server_serves_index_at_root(self):
+        """The shared application serves index.html at the root path."""
+        with open("miniapp_app.py", "r", encoding="utf-8") as f:
+            content = f.read()
+        assert '@mini_app.route("/")' in content or "@mini_app.route('/')" in content, \
+            "Mini App factory must have a root route"
         assert "send_from_directory" in content, \
-            "Server must use send_from_directory"
+            "Mini App factory must use send_from_directory"
 
     def test_server_serves_static_files(self):
-        """Server should serve static assets via catch-all route."""
-        with open("serve_miniapp.py", "r", encoding="utf-8") as f:
+        """The shared application serves static assets via a catch-all."""
+        with open("miniapp_app.py", "r", encoding="utf-8") as f:
             content = f.read()
-        # Check for catch-all route for static files
-        assert 'path:path' in content or '<path:path>' in content, \
-            "Server must have catch-all route for static files"
+        assert "path:path" in content, \
+            "Mini App factory must have a catch-all static route"
 
     def test_miniapp_dir_configured(self):
-        """Server must configure MINIAPP_DIR correctly."""
+        """MINIAPP_DIR is defined once, in the shared factory."""
+        with open("miniapp_app.py", "r", encoding="utf-8") as f:
+            content = f.read()
+        assert "MINIAPP_DIR" in content, "Factory must define MINIAPP_DIR"
+        assert "miniapp" in content, "MINIAPP_DIR must reference miniapp directory"
+
+    def test_fresh_database_is_initialized_before_serving(self):
+        """A standalone web process must create the schema it serves from."""
         with open("serve_miniapp.py", "r", encoding="utf-8") as f:
             content = f.read()
-        assert "MINIAPP_DIR" in content, "Server must define MINIAPP_DIR"
-        assert "miniapp" in content, "MINIAPP_DIR must reference miniapp directory"
+        assert "db.init_db()" in content, \
+            "serve_miniapp must initialize the database schema at startup"
 
 
 class TestProcfileConfiguration:
@@ -100,19 +121,29 @@ class TestProcfileConfiguration:
             content = f.read()
         assert "web:" in content, "Procfile must define web process type"
 
-    def test_procfile_web_uses_serve_miniapp(self):
-        """Web process must run serve_miniapp.py."""
-        with open("Procfile", "r", encoding="utf-8") as f:
-            content = f.read()
-        assert "serve_miniapp.py" in content, \
-            "Web process must run serve_miniapp.py"
+    def test_procfile_web_runs_the_single_entry_process(self):
+        """The web process must be bot.py — the ONE entry point.
 
-    def test_procfile_preserves_worker(self):
-        """Procfile must preserve existing worker process."""
+        bot.py already serves HTTP on $PORT *and* runs Telegram polling,
+        so a separate web/worker pair would put two listeners on the same
+        port.  The Procfile and WispByte's startup command must agree.
+        """
         with open("Procfile", "r", encoding="utf-8") as f:
-            content = f.read()
-        assert "worker:" in content, "Procfile must preserve worker process"
-        assert "bot.py" in content, "Worker process must run bot.py"
+            lines = [line.strip() for line in f
+                     if line.strip() and not line.strip().startswith("#")]
+        process_lines = [line for line in lines if ":" in line]
+        assert process_lines == ["web: python bot.py"], \
+            f"Procfile must declare exactly one process, got: {process_lines}"
+
+    def test_procfile_has_no_competing_worker(self):
+        """No worker line: bot.py is the only process that may bind PORT."""
+        with open("Procfile", "r", encoding="utf-8") as f:
+            lines = [line.strip() for line in f
+                     if line.strip() and not line.strip().startswith("#")]
+        assert not any(line.startswith("worker:") for line in lines), \
+            "A worker process would duplicate the bot / compete for the port"
+        assert not any("serve_miniapp.py" in line for line in lines), \
+            "serve_miniapp.py is a manual/dev entry point, not a Procfile process"
 
 
 class TestRequirements:

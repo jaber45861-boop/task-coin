@@ -1,7 +1,10 @@
 """
-Mini App Web Server
-===================
-Serves the static Mini App files for WispByte deployment.
+Mini App Web Server (standalone entry point)
+============================================
+
+Serves the SAME Mini App application as the production single-entry
+process, but without Telegram polling.  Useful for local development, for
+static previews and for platforms that run a dedicated web process.
 
 Usage:
     python serve_miniapp.py
@@ -9,50 +12,36 @@ Usage:
 The server:
 - Reads PORT from environment (default: 5000)
 - Listens on 0.0.0.0 (required by WispByte)
-- Serves miniapp/ directory as static files
-- Serves miniapp/index.html as the root page
+- Serves miniapp/ (index.html + css/ + js/) and the API blueprints
+- Initializes the database schema, so a fresh database is usable instead
+  of failing with "no such table" on the first request
+
+The Flask application itself is built by ``miniapp_app.create_mini_app``
+— the ONE definition shared with ``bot.py``.  This file only decides HOW
+to serve it, so no route, blueprint or static path is duplicated here.
+
+Production note: WispByte starts the project with ``python bot.py`` only.
+That single-entry process serves this same app with Waitress and runs the
+Telegram bot; the Procfile therefore points at ``bot.py`` as well.
 """
 
 import os
-from flask import Flask, send_from_directory
 
-from social_routes import social_bp
-from task_routes import tasks_bp
-from withdrawal_routes import withdrawal_bp
-from deposit_routes import deposit_bp
+from miniapp_app import MINIAPP_DIR, create_mini_app  # noqa: F401  (MINIAPP_DIR re-exported)
 
-app = Flask(__name__)
+import db
 
-# API routes live in their own module so this file remains the static
-# file server it was designed to be (SA-YT-01 account linking).
-app.register_blueprint(social_bp)
-# Production Task pipeline wiring (MT-TASK-03): list/start/submit.
-app.register_blueprint(tasks_bp)
-# User withdrawal flow (MT-ADMIN-25): methods + create via
-# WithdrawalService — the HTTP layer owns no transaction.
-app.register_blueprint(withdrawal_bp)
-# User deposit flow foundation (MT-ADMIN-28): explicit deposit-method
-# discovery + PENDING deposit intent — wallet/ledger untouched.
-app.register_blueprint(deposit_bp)
-
-MINIAPP_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "miniapp")
-
-
-@app.route("/")
-def index():
-    """Serve the Mini App entry point."""
-    return send_from_directory(MINIAPP_DIR, "index.html")
-
-
-@app.route("/<path:path>")
-def static_files(path):
-    """Serve static assets (CSS, JS, images, etc.)."""
-    return send_from_directory(MINIAPP_DIR, path)
+app = create_mini_app()
 
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
     host = "0.0.0.0"
+
+    # The web process may run without bot.py: make sure the schema exists
+    # before serving the first request (init_db is idempotent).
+    db.init_db()
+
     print(f"Starting Mini App server on {host}:{port}")
     # The web process also runs the automatic rate refresh so EGP
     # deposits keep working when this server runs without bot.py

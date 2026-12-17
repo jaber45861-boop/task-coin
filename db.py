@@ -2614,27 +2614,30 @@ def register_user(user_id: int, username: str | None, first_name: str | None, re
     - First referrer wins (no changes after initial registration)
     - Self-referral is blocked
     - Duplicate registrations are idempotent
-    """
-    # Check if user already exists
-    existing = get_user(user_id)
-    if existing:
-        return False  # User already exists, no changes
 
+    Concurrency: the existence check and the insert are ONE atomic
+    statement (``INSERT ... ON CONFLICT(user_id) DO NOTHING``), so two
+    simultaneous first requests for the same brand-new Telegram user —
+    the Mini App opens several API calls in parallel — can never raise
+    ``IntegrityError``.  Exactly one caller sees ``True`` (created) and
+    every other one sees ``False`` (already existed); the first stored
+    row, including its referral attribution, is never rewritten.
+
+    A missing ``users`` table is a real error and propagates instead of
+    being reported as a successful registration.
+    """
     # Block self-referral
     if referred_by == user_id:
         referred_by = None
 
     with get_connection() as conn:
-        try:
-            conn.execute(
-                "INSERT INTO users (user_id, username, first_name, referred_by) VALUES (?, ?, ?, ?)",
-                (user_id, username, first_name, referred_by)
-            )
-        except sqlite3.OperationalError:
-            # users table does not exist — silently ignore
-            logger.debug("users table missing, skipping register_user for %d", user_id)
-
-    return True
+        cursor = conn.execute(
+            "INSERT INTO users (user_id, username, first_name, referred_by) "
+            "VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(user_id) DO NOTHING",
+            (user_id, username, first_name, referred_by)
+        )
+        return cursor.rowcount > 0
 
 
 def get_user(user_id: int) -> dict | None:

@@ -1267,35 +1267,41 @@ def test_14_direct_creation_without_advertiser_stays_unfunded(env):
 def test_15_deleting_a_funded_task_keeps_ledger_and_wallet_history(
     env,
 ):
-    """``db.delete_task`` on a FUNDED task (ON DELETE CASCADE):
+    """``db.delete_task`` REFUSES a funded task — money is never orphaned.
 
-    * the STATE rows follow the task — ``tasks`` row and
-      ``task_funding`` record both disappear, so no state ever claims
-      funding for a task that no longer exists;
-    * the append-only LEDGER pair and the wallet outflow PERSIST on
-      fresh connections — money already collected is never silently
-      forgotten, and history can never be deleted (guards forbid
-      ``DELETE FROM ledger``).
+    The deletion contract hardened after this scenario was first written
+    (``db.delete_task``): any sensitive dependency — including the
+    ``task_funding`` row — ALWAYS blocks the delete, and ``force=True``
+    cannot bypass it.  That is now the only accounting semantics that can
+    leave no state claiming funding for a task that no longer exists.
 
-    This is the PRE-EXISTING accounting semantics: deleting a task
-    whose completions already credited workers likewise leaves its
-    ``task_reward:*`` ledger rows behind — funding behaves exactly the
-    same way.  ``db.delete_task`` has no production caller today; a
-    refund-on-delete product workflow remains deferred (a future
-    refund must reuse this same wallet+ledger+state atomicity).
+    What this test pins:
+
+    * the delete is refused (``False``) and nothing is deleted;
+    * the task, its funding record, the append-only LEDGER pair and the
+      wallet outflow all remain exactly as committed — a funded task can
+      never be removed from under its financial history.
+
+    A refund-on-delete product workflow remains deferred; a future refund
+    must reuse the same wallet + ledger + state atomicity.
     """
     _seed(SEED)
     tid = _create(REWARD)
 
-    assert db.delete_task(tid) is True
+    # A funded task is protected: deletion is refused, not cascaded.
+    assert db.delete_task(tid) is False
+    assert db.delete_task(tid, force=True) is False
 
-    # State follows the task (CASCADE), on a fresh connection:
-    assert db.get_task(tid) is None
-    assert _tasks() == []
-    assert get_funding(tid) is None
-    assert _funding() == []
+    # The state is untouched on a fresh connection:
+    assert db.get_task(tid) is not None
+    assert [row["id"] for row in _tasks()] == [tid]
+    funding = get_funding(tid)
+    assert funding is not None
+    assert funding["total_units"] == TOTAL
+    assert len(_funding()) == 1
 
-    # Ledger + wallet effects persist exactly as committed:
+    # Ledger + wallet effects are exactly as committed — never replayed,
+    # never duplicated by the refused delete:
     rows = _ledger(ADVERTISER)
     assert len(rows) == 2
     assert [r["entry_type"] for r in rows] == ["hold", "settlement"]
@@ -1304,10 +1310,8 @@ def test_15_deleting_a_funded_task_keeps_ledger_and_wallet_history(
     }
     assert _wallet(ADVERTISER) == (SEED - TOTAL, 0)
 
-    # No orphan STATE anywhere: nothing readable claims the deleted
-    # task is funded; the ledger reference is a dead (but permanent)
-    # history pointer — same as task_reward references to deleted
-    # tasks.
+    # No orphan STATE anywhere: every funding row still points at a
+    # live task.
     with db.get_connection() as conn:
         orphans = conn.execute(
             "SELECT COUNT(*) AS c FROM task_funding "

@@ -897,16 +897,30 @@ class TestRegistrationAndUi:
         ).status_code == 401
 
     def test_single_entry_server_registers_blueprint(self):
-        source = open(
-            os.path.join(os.path.dirname(__file__), "bot.py"),
-            encoding="utf-8",
+        """Registered exactly once, in the ONE shared Mini App factory.
+
+
+        ``bot.py`` serves that factory (Waitress) and ``serve_miniapp.py``
+        reuses it, so the blueprint must be registered in ``miniapp_app``
+        only — never a second time in either entry point.
+        """
+        base = os.path.dirname(__file__)
+        factory = open(
+            os.path.join(base, "miniapp_app.py"), encoding="utf-8"
         ).read()
-        assert source.count(
+        assert factory.count(
             "from withdrawal_routes import withdrawal_bp"
         ) == 1
-        assert source.count(
+        assert factory.count(
             "mini_app.register_blueprint(withdrawal_bp)"
         ) == 1
+        for entry_point in ("bot.py", "serve_miniapp.py"):
+            entry = open(
+                os.path.join(base, entry_point), encoding="utf-8"
+            ).read()
+            assert "register_blueprint(withdrawal_bp)" not in entry, (
+                f"{entry_point} must not register withdrawal_bp itself"
+            )
 
     def test_index_loads_withdrawal_module(self):
         html = open("miniapp/index.html", encoding="utf-8").read()

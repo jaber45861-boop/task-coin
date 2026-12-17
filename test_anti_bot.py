@@ -13,6 +13,7 @@ import tempfile
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
 from telegram.ext import ConversationHandler
 
 from bot import (
@@ -24,9 +25,27 @@ from bot import (
     start,
 )
 from config import CHANNELS
+import db
 from subscription import unlock_user
 
 _TEST_USER_ID = 77777
+
+
+@pytest.fixture(autouse=True)
+def isolated_database(tmp_path):
+    """Every test starts from its own initialized SQLite file.
+
+    ``start()`` registers the user and reads the persisted language, so a
+    database left behind by an earlier module (or none at all) must never
+    decide the outcome.
+    """
+    original_path = db.DB_PATH
+    db.DB_PATH = str(tmp_path / "anti_bot.db")
+    db.init_db(db.DB_PATH)
+    try:
+        yield
+    finally:
+        db.DB_PATH = original_path
 
 
 # ── Test helpers ──────────────────────────────────────────────────────
@@ -36,6 +55,10 @@ def _make_update(user_id: int, text: str | None = None) -> MagicMock:
     update = MagicMock()
     update.effective_user = MagicMock()
     update.effective_user.id = user_id
+    # Telegram models give str | None here — a MagicMock would reach the
+    # INSERT as an unsupported SQLite parameter type.
+    update.effective_user.username = None
+    update.effective_user.first_name = None
     update.message = MagicMock()
     update.message.reply_text = AsyncMock()
     if text is not None:
