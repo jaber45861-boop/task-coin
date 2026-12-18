@@ -78,6 +78,12 @@ class SubmissionRecord:
     # manual proof claim.  Presentation-only — never identity,
     # authorization, reward or task data.
     proof_ref: str | None = None
+    # Social Accounts (Phase 5): the social_accounts row id the worker
+    # held for the task's platform when this claim opened — NULL when
+    # the platform had no linked account.  Audit linkage only: never
+    # identity, authorization, reward or task data (the verified
+    # initData user and the existing services own those).
+    social_account_id: int | None = None
 
     @property
     def is_terminal(self) -> bool:
@@ -100,6 +106,7 @@ def _row_to_record(row) -> SubmissionRecord:
         approver_user_id=row["approver_user_id"],
         approval_decided_at=row["approval_decided_at"],
         proof_ref=row["proof_ref"],
+        social_account_id=row["social_account_id"],
     )
 
 
@@ -107,7 +114,7 @@ _COLUMNS = (
     "submission_id, user_id, task_id, attempt_number, status, "
     "idempotency_key, verification_reason, submitted_at, completed_at, "
     "created_at, approval_status, approver_user_id, approval_decided_at, "
-    "proof_ref"
+    "proof_ref, social_account_id"
 )
 
 
@@ -356,6 +363,7 @@ class TaskSubmissionStore:
         idempotency_key: str,
         db_path: str | None = None,
         proof_ref: str | None = None,
+        social_account_id: int | None = None,
     ) -> tuple["SubmissionRecord", bool]:
         """Create a submission already marked approval-pending, or
         return the existing claim.
@@ -363,6 +371,12 @@ class TaskSubmissionStore:
         ``proof_ref`` (MT-TASK-15) is the caller-validated bounded
         proof reference for a manual proof claim; NULL for every
         other claim (referral calls omit it — unchanged behavior).
+
+        ``social_account_id`` (Social Accounts Phase 5) is the id of
+        the caller's OWN linked social_accounts row for the task's
+        platform, resolved server-side by the caller; NULL when the
+        platform has no linked account.  Audit linkage only — never
+        identity, authorization or money.
 
         Returns ``(record, created)``:
         - ``created=True``: this caller opened the claim.
@@ -406,14 +420,16 @@ class TaskSubmissionStore:
                 cursor = conn.execute(
                     "INSERT INTO task_submissions "
                     "(user_id, task_id, attempt_number, status, "
-                    " idempotency_key, approval_status, proof_ref) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    " idempotency_key, approval_status, proof_ref, "
+                    " social_account_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         user_id, task_id, attempt_number,
                         db.SUBMISSION_STATUS_SUBMITTED,
                         idempotency_key,
                         db.SUBMISSION_APPROVAL_PENDING,
                         proof_ref,
+                        social_account_id,
                     ),
                 )
             except sqlite3.IntegrityError:

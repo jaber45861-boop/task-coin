@@ -54,6 +54,7 @@ import threading
 import unittest
 from unittest import mock
 
+from cryptography.fernet import Fernet
 from telegram import InlineKeyboardMarkup
 
 import admin_task_wizard
@@ -68,7 +69,8 @@ from manual_task import (
     ManualProofService,
     ManualReviewService,
 )
-from task_start import TaskStartGate
+from social_accounts import SocialAccountService, TOKEN_ENCRYPTION_KEY_ENV
+from task_start import StartGateError, TaskStartGate
 from task_taxonomy import (
     FAMILY_PROVIDERS,
     VERIFICATION_APPROVAL,
@@ -143,15 +145,47 @@ class WizardTestBase(unittest.TestCase):
         wallet.credit_units(ADMIN_A, 1_000_000 * wallet.USDT_SCALE)
         wallet.credit_units(ADMIN_B, 1_000_000 * wallet.USDT_SCALE)
 
+        # Social Accounts: linking an account (Phase 5 precondition of
+        # starting/submitting a task on the five linkable platforms)
+        # needs a valid Fernet key — test-only key, never a secret.
+        self._original_social_key = os.environ.get(
+            TOKEN_ENCRYPTION_KEY_ENV
+        )
+        os.environ[TOKEN_ENCRYPTION_KEY_ENV] = (
+            Fernet.generate_key().decode()
+        )
+
     def tearDown(self) -> None:
         db.DB_PATH = self._original_db_path
         ADMINS[:] = self._original_admins
         CHANNELS.clear()
         CHANNELS.update(self._original_channels)
+        if self._original_social_key is None:
+            os.environ.pop(TOKEN_ENCRYPTION_KEY_ENV, None)
+        else:
+            os.environ[TOKEN_ENCRYPTION_KEY_ENV] = (
+                self._original_social_key
+            )
         for suffix in ("", "-wal", "-shm"):
             path = self.db_path + suffix
             if os.path.exists(path):
                 os.unlink(path)
+
+    def _link_social(
+        self, user_id: int, provider: str, handle: str
+    ) -> int:
+        """Link ``user_id``'s own account on ``provider`` (Phase 5)."""
+        account = SocialAccountService.link(
+            user_id=user_id,
+            provider=provider,
+            provider_user_id=f"pid-{user_id}-{provider}",
+            username=handle,
+            scopes="test",
+            access_token="test-access",
+            refresh_token="test-refresh",
+            expires_in=3600,
+        )
+        return account.id
 
     # ── handler drivers ───────────────────────────────────────────────
 
@@ -776,6 +810,15 @@ class TestManualCompatibility(WizardTestBase):
 
     def test_generic_task_flows_through_existing_services(self) -> None:
         task_id = self._publish_generic_manual_task()
+
+        # Phase 5 precondition: an Instagram task requires the worker
+        # to hold a linked Instagram account — the start gate and the
+        # proof submission both check it (coverage of the blocked
+        # path lives in test_social_task_flow.py).
+        # Prove the gate actually blocks BEFORE the link exists.
+        with self.assertRaises(StartGateError):
+            TaskStartGate().start(WORKER, task_id)
+        self._link_social(WORKER, "instagram", "worker_ig")
 
         # Worker side: start gate + manual proof submission (the
         # EXISTING MT-TASK-15 services, untouched by the wizard).

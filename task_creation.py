@@ -68,7 +68,12 @@ import task_funding
 import wallet
 from task_funding import TaskFundingError
 from config import CHANNELS
-from manual_task import MANUAL_TASK_TYPE, validate_manual_task_data
+from manual_task import (
+    MANUAL_TASK_TYPE,
+    REQUIRE_LINKED_KEY as REQUIRE_LINKED_ACCOUNT_KEY,
+    validate_manual_task_data,
+)
+from social_providers import is_social_provider
 from task_capacity import (
     validate_max_executions,
     validate_reservation_minutes,
@@ -437,6 +442,15 @@ def build_task_definition(spec: TaskSpec) -> tuple[str, str]:
     }
     if isinstance(spec.target, dict) and spec.target:
         payload["target"] = dict(spec.target)
+    # Social Accounts: a manual/approval task on one of the five
+    # linkable platforms REQUIRES the worker to hold a linked account
+    # for that platform — written ONCE here (server-side, at creation)
+    # and enforced by the start gate + the proof submission path.
+    # Legacy rows without the key keep their exact old semantics (no
+    # migration, no retroactive requirement).  The commission,
+    # funding and reward paths never read this key.
+    if is_social_provider(spec.provider):
+        payload[REQUIRE_LINKED_ACCOUNT_KEY] = True
     validate_manual_task_data(payload)
     return MANUAL_TASK_TYPE, json.dumps(payload, ensure_ascii=False)
 

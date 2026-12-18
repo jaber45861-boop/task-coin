@@ -82,6 +82,12 @@ from task_taxonomy import (  # MT-ADMIN-05 shared generic contract vocabulary
     MAX_TARGET_REF_LENGTH,
     has_unsafe_control_chars,
 )
+from social_accounts import SocialAccountService
+from social_providers import (  # Social Accounts: the five platforms
+    PROVIDER_META,
+    SOCIAL_PROVIDER_SET,
+    is_social_provider,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -108,11 +114,16 @@ APPROVER_USER_ID_KEY = "telegram_user_id"
 
 # Strict whitelists: anything else in the definition is ambiguous and
 # rejected (including "reward", which lives in tasks.reward only).
+# ``require_linked_account`` (Social Accounts phase) is the ONE
+# addition: a boolean the server writes itself at creation for tasks
+# on the five linkable platforms (see task_creation) — it makes the
+# worker's linked account a precondition of starting/submitting.
 ALLOWED_TASK_DATA_KEYS = frozenset(
-    {"provider", "action", "approver", "target"}
+    {"provider", "action", "approver", "target", "require_linked_account"}
 )
 ALLOWED_APPROVER_KEYS = frozenset({APPROVER_USER_ID_KEY})
 ALLOWED_TARGET_KEYS = frozenset({"ref", "label"})
+REQUIRE_LINKED_KEY = "require_linked_account"
 
 # ── Proof bounds (MT-TASK-15) ────────────────────────────────────────
 
@@ -247,6 +258,22 @@ def validate_manual_task_data(task_data: object) -> dict:
                     "'target.label' contains unsafe control characters"
                 )
 
+    # ── require_linked_account (Social Accounts) ─────────────────
+    # Server-written at creation for tasks on the five linkable
+    # platforms; validated here on every read so a corrupted row can
+    # never weaken or invent the requirement.
+    if REQUIRE_LINKED_KEY in task_data:
+        required = task_data[REQUIRE_LINKED_KEY]
+        if not isinstance(required, bool):
+            raise ManualTaskDataError(
+                "'require_linked_account' must be a boolean"
+            )
+        if required and provider not in SOCIAL_PROVIDER_SET:
+            raise ManualTaskDataError(
+                "'require_linked_account' is only valid for the five "
+                "linkable social providers"
+            )
+
     return task_data
 
 
@@ -268,6 +295,33 @@ def parse_manual_task_data(raw: object) -> dict:
             f"task_data is not valid JSON: {exc}"
         ) from exc
     return validate_manual_task_data(parsed)
+
+
+def requires_linked_account(task: dict | None) -> str | None:
+    """The provider whose linked account this task REQUIRES, or None.
+
+    Safe non-raising accessor used by the start gate and the proof
+    submission path.  Returns the provider id only when the validated
+    contract carries ``require_linked_account: true``; an invalid or
+    legacy contract returns None (never invents a requirement).
+    """
+    if not isinstance(task, dict):
+        return None
+    try:
+        data = parse_manual_task_data(task.get("task_data"))
+    except ManualTaskDataError:
+        return None
+    if data.get(REQUIRE_LINKED_KEY) is True:
+        provider = data.get("provider")
+        if isinstance(provider, str) and is_social_provider(provider):
+            return provider
+    return None
+
+
+def linked_account_required_error(provider: str) -> str:
+    """The user-facing Arabic error for a missing required link."""
+    label = PROVIDER_META[provider].label
+    return f"يجب ربط حسابك على {label} أولًا قبل بدء هذه المهمة"
 
 
 def manual_task_approver_user_id(task: dict | None) -> int | None:
@@ -455,11 +509,37 @@ class ManualProofService:
                 "cannot submit your own manual task"
             )
 
+        # ── 4b. Social Accounts: linked account (gate + audit) ───
+        # ① When the contract requires a linked account for the
+        #    task's platform, THIS submission refuses without one —
+        #    defense in depth behind the start gate (step 4b of
+        #    TaskStartGate).  Only the caller's OWN active link
+        #    satisfies it: a link belonging to another user can
+        #    never be reached (the lookup is user_id-scoped).
+        # ② Whatever the requirement, the caller's linked account for
+        #    the platform (when one exists) is recorded on the claim
+        #    as audit linkage — never identity, never authorization,
+        #    never money.
+        social_account_id = None
+        provider = contract.get("provider")
+        if is_social_provider(provider):
+            account = SocialAccountService.get(user_id, provider)
+            if (
+                contract.get(REQUIRE_LINKED_KEY) is True
+                and account is None
+            ):
+                raise ManualProofError(
+                    linked_account_required_error(provider)
+                )
+            if account is not None:
+                social_account_id = account.id
+
         # ── 5. Persist the claim (store decides races) ───────────
         # At most ONE open pending claim per (user, task); same key →
         # same record; database UNIQUE + BEGIN IMMEDIATE decide wins.
         record, created = TaskSubmissionStore.create_approval_claim(
-            user_id, task_id, key, proof_ref=proof
+            user_id, task_id, key, proof_ref=proof,
+            social_account_id=social_account_id,
         )
         state = _state_from_approval(record.approval_status)
         logger.info(

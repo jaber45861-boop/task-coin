@@ -148,6 +148,32 @@ def env(monkeypatch, tmp_path):
     db.register_user(ADVERTISER, "adv", "Advertiser")
     db.register_user(OTHER_USER, "other", "Other")
     db.register_user(WORKER, "worker", "Worker")
+
+    # Social Accounts (Phase 5): test 9 runs the full money cycle on
+    # an Instagram task — STARTING a task on the five linkable
+    # platforms now requires the worker to hold a linked account.
+    # Only that precondition is added here; every balance, fee,
+    # hold and payout assertion below is untouched.
+    from cryptography.fernet import Fernet
+
+    from social_accounts import (
+        SocialAccountService,
+        TOKEN_ENCRYPTION_KEY_ENV,
+    )
+
+    monkeypatch.setenv(
+        TOKEN_ENCRYPTION_KEY_ENV, Fernet.generate_key().decode()
+    )
+    SocialAccountService.link(
+        user_id=WORKER,
+        provider="instagram",
+        provider_user_id="pid-worker-instagram",
+        username="worker_ig",
+        scopes="test",
+        access_token="test-access",
+        refresh_token="test-refresh",
+        expires_in=3600,
+    )
     yield db_path
 
 

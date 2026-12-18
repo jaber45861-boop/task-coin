@@ -36,6 +36,11 @@ import logging
 from dataclasses import dataclass
 
 import db
+from manual_task import (  # Social Accounts: linked-account precondition
+    linked_account_required_error,
+    requires_linked_account,
+)
+from social_accounts import SocialAccountService
 from task_attempt import TaskAttemptPolicy
 from task_capacity import (
     claimed_capacity,
@@ -129,6 +134,24 @@ class TaskStartGate:
                 raise StartGateError(f"Task {task_id} is paused and cannot be started")
             if task.get("archived_at") is not None:
                 raise StartGateError(f"Task {task_id} is archived and cannot be started")
+
+            # 4b. Social Accounts: a task written with
+            #     require_linked_account refuses to START unless the
+            #     worker holds a linked account for the task's
+            #     platform (spec execution step 3).  Read-only check;
+            #     the SAME requirement is re-enforced at proof
+            #     submission (defense in depth), and only the caller's
+            #     OWN active link ever satisfies it.
+            required_provider = requires_linked_account(task)
+            if (
+                required_provider is not None
+                and SocialAccountService.get(
+                    user_id, required_provider
+                ) is None
+            ):
+                raise StartGateError(
+                    linked_account_required_error(required_provider)
+                )
 
             # 5. MT-TASK-28 — capacity gate.  The slot count and the
             #    state change happen inside THIS transaction (BEGIN

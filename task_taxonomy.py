@@ -72,6 +72,11 @@ PROVIDER_LINKEDIN = "linkedin"
 PROVIDER_REDDIT = "reddit"
 PROVIDER_LIKEE = "likee"
 PROVIDER_YOUTUBE = "youtube"
+# Social Accounts phase: the two remaining linkable platforms (the
+# stable ids match ``social_providers`` exactly — the same string is
+# used by task_data.provider and social_accounts.provider).
+PROVIDER_TWITTER = "twitter"
+PROVIDER_FACEBOOK = "facebook"
 PROVIDER_WEBSITE = "website"
 PROVIDER_GOOGLE_PLAY = "google_play"
 PROVIDER_APP_STORE = "app_store"
@@ -87,6 +92,8 @@ GENERIC_PROVIDERS = (
     PROVIDER_REDDIT,
     PROVIDER_LIKEE,
     PROVIDER_YOUTUBE,
+    PROVIDER_TWITTER,
+    PROVIDER_FACEBOOK,
     PROVIDER_WEBSITE,
     PROVIDER_GOOGLE_PLAY,
     PROVIDER_APP_STORE,
@@ -105,6 +112,8 @@ PROVIDER_LABELS = {
     PROVIDER_REDDIT: "Reddit",
     PROVIDER_LIKEE: "Likee",
     PROVIDER_YOUTUBE: "YouTube",
+    PROVIDER_TWITTER: "X (Twitter)",
+    PROVIDER_FACEBOOK: "Facebook",
     PROVIDER_WEBSITE: "🌐 موقع ويب",
     PROVIDER_GOOGLE_PLAY: "Google Play",
     PROVIDER_APP_STORE: "App Store",
@@ -122,6 +131,8 @@ FAMILY_PROVIDERS = {
         PROVIDER_REDDIT,
         PROVIDER_LIKEE,
         PROVIDER_YOUTUBE,
+        PROVIDER_TWITTER,
+        PROVIDER_FACEBOOK,
     ),
     FAMILY_WEBSITE: (PROVIDER_WEBSITE,),
     FAMILY_APP: (PROVIDER_GOOGLE_PLAY, PROVIDER_APP_STORE),
@@ -170,6 +181,8 @@ ACTIONS_BY_PROVIDER = {
         ACTION_WATCH, ACTION_LIKE, ACTION_COMMENT, ACTION_VISIT,
         ACTION_SUBMIT_PROOF,
     ),
+    PROVIDER_TWITTER: _SOCIAL_ACTIONS,
+    PROVIDER_FACEBOOK: _SOCIAL_ACTIONS,
     PROVIDER_WEBSITE: _WEB_ACTIONS,
     PROVIDER_GOOGLE_PLAY: _APP_ACTIONS,
     PROVIDER_APP_STORE: _APP_ACTIONS,

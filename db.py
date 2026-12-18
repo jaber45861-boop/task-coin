@@ -999,6 +999,23 @@ def init_db(db_path: str | None = None) -> None:
             )
         except sqlite3.OperationalError:
             pass  # column already exists
+
+        # ── Social Accounts: the linked account a claim was opened
+        # with (Phase 5). ──────────────────────────────────────────
+        # Smallest additive change possible: INTEGER id of the
+        # social_accounts row the worker held when the claim was
+        # created (NULL when the task's platform had no linked
+        # account — legacy rows and non-social tasks included).
+        # Read/written ONLY through TaskSubmissionStore; never used
+        # for identity, authorization or money — those all stay with
+        # the verified initData user and the existing services.
+        try:
+            conn.execute(
+                "ALTER TABLE task_submissions "
+                "ADD COLUMN social_account_id INTEGER"
+            )
+        except sqlite3.OperationalError:
+            pass  # column already exists
         # Buyer view: pending claims of one task, oldest first.
         conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_task_submissions_pending_approval

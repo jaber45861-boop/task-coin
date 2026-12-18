@@ -52,11 +52,35 @@ VALID = {
 
 
 @pytest.fixture
-def env(tmp_path):
+def env(monkeypatch, tmp_path):
     db_path = str(tmp_path / "task_request_store_test.db")
     db.DB_PATH = db_path
     db.init_db(db_path)
     db.register_user(OWNER, "owner", "Owner")
+
+    # Social Accounts (Phase 5): the approved-task lifecycle test
+    # starts an Instagram task — starting one now requires the
+    # owner's linked account.  Nothing else in the flow changes.
+    from cryptography.fernet import Fernet
+
+    from social_accounts import (
+        SocialAccountService,
+        TOKEN_ENCRYPTION_KEY_ENV,
+    )
+
+    monkeypatch.setenv(
+        TOKEN_ENCRYPTION_KEY_ENV, Fernet.generate_key().decode()
+    )
+    SocialAccountService.link(
+        user_id=OWNER,
+        provider="instagram",
+        provider_user_id="pid-owner-instagram",
+        username="owner_ig",
+        scopes="test",
+        access_token="test-access",
+        refresh_token="test-refresh",
+        expires_in=3600,
+    )
     yield db_path
 
 
