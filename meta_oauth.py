@@ -92,6 +92,97 @@ IG_PROFESSIONAL_REQUIRED = "instagram_professional_required"
 # Meta refresh, and its absence must never retire the link.
 REFRESH_INPUT_IS_ACCESS_TOKEN = True
 
+# ── Refresh failure classification ─────────────────────────────────────
+# Documented Meta Graph API rate-limit error codes (rate-limiting
+# reference + error-handling guide): 4 = app-level limit, 17 =
+# user-level limit, 32 = Pages API limit, 613 = custom limit — the
+# guide calls 4/17 "temporary issue due to throttling: wait and
+# retry".  Meta documents NO fixed HTTP status for them (they
+# commonly arrive on 400), so they are transient by CODE, never by
+# status alone.
+RATE_LIMIT_ERROR_CODES = frozenset({4, 17, 32, 613})
+# Code 190 ("Error validating access token", OAuthException): the
+# token itself is invalid/expired/revoked — the ONE confirmed
+# definitive outcome (→ None → the token layer's retire policy).
+DEFINITIVE_TOKEN_ERROR_CODES = frozenset({190})
+
+
+def _error_object(body) -> dict | None:
+    """The nested Meta ``error`` dict, or None (never raises).
+
+    Transport-level failures use a TOP-LEVEL string error
+    (``{"error": "network"}``) — that is not a Meta error object.
+    """
+    if isinstance(body, dict):
+        error = body.get("error")
+        if isinstance(error, dict):
+            return error
+    return None
+
+
+def _error_int(error: dict, key: str) -> int | None:
+    """Integer error field (code/error_subcode), defensively parsed."""
+    value = error.get(key)
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def classify_refresh_failure(status: int, body) -> tuple[bool, str]:
+    """Classify a non-200 ``fb_exchange_token`` response.
+
+    Returns ``(definitive, reason)``:
+
+    - ``definitive=True`` → Meta DEFINITIVELY refuses the token
+      (documented invalid/expired/revoked token error) → caller
+      returns ``None`` → the token layer retires the link under the
+      existing policy.
+    - ``definitive=False`` → transient or UNCLASSIFIED → caller
+      RAISES → the token layer keeps the link and its encrypted
+      tokens (its ``except`` path never unlinks).
+
+    The HTTP status alone is NEVER sufficient: rate limits and dead
+    tokens share statuses 400/401/403.  Decision order:
+
+      1. ``error.is_transient=true`` → transient (documented flag)
+      2. rate-limit codes {4, 17, 32, 613} → transient
+      3. transport/service: status 0 (network), 429, 5xx → transient
+      4. code 190 → definitive (dead token)
+      5. anything else (unknown codes, missing/odd bodies) → SAFE
+         transient default: an unclear case never deletes a link
+
+    ``reason`` carries only status/code/subcode/type facts — never
+    token material, credentials or the raw response body.
+    """
+    error = _error_object(body)
+    code = _error_int(error, "code") if error else None
+    subcode = _error_int(error, "error_subcode") if error else None
+    error_type = error.get("type") if error else None
+    if not isinstance(error_type, str) or not error_type:
+        error_type = None
+
+    parts = [f"http {status}"]
+    if code is not None:
+        parts.append(f"error code {code}")
+    if subcode is not None:
+        parts.append(f"error subcode {subcode}")
+    if error_type:
+        parts.append(error_type)
+    reason = ", ".join(parts)
+
+    if error is not None and error.get("is_transient") is True:
+        return False, reason + " [is_transient]"
+    if code in RATE_LIMIT_ERROR_CODES:
+        return False, reason + " [rate limit]"
+    if status == 0 or status == 429 or status >= 500:
+        return False, reason + " [transport/service]"
+    if code in DEFINITIVE_TOKEN_ERROR_CODES:
+        return True, reason + " [invalid token]"
+    return False, reason + " [unclassified: kept safe]"
+
 
 # ── Errors (never carry token material) ────────────────────────────────
 class MetaOAuthError(Exception):
@@ -210,12 +301,14 @@ def refresh_access_token(
 
     Outcome mapping (so transient trouble never retires a link):
     - 200 + access token → ``(access, None, expires_in)``
-    - 400/401/403 → ``None``: Meta DEFINITIVELY refuses the token
-      (invalid/expired/revoked) — the token layer retires the link
-      under the existing policy
-    - anything else (network → status 0, 5xx, 429, malformed 200)
-      → RAISES: a transient failure the token layer keeps the link
-      for (its ``except`` path never unlinks)
+    - CONFIRMED dead token (documented error code 190) → ``None``:
+      the token layer retires the link under the existing policy
+    - rate limits (4/17/32/613), ``is_transient=true``, network
+      (status 0), 429, 5xx, and any UNCLASSIFIED error → RAISES:
+      a transient failure the token layer keeps the link for (its
+      ``except`` path never unlinks).  The classification inspects
+      ``error.code``/``error_subcode``/``is_transient`` in the
+      response body — never the HTTP status alone.
     """
     if not refresh_token:
         return None
@@ -241,12 +334,20 @@ def refresh_access_token(
         except (TypeError, ValueError):
             expires_in = None
         return (access_token, None, expires_in)
-    if status in (400, 401, 403):
-        # Definitive refusal: the token itself is dead.
+
+    # Non-200: classify from the Meta error BODY + status together
+    # (status alone can't tell a rate limit from a dead token).
+    definitive, reason = classify_refresh_failure(status, body)
+    if definitive:
+        # Meta confirmed the TOKEN itself is dead → None → the
+        # token layer retires the link (existing policy).
+        logger.info("Meta refresh refused (definitive): %s", reason)
         return None
-    # Network failure (status 0), rate limit, service outage or any
-    # other unexpected status: transient — raise, never retire.
-    raise MetaAPIError(f"Meta token exchange failed (http {status})")
+    # Transient or unclassified: log the classified reason (status/
+    # code/subcode/type facts only — never token material) and RAISE
+    # so the token layer keeps the link for a later retry.
+    logger.warning("Meta refresh transient (link kept): %s", reason)
+    raise MetaAPIError(f"Meta token exchange failed ({reason})")
 
 
 # ── Authenticated identity lookup ──────────────────────────────────────

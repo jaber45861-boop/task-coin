@@ -1123,3 +1123,194 @@ class TestMetaRefreshLifecycle:
         assert social_tokens.ensure_valid_tokens(111, "twitter") is None
         account = SocialAccountService.get(111, "twitter")
         assert account is None or account.status == "revoked"
+
+
+# ══════════════════════════════════════════════════════════════════
+# 5. Meta refresh ERROR CLASSIFICATION — rate limits / transient
+#    flags / unknown errors must NEVER retire the link; only a
+#    definitively dead token may.  Full ensure_valid_tokens path
+#    (real meta_oauth adapter, mocked HTTP transport only — this is
+#    NOT a live OAuth test against Meta).
+# ══════════════════════════════════════════════════════════════════
+
+class TestMetaErrorClassification:
+    """Classification of non-200 fb_exchange_token responses.
+
+    The HTTP status alone is never enough: Meta delivers rate
+    limits (codes 4/17/32/613 — Meta's own error-handling guide
+    calls 4/17 "temporary issue due to throttling, wait and retry")
+    and token errors (code 190) on the SAME statuses 400/401/403.
+    """
+
+    # ── helpers (shared with TestMetaRefreshLifecycle) ────────────
+    _link = staticmethod(TestMetaRefreshLifecycle._link_expired_meta)
+    _row = staticmethod(TestMetaRefreshLifecycle._row)
+
+    @staticmethod
+    def _assert_link_intact(user_id: int, provider: str) -> None:
+        """Link kept + encrypted tokens still decrypt to the SAME
+        stored value (nothing wiped, nothing rewritten)."""
+        account = SocialAccountService.get(user_id, provider)
+        assert account is not None, "transient error must keep the link"
+        assert account.status == "linked"
+        row = TestMetaErrorClassification._row(user_id, provider)
+        cipher = Fernet(os.environ[TOKEN_ENCRYPTION_KEY_ENV])
+        assert (
+            cipher.decrypt(row["access_token_encrypted"])
+            == b"short-lived-token"
+        )
+        assert row["refresh_token_encrypted"] is None
+
+    @staticmethod
+    def _mock_status(monkeypatch, status: int, body: dict) -> None:
+        monkeypatch.setattr(
+            meta_oauth, "_http_get_json",
+            lambda url, headers=None: (status, body),
+        )
+
+    # ── 1. Rate limiting → transient, link KEPT ───────────────────
+    @pytest.mark.parametrize(
+        "code, subcode",
+        [(4, None), (17, None), (32, None), (613, None), (613, 1996)],
+        ids=["app-4", "user-17", "pages-32", "custom-613",
+             "custom-613-sub-1996"],
+    )
+    @pytest.mark.parametrize("provider", ["facebook", "instagram"])
+    def test_meta_rate_limit_never_retires_link(
+        self, env, monkeypatch, provider, code, subcode
+    ):
+        """HTTP 400 + rate-limit error code → keep the link.
+
+        (These codes document as throttling — Meta's rate-limiting
+        reference: 4 app-level, 17 user-level, 32 Pages API,
+        613 custom — and commonly arrive on HTTP 400, which the old
+        status-only check treated as a dead token.)"""
+        self._link(111, provider)
+        error = {
+            "message": "Application request limit reached",
+            "type": "OAuthException",
+            "code": code,
+        }
+        if subcode is not None:
+            error["error_subcode"] = subcode
+        self._mock_status(monkeypatch, 400, {"error": error})
+
+        assert social_tokens.ensure_valid_tokens(111, provider) is None
+        self._assert_link_intact(111, provider)
+
+    # ── 2. is_transient=true → transient, link KEPT ───────────────
+    @pytest.mark.parametrize(
+        "status", [400, 401, 403], ids=["400", "401", "403"]
+    )
+    def test_meta_is_transient_flag_never_retires_link(
+        self, env, monkeypatch, status
+    ):
+        """Meta's documented is_transient flag wins over the HTTP
+        status: any error carrying it keeps the link."""
+        self._link(111, "facebook")
+        self._mock_status(
+            monkeypatch, status,
+            {"error": {
+                "message": "temporary upstream problem",
+                "type": "OAuthException",
+                "code": 99,
+                "is_transient": True,
+            }},
+        )
+        assert social_tokens.ensure_valid_tokens(111, "facebook") is None
+        self._assert_link_intact(111, "facebook")
+
+    # ── 3. Unknown/unclear 4xx → SAFE transient default, KEPT ─────
+    @pytest.mark.parametrize(
+        ("status", "body"),
+        [
+            (400, {"error": {"message": "Invalid parameter",
+                             "type": "OAuthException", "code": 100}}),
+            (401, {}),
+            (403, {"error": {"message": "Forbidden",
+                             "type": "OAuthException", "code": 200}}),
+        ],
+        ids=["400-code-100", "401-empty", "403-code-200"],
+    )
+    def test_meta_unknown_client_error_keeps_link(
+        self, env, monkeypatch, status, body
+    ):
+        """Not every 400/401/403 is a dead token: without a
+        CONFIRMED token error the safe classification is transient —
+        the link survives."""
+        self._link(111, "facebook")
+        self._mock_status(monkeypatch, status, body)
+        assert social_tokens.ensure_valid_tokens(111, "facebook") is None
+        self._assert_link_intact(111, "facebook")
+
+    # ── 4. The classified reason is logged, secrets are not ───────
+    def test_meta_transient_reason_logged_without_secrets(
+        self, env, monkeypatch, caplog
+    ):
+        """The transient classification logs status/code/subcode
+        facts only — never the token (or the raw body)."""
+        self._link(111, "facebook")
+        self._mock_status(
+            monkeypatch, 400,
+            {"error": {
+                "message": "Application request limit reached",
+                "type": "OAuthException", "code": 4,
+                "error_subcode": 1996,
+            }},
+        )
+        with caplog.at_level("WARNING", logger="meta_oauth"):
+            assert social_tokens.ensure_valid_tokens(
+                111, "facebook"
+            ) is None
+        self._assert_link_intact(111, "facebook")
+        assert "http 400" in caplog.text
+        assert "error code 4" in caplog.text
+        assert "error subcode 1996" in caplog.text
+        assert "short-lived-token" not in caplog.text
+        assert "client_secret" not in caplog.text
+        assert "META_APP_SECRET" not in caplog.text
+
+    # ── 5. Confirmed dead token → STILL retires (policy) ──────────
+    @pytest.mark.parametrize("provider", ["facebook", "instagram"])
+    def test_meta_code_190_still_retires_link(
+        self, env, monkeypatch, provider
+    ):
+        """The ONLY definitive outcome: Meta's documented invalid-
+        access-token error (code 190, OAuthException) → None → the
+        existing retire policy (revoked + tokens wiped)."""
+        self._link(111, provider)
+        self._mock_status(
+            monkeypatch, 400,
+            {"error": {
+                "message": "Error validating access token: the "
+                           "session has been invalidated",
+                "type": "OAuthException", "code": 190,
+                "error_subcode": 463,
+            }},
+        )
+        assert social_tokens.ensure_valid_tokens(111, provider) is None
+        row = self._row(111, provider)
+        assert row["status"] == "revoked"
+        assert row["access_token_encrypted"] is None
+        assert row["refresh_token_encrypted"] is None
+
+    # ── 6. Transport statuses keep the link (regression pin) ──────
+    @pytest.mark.parametrize(
+        "status, body",
+        [
+            (0, {"error": "network", "reason": "connection refused"}),
+            (429, {}),
+            (500, {}),
+            (502, {}),
+            (503, {}),
+        ],
+        ids=["network", "429", "500", "502", "503"],
+    )
+    def test_meta_transport_failures_keep_link(
+        self, env, monkeypatch, status, body
+    ):
+        """Network → status 0, HTTP 429 and 5xx: link kept."""
+        self._link(111, "facebook")
+        self._mock_status(monkeypatch, status, body)
+        assert social_tokens.ensure_valid_tokens(111, "facebook") is None
+        self._assert_link_intact(111, "facebook")
