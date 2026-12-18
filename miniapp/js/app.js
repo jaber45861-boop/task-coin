@@ -99,6 +99,11 @@ const App = (() => {
             pageEl = Tasks.render();
         } else if (page === 'review' && typeof Review !== 'undefined') {
             pageEl = Review.render();
+        } else if (page === 'social'
+                && typeof SocialAccountsPage !== 'undefined') {
+            // The «الحسابات الاجتماعية» page (five platform cards) —
+            // same dynamic-module routing pattern as Wallet/Profile.
+            pageEl = SocialAccountsPage.render();
         } else if (page === 'profile' && typeof Profile !== 'undefined') {
             pageEl = Profile.render();
         } else {

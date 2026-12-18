@@ -38,8 +38,11 @@ const Navigation = (() => {
         // while the Wallet page is open (approved design).
         // The Review page (MT-TASK-18) likewise opens from the Account
         // entry, so the Account tab stays active while it is open.
+        // The Social Accounts page opens from the Account page — the
+        // Account tab stays active while it is open (same pattern).
         const activeTab = page === 'wallet' ? 'home'
-            : page === 'review' ? 'profile' : page;
+            : page === 'review' ? 'profile'
+            : page === 'social' ? 'profile' : page;
 
         // Update active state
         const navItems = document.querySelectorAll('.nav-item');

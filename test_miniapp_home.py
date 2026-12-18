@@ -718,12 +718,14 @@ class TestHomeDarkPremiumTheme:
 
         Tasks & Account were unified with the Home theme by the
         UNIFY TASKS & ACCOUNT UI micro-task; no other selector may
-        use the dark background.
+        use the dark background.  The Social Accounts page
+        (Phase 4) joins the same family with the exact shared
+        background — same precedent as ``.page-wallet``.
         """
         css = _css()
         theme = self._home_theme()
         allowed = (".page-home", ".page-tasks", ".page-profile",
-                   ".page-wallet", ":root")
+                   ".page-wallet", ".page-social", ":root")
         for rule in re.findall(r"([^{}]+)\{[^}]*--home-bg[^}]*\}", theme):
             assert any(a in rule for a in allowed), \
                 f"Unexpected selector using --home-bg: {rule!r}"

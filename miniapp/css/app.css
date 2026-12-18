@@ -2587,3 +2587,299 @@ textarea:focus-visible {
     outline: 2px solid var(--gold-color);
     outline-offset: 2px;
 }
+
+/* ══════════════════════════════════════════════════════════════
+   Social Accounts page (Social Accounts — Phase 4)
+   Same Dark Premium system as Home/Wallet: shared dark background,
+   gold Border cards, gold accents.  Layout follows the reference
+   design (badge + logo + title + description + action) in RTL.
+   ══════════════════════════════════════════════════════════════ */
+.page-social {
+    background-color: var(--home-bg);
+    color: var(--home-text);
+}
+
+/* Header mirrors the Wallet header: back ‹ on the LEFT, title
+   centered — forced direction:ltr so the RTL page keeps the same
+   chrome as every other child page. */
+.social-header {
+    direction: ltr;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 48px;
+    margin-bottom: 14px;
+}
+
+.social-back {
+    width: 44px;
+    height: 44px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: 1px solid var(--border-color);
+    border-radius: 12px;
+    background-color: var(--home-card-inner-bg);
+    color: var(--gold-color);
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+}
+
+.social-back svg {
+    width: 26px;
+    height: 26px;
+}
+
+.social-back:active {
+    background-color: rgba(245, 196, 81, 0.15);
+    transform: scale(0.94);
+}
+
+.social-back:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 2px;
+}
+
+.social-title {
+    flex: 1;
+    margin: 0;
+    text-align: center;
+    font-size: 24px;
+    font-weight: 700;
+    color: var(--gold-color);
+    letter-spacing: 0.2px;
+    text-shadow: 0 0 14px rgba(245, 196, 81, 0.18);
+}
+
+.social-header-spacer {
+    width: 44px;
+    flex-shrink: 0;
+}
+
+.social-content {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+.social-intro {
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.7;
+    color: var(--home-text-secondary);
+}
+
+/* ── Cards ─────────────────────────────────────────────────────── */
+.social-list {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    min-width: 0;
+}
+
+.social-card {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 16px 14px 14px;
+    background-color: var(--home-card-bg);
+    border: 1px solid var(--border-color);
+    border-radius: 16px;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
+    overflow: hidden;
+}
+
+/* Corner badge — «ضروري» on every platform card (reference design). */
+.social-card-badge {
+    position: absolute;
+    top: 0;
+    inset-inline-start: 0;
+    padding: 4px 14px;
+    border-radius: 0 0 12px 0;
+    background: linear-gradient(180deg, #EF4444 0%, #DC2626 100%);
+    color: #fff;
+    font-size: 12px;
+    font-weight: 700;
+}
+
+.social-card-logo {
+    align-self: flex-end;
+    width: 46px;
+    height: 46px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: 1px solid var(--border-color);
+    border-radius: 12px;
+    background-color: var(--home-card-inner-bg);
+    color: var(--gold-color);
+}
+
+.social-card-logo svg {
+    width: 28px;
+    height: 28px;
+}
+
+.social-card-body {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+}
+
+.social-card-title {
+    font-size: 19px;
+    font-weight: 800;
+    color: var(--home-text);
+}
+
+.social-card-desc {
+    font-size: 12.5px;
+    line-height: 1.65;
+    color: var(--home-text-secondary);
+}
+
+.social-card-state {
+    align-self: flex-start;
+    padding: 3px 10px;
+    border: 1px solid var(--border-color);
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--home-text-secondary);
+    background-color: var(--home-card-inner-bg);
+}
+
+.social-card-state.is-linked {
+    color: var(--success-color);
+    border-color: rgba(34, 197, 94, 0.45);
+    background-color: rgba(34, 197, 94, 0.10);
+}
+
+.social-card-name {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--home-text);
+    direction: rtl;
+}
+
+.social-card-error {
+    font-size: 13px;
+    line-height: 1.6;
+    color: #F87171;
+}
+
+.social-card-error[hidden],
+.social-card-name[hidden],
+.social-card-cta[hidden],
+.social-card-unlink[hidden] {
+    display: none;
+}
+
+.social-card-actions {
+    display: flex;
+    gap: 10px;
+}
+
+.social-card-cta,
+.social-card-unlink {
+    flex: 1;
+    min-height: 44px;
+    border-radius: 12px;
+    font-size: 15px;
+    font-weight: 800;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+    transition: transform 0.1s, filter 0.2s;
+}
+
+.social-card-cta {
+    border: 1px solid var(--border-color);
+    background: linear-gradient(180deg, #F5C451 0%, #C9A227 100%);
+    color: #1A130A;
+    box-shadow: 0 0 12px rgba(245, 196, 81, 0.30);
+}
+
+.social-card-unlink {
+    border: 1px solid rgba(239, 68, 68, 0.55);
+    background-color: rgba(239, 68, 68, 0.12);
+    color: #F87171;
+}
+
+.social-card-cta:active,
+.social-card-unlink:active {
+    transform: scale(0.97);
+    filter: brightness(1.08);
+}
+
+.social-card-cta:focus-visible,
+.social-card-unlink:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 2px;
+}
+
+.social-card-cta:disabled,
+.social-card-unlink:disabled {
+    opacity: 0.6;
+    cursor: default;
+}
+
+/* Small phones: keep the single-column reference layout down to
+   320px — no fixed widths anywhere above the floor. */
+@media (max-width: 360px) {
+    .social-card-title {
+        font-size: 17px;
+    }
+
+    .social-card-actions {
+        flex-direction: column;
+    }
+}
+
+/* ── Account page entry → Social Accounts (profile.js) ─────────── */
+.profile-social-entry {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 12px 14px;
+    border: 1px solid var(--border-color);
+    border-radius: 10px;
+    background-color: var(--home-card-inner-bg);
+    color: var(--home-text);
+    cursor: pointer;
+    text-align: start;
+    -webkit-tap-highlight-color: transparent;
+    transition: transform 0.1s, filter 0.2s;
+}
+
+.profile-social-entry:active {
+    transform: scale(0.98);
+    filter: brightness(1.08);
+}
+
+.profile-social-entry:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 2px;
+}
+
+.profile-social-entry-icon {
+    font-size: 18px;
+    line-height: 1;
+}
+
+.profile-social-entry-label {
+    font-size: 15px;
+    font-weight: 700;
+    color: var(--gold-color);
+}
+
+.profile-social-entry-hint {
+    margin-inline-start: auto;
+    font-size: 11px;
+    color: var(--home-text-secondary);
+    direction: ltr;
+    unicode-bidi: isolate;
+}

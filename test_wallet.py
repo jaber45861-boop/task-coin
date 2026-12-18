@@ -741,6 +741,18 @@ class TestScopePolicy(WalletTestBase):
         gold accents with the client's own button colour — and now only
         syncs the light/dark flag plus the client chrome colour
         (presentation only, no wallet behaviour).
+        The Social Accounts feature (five-platform linking page) adds:
+        ``miniapp/js/social-accounts.js`` (new — the «الحسابات
+        الاجتماعية» page renderer: five cards, real connect/unlink
+        calls to the existing social_bp endpoints, no wallet
+        behaviour), plus its ``.social-*`` / ``.page-social`` styles in
+        ``miniapp/css/app.css``, the script tag in
+        ``miniapp/index.html``, the dynamic-page route in
+        ``miniapp/js/app.js`` (same pattern as Wallet/Profile), the
+        child-page tab mapping in ``miniapp/js/navigation.js`` (the
+        Account tab stays active while the page is open — the same
+        documented pattern as wallet/review), and the Account-page
+        entry button in ``miniapp/js/profile.js``.
         Every other Mini App file must stay byte-identical.
         """
         repo_root = os.path.dirname(os.path.abspath(__file__))
@@ -768,6 +780,8 @@ class TestScopePolicy(WalletTestBase):
             "miniapp/js/wallet-data.js",  # real balance from GET /api/me (approved fix)
             "miniapp/js/wallet.js",     # «رصيدك الحالي» card fills on balance arrival
             "miniapp/js/telegram.js",   # brand theme: keep the fixed palette
+            "miniapp/js/social-accounts.js",  # Social Accounts page (Phase 4, new)
+            "miniapp/js/navigation.js",  # child-page tab mapping (social → profile)
         }
         changed = {
             # porcelain line: 2 status chars + 1 space + path — parse

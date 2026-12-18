@@ -99,6 +99,19 @@ const Profile = (() => {
                         <span class="profile-field-value" data-testid="profile-id">—</span>
                     </div>
                 </section>
+                <section class="profile-section"
+                         data-testid="profile-social-section">
+                    <button type="button" class="profile-social-entry"
+                            data-goto="social"
+                            data-testid="profile-social-entry">
+                        <span class="profile-social-entry-icon"
+                              aria-hidden="true">🔗</span>
+                        <span class="profile-social-entry-label"
+                              >الحسابات الاجتماعية</span>
+                        <span class="profile-social-entry-hint"
+                              >X · TikTok · Instagram · YouTube · Facebook</span>
+                    </button>
+                </section>
                 <button type="button" class="review-entry" data-goto="review" data-testid="review-entry" hidden>مراجعة الإثباتات</button>
             </div>
         `;
