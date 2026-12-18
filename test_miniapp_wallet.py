@@ -30,9 +30,37 @@ Coverage map (spec §TESTS):
   19. RTL layout remains intact
   20. No horizontal overflow at mobile widths (structural checks)
   21. Existing theme remains consistent
-  22. No hard-coded fake financial history presented as real data
-  23. No wallet/ledger mutation code was added
-  24. No withdrawal/deposit business logic was added
+ 22. No hard-coded fake financial history presented as real data
+ 23. No wallet/ledger mutation code was added
+ 24. No withdrawal/deposit business logic was added
+ 25. Account page renders the two wallet shortcut buttons
+     (الإيداع / السحب) under the account card
+ 26. A shortcut click opens the Wallet via Navigation.navigateTo
+     ('wallet') FIRST, then runs the matching action through the
+     shared Wallet.openAction('deposit' | 'withdraw') dispatch
+ 27. The withdrawal work rules (10 EGP minimum, no pending request)
+     stay owned by withdrawal.js / withdrawal_rules.py — the
+     shortcuts add no rule, no fetch and no amount parsing
+ 28. The new section keeps the black & gold identity, so the
+     existing theme suites keep passing untouched
+
+Scope-guard justification (TestUiOnlyScope, points 23–24):
+The Account-page shortcut addition is presentation + navigation
+ONLY.  ``profile.js`` gains two semantic <button> elements and a
+click handler that (1) calls ``Navigation.navigateTo('wallet')``
+and (2) delegates to the NEW ``Wallet.openAction()`` — which is
+the very same ``WithdrawalUI.open()`` / ``DepositUI.open()``
+dispatch the Wallet page's own buttons already used, now
+extracted instead of duplicated.  No new ``fetch(``, no float
+parsing, no fee/minimum/pending logic is introduced anywhere in
+``miniapp/``: the 10 EGP minimum and the pending-request block
+remain in ``withdrawal.js`` (error codes) and
+``withdrawal_rules.py`` / the backend (enforcement), exactly as
+before.  That is why the mutation-token guard over every
+``miniapp/js/*.js`` file and the business-logic guard over
+``wallet.js`` / ``wallet-data.js`` / ``home.js`` still pass
+unchanged — the addition justifies itself by adding zero
+financial surface.
 
 Run:
     python -m pytest test_miniapp_wallet.py -v
@@ -59,6 +87,12 @@ def _home_js() -> str:
 
 def _wallet_js() -> str:
     return _read("miniapp/js/wallet.js")
+
+def _profile_js() -> str:
+    return _read("miniapp/js/profile.js")
+
+def _withdrawal_js() -> str:
+    return _read("miniapp/js/withdrawal.js")
 
 
 def _wallet_data_js() -> str:
@@ -538,6 +572,151 @@ class TestUiOnlyScope:
             "Use the same haptic call as the rest of the app"
         # nothing else happens on click besides navigation/haptic
         assert "fetch(" not in content
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 25–28. Account page wallet shortcuts (الإيداع / السحب)
+# ══════════════════════════════════════════════════════════════════════
+
+class TestProfileWalletShortcuts:
+    """«حسابي» shortcuts under the account card — UI-only.
+
+    The two buttons open the Wallet page through the existing
+    router and then run the matching action through the ONE shared
+    ``Wallet.openAction()`` dispatch (wallet.js), so no panel-
+    opening logic — and no withdrawal rule — is ever duplicated.
+    """
+
+    def test_profile_renders_deposit_and_withdraw_buttons(self):
+        """(25) Both buttons exist, as semantic buttons, in a new
+        section placed AFTER the account card (profile-account)."""
+        content = _profile_js()
+        account_idx = content.find('data-testid="profile-account"')
+        section_idx = content.find('data-testid="profile-actions"')
+        assert account_idx >= 0, "profile-account section missing"
+        assert section_idx > account_idx, \
+            "The shortcuts section must sit AFTER profile-account"
+        for tid, label, arrow in (
+            ("profile-deposit-button", "الإيداع", "⬇"),
+            ("profile-withdraw-button", "السحب", "⬆"),
+        ):
+            idx = content.find(f'data-testid="{tid}"')
+            assert idx >= 0, f"{tid} missing from profile.js"
+            preceding = content[max(0, idx - 200):idx]
+            assert "<button" in preceding, f"{tid} must be a <button>"
+            assert 'type="button"' in preceding, \
+                f"{tid} must be type='button' (no implicit submit)"
+            zone = content[idx:idx + 400]
+            assert label in zone, f"{tid} must carry the {label} label"
+            assert arrow in zone, f"{tid} must carry the {arrow} arrow"
+        # same pattern as the Wallet actions: a caption under each
+        assert "شحن رصيدك" in content, "Deposit caption missing"
+        assert "تحويل إلى محفظتك" in content, "Withdraw caption missing"
+
+    def test_profile_shortcuts_navigate_then_run_the_right_action(self):
+        """(26) Click ⇒ Navigation.navigateTo('wallet') FIRST, then
+        Wallet.openAction with the action matching that button."""
+        content = _profile_js()
+        nav = "Navigation.navigateTo('wallet')"
+        assert nav in content, \
+            "Shortcuts must open the Wallet via the existing router"
+        # order is part of the contract: navigate, THEN act
+        nav_idx = content.index(nav)
+        assert nav_idx < content.index("Wallet.openAction('deposit')"), \
+            "The Wallet page must open before the deposit action"
+        assert nav_idx < content.index("Wallet.openAction('withdraw')"), \
+            "The Wallet page must open before the withdraw action"
+        # each testid is wired to ITS OWN action (no swapped pair)
+        dep = content.find("'profile-deposit-button'")
+        wdr = content.find("'profile-withdraw-button'")
+        assert 0 <= dep < wdr, "Both shortcuts must be wired, in order"
+        dep_zone = content[dep:wdr]
+        assert nav in dep_zone, \
+            "profile-deposit-button must navigate to the Wallet"
+        assert "Wallet.openAction('deposit')" in dep_zone, \
+            "profile-deposit-button must dispatch the deposit action"
+        assert "Wallet.openAction('withdraw')" not in dep_zone, \
+            "profile-deposit-button must NOT dispatch the withdraw action"
+        wdr_zone = content[wdr:wdr + 400]
+        assert nav in wdr_zone, \
+            "profile-withdraw-button must navigate to the Wallet"
+        assert "Wallet.openAction('withdraw')" in wdr_zone, \
+            "profile-withdraw-button must dispatch the withdraw action"
+        assert "Wallet.openAction('deposit')" not in wdr_zone, \
+            "profile-withdraw-button must NOT dispatch the deposit action"
+
+    def test_wallet_open_action_is_the_single_shared_dispatch(self):
+        """(26) wallet.js exports openAction() and its OWN buttons
+        reuse it — the logic exists once, not twice."""
+        wallet = _wallet_js()
+        assert "function openAction(action)" in wallet, \
+            "wallet.js must define the shared openAction() entry point"
+        assert "return { render, openAction }" in wallet, \
+            "openAction must be exported for profile.js"
+        assert "openAction(btn.dataset.action)" in wallet, \
+            "The Wallet page's own buttons must reuse openAction too"
+        # openAction dispatches to the modules that own each flow
+        assert "WithdrawalUI.open()" in wallet, \
+            "openAction must open the withdrawal form (withdrawal.js)"
+        assert "DepositUI.open()" in wallet, \
+            "openAction must open the deposit panel (deposit.js)"
+        # profile.js only CALLS it — it never re-implements the
+        # panel-opening dispatch itself
+        profile = _profile_js()
+        assert "WithdrawalUI" not in profile, \
+            "profile.js must not reach into withdrawal.js directly"
+        assert "DepositUI" not in profile, \
+            "profile.js must not reach into deposit.js directly"
+
+    def test_withdraw_rules_stay_with_their_owners(self):
+        """(27) 10 EGP minimum + pending-request block remain in
+        withdrawal.js / withdrawal_rules.py — the shortcut adds no
+        rule of its own (UI-only scope, see module docstring)."""
+        withdrawal = _withdrawal_js()
+        # the SAME client-side surface the shortcut reuses unchanged
+        assert "below_minimum" in withdrawal, \
+            "withdrawal.js must keep mapping the below_minimum rule"
+        assert "pending_exists" in withdrawal, \
+            "withdrawal.js must keep mapping the pending-request rule"
+        # the backend still owns the numeric minimum
+        rules = _read("withdrawal_rules.py")
+        assert 'MIN_WITHDRAW_EGP = Decimal("10")' in rules, \
+            "The 10 EGP minimum must stay in withdrawal_rules.py"
+        # neither shortcut file parses amounts or duplicates a rule
+        for path in ("miniapp/js/profile.js", "miniapp/js/wallet.js"):
+            content = _read(path)
+            for token in ("parseFloat", "toFixed", "Math.round",
+                          "below_minimum", "pending_exists",
+                          "MIN_WITHDRAW", "createWithdrawal",
+                          "createDeposit", "exchange_rate"):
+                assert token not in content, \
+                    f"Rule/logic token '{token}' found in {path}"
+
+    def test_profile_shortcuts_keep_black_and_gold_theme(self):
+        """(28) The new section follows the Account page's black &
+        gold identity — the existing theme suites stay green."""
+        css = _css()
+        start = css.find(".profile-actions")
+        assert start >= 0, "Account shortcuts styling missing"
+        end = css.find(".profile-action-caption", start)
+        assert end >= 0, "Account shortcuts style block truncated"
+        region = css[start:css.find("}", end) + 1]
+        # same fluid pattern as the Wallet action grid
+        assert "grid-template-columns: 1fr 1fr" in region, \
+            "Shortcuts must use the same fluid 2-column pattern"
+        # black & gold identity tokens (shared with the page)
+        for token in ("var(--border-color)", "var(--gold-color)",
+                      "var(--home-card-inner-bg)"):
+            assert token in region, \
+                f"Black & gold token {token} missing from shortcuts"
+        # the Wallet page's own red/green actions stay untouched
+        # (test_miniapp_unify_theme pins the exact gradients)
+        withdraw = css[css.find(".wallet-action-withdraw"):]
+        assert "#EF4444" in withdraw[:400], \
+            "Wallet withdraw gradient must stay RED"
+        deposit = css[css.find(".wallet-action-deposit"):]
+        assert "#22C55E" in deposit[:400], \
+            "Wallet deposit gradient must stay GREEN"
 
 
 # ══════════════════════════════════════════════════════════════════════

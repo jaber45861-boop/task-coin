@@ -9,6 +9,15 @@
  *     completed / in-progress tasks) from GET /api/me — the
  *     read-only account summary the backend serves to the
  *     verified initData user
+ *   • two wallet shortcuts (الإيداع / السحب) under the account
+ *     card: pure navigation + delegation — they open the Wallet
+ *     page through the existing router and then run the matching
+ *     action through the shared Wallet.openAction() dispatch
+ *     (wallet.js).  No money logic, no fetch, no rule duplication
+ *     lives in this file; the withdrawal work rules (the backend's
+ *     minimum amount and the no-pending-request block) stay owned
+ *     by withdrawal.js and the backend, exactly as on the Wallet
+ *     page itself — see withdrawal_rules.py for the numbers.
  *
  * Nothing is invented: every figure ships as a neutral «—»
  * placeholder and is replaced only by a value the backend
@@ -63,6 +72,27 @@ const Profile = (() => {
                         <span class="profile-field-value" data-testid="profile-progress">—</span>
                     </div>
                 </section>
+                <section class="profile-section profile-actions"
+                         data-testid="profile-actions">
+                    <div class="profile-action-col">
+                        <button type="button"
+                                class="profile-action profile-action-deposit"
+                                data-testid="profile-deposit-button">
+                            <span class="btn-arrow" aria-hidden="true">⬇</span>
+                            <span class="profile-action-label">الإيداع</span>
+                        </button>
+                        <span class="profile-action-caption">شحن رصيدك</span>
+                    </div>
+                    <div class="profile-action-col">
+                        <button type="button"
+                                class="profile-action profile-action-withdraw"
+                                data-testid="profile-withdraw-button">
+                            <span class="btn-arrow" aria-hidden="true">⬆</span>
+                            <span class="profile-action-label">السحب</span>
+                        </button>
+                        <span class="profile-action-caption">تحويل إلى محفظتك</span>
+                    </div>
+                </section>
                 <section class="profile-section" data-testid="profile-details">
                     <div class="profile-field">
                         <span class="profile-field-label">المعرّف</span>
@@ -76,7 +106,58 @@ const Profile = (() => {
         _fillIdentity(page);
         _loadAccount(page);
 
+        // Wallet shortcuts under the account card: each opens the
+        // Wallet page through the existing router FIRST, then runs
+        // the matching action through the shared Wallet.openAction
+        // dispatch (wallet.js) — navigate, then act.
+        _wireWalletShortcut(page, 'profile-deposit-button', () => {
+            Navigation.navigateTo('wallet');
+            Wallet.openAction('deposit');
+        });
+        _wireWalletShortcut(page, 'profile-withdraw-button', () => {
+            Navigation.navigateTo('wallet');
+            Wallet.openAction('withdraw');
+        });
+
         return page;
+    }
+
+    /* ── Wallet shortcuts (الإيداع / السحب) ────────────────────── */
+
+    /** Existing project haptic helper pattern (same as wallet.js). */
+    function _haptic() {
+        if (window.Telegram?.WebApp?.HapticFeedback) {
+            window.Telegram.WebApp.HapticFeedback.impactOccurred('light');
+        }
+    }
+
+    /**
+     * Wire one Account-page wallet shortcut.  The listener body the
+     * caller provides is always the same two-step contract, in
+     * order — navigate FIRST, then act:
+     *
+     *   1. ``Navigation.navigateTo('wallet')`` — open the Wallet
+     *      page through the EXISTING router (the same entry the
+     *      Home wallet icon uses; still only one router);
+     *   2. ``Wallet.openAction('deposit' | 'withdraw')`` — run the
+     *      matching action through the single shared dispatch in
+     *      wallet.js, so this file never re-implements «which panel
+     *      opens».  The withdrawal work rules (the minimum amount,
+     *      no request while another is pending) therefore keep
+     *      flowing through the exact same withdrawal.js / backend
+     *      path the Wallet page's own buttons use.
+     *
+     * No fetch, no amount parsing, no money handling lives here.
+     */
+    function _wireWalletShortcut(page, testid, run) {
+        const button = page.querySelector(`[data-testid="${testid}"]`);
+        if (!button) {
+            return;
+        }
+        button.addEventListener('click', () => {
+            _haptic();
+            run();
+        });
     }
 
     /* ── Identity (Telegram user) ────────────────────────── */
