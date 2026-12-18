@@ -134,6 +134,41 @@ const Wallet = (() => {
 
     /* ── Withdraw / Deposit actions (inside the Wallet page) ───── */
 
+    /**
+     * Open a wallet action panel — the SINGLE shared dispatch for
+     * «الإيداع» / «السحب».
+     *
+     * Used by this page's own action buttons AND by the Account page
+     * shortcuts (profile.js), so «which panel opens» is decided in
+     * exactly one place and neither caller re-implements it:
+     *
+     *   • 'withdraw' → WithdrawalUI.open() — the withdrawal form
+     *     (withdrawal.js).  That module (and the backend behind it)
+     *     owns every work rule: the 10 EGP minimum and the block on
+     *     creating a request while another is pending keep flowing
+     *     through the exact same server-checked path the Wallet
+     *     page's own السحب button has always used.
+     *   • 'deposit'  → DepositUI.open()  — the deposit panel
+     *     (deposit.js); the backend owns every deposit rule.
+     *
+     * UI-only: no fetch, no amount parsing, no money handling, no
+     * duplicated rules.  Returns true when an action was dispatched,
+     * false for an unknown action (or a missing module).
+     */
+    function openAction(action) {
+        if (action === 'withdraw'
+                && typeof WithdrawalUI !== 'undefined') {
+            WithdrawalUI.open();
+            return true;
+        }
+        if (action === 'deposit'
+                && typeof DepositUI !== 'undefined') {
+            DepositUI.open();
+            return true;
+        }
+        return false;
+    }
+
     function _buildActions() {
         const section = document.createElement('section');
         section.className = 'wallet-actions';
@@ -167,17 +202,13 @@ const Wallet = (() => {
         // wallet.js still contains no fetch and no money handling.
         // MT-ADMIN-28: الإيداع likewise only OPENS the deposit panel
         // (deposit.js); the backend owns every deposit rule.
+        // Both buttons now dispatch through the shared openAction()
+        // entry point above — the Account page shortcuts (profile.js)
+        // reuse that SAME dispatch instead of duplicating the logic.
         section.querySelectorAll('.wallet-action').forEach((btn) => {
             btn.addEventListener('click', () => {
                 _haptic();
-                if (btn.dataset.action === 'withdraw'
-                        && typeof WithdrawalUI !== 'undefined') {
-                    WithdrawalUI.open();
-                }
-                if (btn.dataset.action === 'deposit'
-                        && typeof DepositUI !== 'undefined') {
-                    DepositUI.open();
-                }
+                openAction(btn.dataset.action);
             });
         });
 
@@ -277,5 +308,5 @@ const Wallet = (() => {
         return row;
     }
 
-    return { render };
+    return { render, openAction };
 })();

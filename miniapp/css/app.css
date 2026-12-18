@@ -695,6 +695,76 @@ body[data-page="profile"] .app-content {
     white-space: nowrap;
 }
 
+/* ── Account wallet shortcuts (profile.js) ──────────────────────
+   The «الإيداع» / «سحب» buttons under the account card keep the
+   page's black & gold identity (dark surface + shared Gold #C9A227
+   border + gold label) while following the SAME pattern as the
+   Wallet page action buttons: fluid RTL 2-column grid, arrow over
+   label, caption underneath.  Presentation only — the click wiring
+   lives in profile.js and delegates to Wallet.openAction(). */
+.profile-actions {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+}
+
+.profile-action-col {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+}
+
+.profile-action {
+    width: 100%;
+    min-height: 64px;
+    padding: 10px 8px;
+    border: 1px solid var(--border-color);
+    border-radius: 16px;
+    background-color: var(--home-card-inner-bg);
+    color: var(--gold-color);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+    transition: transform 0.1s, filter 0.2s;
+    box-shadow: 0 0 12px rgba(245, 196, 81, 0.18);
+}
+
+.profile-action .btn-arrow {
+    margin: 0;
+    font-size: 22px;
+    line-height: 1;
+    vertical-align: baseline;
+    color: var(--gold-color);
+}
+
+.profile-action-label {
+    font-size: 20px;
+    font-weight: 800;
+    color: var(--gold-color);
+}
+
+.profile-action:active {
+    transform: scale(0.97);
+    filter: brightness(1.08);
+}
+
+.profile-action:focus-visible {
+    outline: 2px solid var(--gold-color);
+    outline-offset: 2px;
+}
+
+.profile-action-caption {
+    font-size: 13px;
+    color: var(--home-text-secondary);
+    text-align: center;
+}
+
 /* ══════════════════════════════════════════════════════════════
    MT-UI-03 — Wallet UI (State B) + Home wallet button (State A)
    Dark Premium system shared with Home (primary ring + palette).
