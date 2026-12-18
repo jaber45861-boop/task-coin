@@ -12,7 +12,13 @@ Endpoints (all under ``/api/social``):
   single-use bound OAuth state, send the browser to Google
 - ``GET  /youtube/callback``  validate state, exchange the code, resolve
   the authenticated channel, persist the link, return to the Mini App
+- ``GET  /<provider>/connect`` / ``/<provider>/callback`` /
+  ``POST /<provider>/unlink`` — the SAME three-step flow for the four
+  Phase 3 platforms (twitter, tiktok, instagram, facebook), driven by
+  the ``social_providers`` adapter registry.  YouTube keeps its
+  original static routes byte-for-byte (SA-YT-01 compatibility).
 - ``GET  /accounts``          the caller's linked accounts (no tokens)
+- ``GET  /providers``         the five platform cards' display metadata
 - ``POST /youtube/unlink``    remove the caller's own link only
 
 Security rules enforced here:
@@ -21,8 +27,10 @@ Security rules enforced here:
   the existing ``miniapp_auth`` initData verification — a browser-
   supplied ``user_id`` is never trusted
 - the OAuth ``state`` is the only channel that carries Telegram
-  identity into the callback; it is single-use, expiring and bound
-  server-side to the user who started the flow
+  identity into the callback; it is single-use, expiring, bound
+  server-side to the user who started the flow AND namespaced per
+  provider (a state minted for one provider's connect is refused by
+  another provider's callback)
 - tokens never appear in responses, redirects or logs
 - post-OAuth redirects only ever target the fixed, allowlisted Mini App
   destination built by ``_result_url`` (no user input is interpolated)
@@ -35,6 +43,7 @@ from flask import Blueprint, jsonify, redirect, request
 
 import db
 import miniapp_auth
+import oauth_state
 import youtube_oauth
 from social_accounts import (
     PROVIDER_YOUTUBE,
@@ -43,6 +52,11 @@ from social_accounts import (
     SocialAccountError,
     SocialAccountService,
     TokenCipher,
+)
+from social_providers import (
+    PROVIDER_META,
+    SOCIAL_PROVIDERS,
+    adapter_for,
 )
 
 logger = logging.getLogger(__name__)
@@ -60,9 +74,20 @@ INIT_DATA_QUERY = "init_data"
 _RESULT_PATH = "/"
 
 
-def _result_url(outcome: str) -> str:
-    """Build the fixed internal return URL for an OAuth outcome."""
-    return _RESULT_PATH + "#youtube=" + outcome
+def _result_url(outcome: str, provider: str = PROVIDER_YOUTUBE) -> str:
+    """Build the fixed internal return URL for an OAuth outcome.
+
+    The provider segment is a registry id (never user input — the
+    route converters only accept the four Phase 3 ids and the default
+    is YouTube), so the fragment stays fully allowlisted.
+    """
+    return _RESULT_PATH + "#" + provider + "=" + outcome
+
+
+# The four Phase 3 providers served by the generic routes.  YouTube is
+# deliberately EXCLUDED: its original static routes stay canonical.
+_PHASE3_PROVIDERS = ("twitter", "tiktok", "instagram", "facebook")
+_PHASE3_CONVERTER = "any(" + ",".join(_PHASE3_PROVIDERS) + ")"
 
 
 def _get_init_data() -> str | None:
@@ -251,6 +276,197 @@ def list_accounts():
                         "linked_at": a.created_at,
                     }
                     for a in accounts
+                ],
+            }
+        ),
+        200,
+    )
+
+
+# ══════════════════════════════════════════════════════════════════════
+# Phase 3 — generic routes for the four new platforms.
+# Every step mirrors the YouTube flow above; the provider adapter
+# (social_providers.adapter_for) supplies the platform specifics.
+# ══════════════════════════════════════════════════════════════════════
+
+
+def _phase3_adapter(provider: str):
+    """Adapter for a Phase 3 provider (registry-validated)."""
+    return adapter_for(provider)
+
+
+@social_bp.get(f"/<{_PHASE3_CONVERTER}:provider>/connect")
+def phase3_connect(provider: str):
+    """Authenticate, create the namespaced bound state, go to the
+    provider's authorization endpoint.
+
+    Same response contract as ``youtube_connect``: header mode →
+    ``200 {ok, authorize_url}``; query mode → ``302``; unauthenticated
+    → ``401``; missing configuration → ``503`` (fail closed).
+    """
+    user = _authenticate()
+    if user is None:
+        return _unauthenticated()
+
+    header_mode = bool(request.headers.get(INIT_DATA_HEADER))
+
+    try:
+        adapter = _phase3_adapter(provider)
+        config = adapter.get_config()
+        # Fail closed if tokens could not be encrypted at rest.
+        TokenCipher.from_environment()
+        user_id = _ensure_user(user)
+        state = oauth_state.STORE.create(
+            user_id,
+            oauth_state.DEFAULT_STATE_TTL_SECONDS,
+            namespace=provider,
+        )
+        authorize_url = adapter.build_authorization_url(
+            config, state, provider
+        )
+    except SocialAccountConfigError as exc:
+        logger.error("%s connect unavailable: %s", provider, exc)
+        return jsonify({"ok": False, "error": "server_configuration"}), 503
+    except Exception as exc:  # provider config/state failure → fail closed
+        # The message names the missing environment variable only —
+        # never a value, never a secret.
+        logger.error("%s connect unavailable: %s", provider, exc)
+        return jsonify({"ok": False, "error": "server_configuration"}), 503
+
+    if header_mode:
+        return jsonify({"ok": True, "authorize_url": authorize_url}), 200
+    return redirect(authorize_url, 302)
+
+
+@social_bp.get(f"/<{_PHASE3_CONVERTER}:provider>/callback")
+def phase3_callback(provider: str):
+    """Validate the namespaced state, exchange the code, link, return.
+
+    The Telegram identity comes exclusively from the consumed state —
+    no query parameter can rebind the link to a different user.
+    """
+    adapter = _phase3_adapter(provider)
+
+    # 1. State first: single-use, expiring, provider-namespaced,
+    #    bound to the starter.
+    try:
+        user_id = oauth_state.STORE.consume(
+            request.args.get("state") or "", namespace=provider
+        )
+    except oauth_state.StateError:
+        logger.info("%s callback rejected: invalid state", provider)
+        return redirect(_result_url("invalid_state", provider), 302)
+
+    # 2. Consent denial is handled cleanly (state already consumed).
+    if request.args.get("error"):
+        logger.info("%s consent was denied by the user", provider)
+        return redirect(_result_url("denied", provider), 302)
+
+    code = request.args.get("code") or ""
+    if not code:
+        logger.info("%s callback missing authorization code", provider)
+        return redirect(_result_url("invalid_request", provider), 302)
+
+    # 3. Exchange the code and resolve the authenticated identity.
+    try:
+        config = adapter.get_config()
+        grant = adapter.exchange_code(config, code)
+        identity = adapter.fetch_identity(grant.access_token, provider)
+    except Exception as exc:
+        # Meta's honest Instagram limitation gets its own outcome so
+        # the card can show the real requirement (never a fake link).
+        if getattr(exc, "code", None) == "instagram_professional_required":
+            logger.info(
+                "%s link refused: professional account required", provider
+            )
+            return redirect(
+                _result_url("professional_required", provider), 302
+            )
+        # Message holds only a status/provider error code — no secrets.
+        logger.error("%s callback failed: %s", provider, exc)
+        return redirect(_result_url("oauth_failed", provider), 302)
+
+    provider_user_id, username, display_name = identity
+
+    # 4. Persist (tokens encrypted; uniqueness enforced atomically).
+    if db.get_user(user_id) is None:
+        db.register_user(user_id, None, None)
+    try:
+        SocialAccountService.link(
+            user_id=user_id,
+            provider=provider,
+            provider_user_id=provider_user_id,
+            username=username,
+            display_name=display_name,
+            scopes=grant.scopes,
+            access_token=grant.access_token,
+            refresh_token=grant.refresh_token,
+            expires_in=grant.expires_in,
+        )
+    except SocialAccountConfigError as exc:
+        logger.error("%s token storage unavailable: %s", provider, exc)
+        return redirect(_result_url("config_error", provider), 302)
+    except DuplicateLinkError:
+        logger.info(
+            "%s account already linked to another user", provider
+        )
+        return redirect(_result_url("account_taken", provider), 302)
+    except SocialAccountError as exc:
+        logger.error("Failed to persist %s link: %s", provider, exc)
+        return redirect(_result_url("storage_failed", provider), 302)
+
+    logger.info("%s account linked for Telegram user %s", provider, user_id)
+    return redirect(_result_url("linked", provider), 302)
+
+
+@social_bp.post(f"/<{_PHASE3_CONVERTER}:provider>/unlink")
+def phase3_unlink(provider: str):
+    """Remove the authenticated user's own link for ``provider``."""
+    user = _authenticate()
+    if user is None:
+        return _unauthenticated()
+    user_id = int(user["user_id"])
+
+    adapter = _phase3_adapter(provider)
+
+    # Best-effort revocation of the stored token before wiping it.
+    try:
+        tokens = SocialAccountService.load_tokens(user_id, provider)
+    except SocialAccountConfigError:
+        tokens = None  # nothing decryptable — still allow local removal
+    if tokens is not None:
+        token = tokens.refresh_token or tokens.access_token
+        try:
+            adapter.revoke_token(token)
+        except Exception:  # pragma: no cover - best effort only
+            logger.info("%s token revocation failed (best effort)", provider)
+
+    removed = SocialAccountService.unlink(user_id, provider)
+    return jsonify({"ok": True, "removed": removed}), 200
+
+
+# ── Providers: display metadata for the five platform cards ───────────
+@social_bp.get("/providers")
+def list_providers():
+    """The five platform cards' safe display metadata (no secrets).
+
+    Lets the Mini App render from ONE server-side registry instead of
+    a second hard-coded copy; link state still comes from
+    ``GET /accounts`` (never mixed into this response).
+    """
+    return (
+        jsonify(
+            {
+                "ok": True,
+                "providers": [
+                    {
+                        "id": pid,
+                        "label": PROVIDER_META[pid].label,
+                        "label_ar": PROVIDER_META[pid].label_ar,
+                        "description": PROVIDER_META[pid].description,
+                        "badge": PROVIDER_META[pid].badge,
+                    }
+                    for pid in SOCIAL_PROVIDERS
                 ],
             }
         ),

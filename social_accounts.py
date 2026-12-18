@@ -6,8 +6,9 @@ Provider-independent persistence for linked social accounts, plus the
 encrypted token store that OAuth providers require.
 
 Design rules:
-- Provider-agnostic: YouTube is the first provider, but nothing here
-  imports or knows about Google/YouTube — callers pass ``provider``.
+- Provider-agnostic: the five platforms (see ``social_providers``)
+  all persist through the same service, but nothing here imports or
+  knows about Google/X/TikTok/Meta — callers pass ``provider``.
 - The stable provider identity (``provider_user_id``, e.g. the YouTube
   channel id) is the link identity.  A display name is never identity.
 - OAuth tokens are secrets: they are encrypted at rest with a Fernet
@@ -31,12 +32,16 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 import db
+from social_providers import PROVIDER_YOUTUBE, SOCIAL_PROVIDER_SET
 
 logger = logging.getLogger(__name__)
 
 # ── Provider / status constants ────────────────────────────────────────
-PROVIDER_YOUTUBE = "youtube"
-SUPPORTED_PROVIDERS: frozenset[str] = frozenset({PROVIDER_YOUTUBE})
+# The canonical five linkable platforms live in ``social_providers``
+# (pure metadata module — no import cycle).  ``PROVIDER_YOUTUBE`` is
+# re-exported here (imported at the top) so the SA-YT-01 public name
+# keeps working.
+SUPPORTED_PROVIDERS: frozenset[str] = SOCIAL_PROVIDER_SET
 
 STATUS_LINKED = "linked"
 STATUS_REVOKED = "revoked"
@@ -385,6 +390,54 @@ class SocialAccountService:
             expires_at=row["token_expires_at"],
             scopes=row["scopes"],
         )
+
+    @staticmethod
+    def store_refreshed_tokens(
+        user_id: int,
+        provider: str,
+        access_token: str,
+        refresh_token: str | None,
+        expires_in: int | None,
+        db_path: str | None = None,
+    ) -> bool:
+        """Persist rotated tokens after a successful refresh.
+
+        Provider-independent (Phase 2 token layer): re-encrypts with
+        the SAME Fernet cipher, updates the expiry, and touches
+        ``last_verified_at``.  Returns False when the caller has no
+        active link for ``provider`` (nothing is written).  Never
+        logs or returns token material.
+        """
+        if provider not in SUPPORTED_PROVIDERS:
+            raise SocialAccountError(f"unsupported provider: {provider!r}")
+        if not access_token:
+            raise SocialAccountError("access_token is required")
+        cipher = TokenCipher.from_environment()
+        access_enc = cipher.encrypt(access_token)
+        refresh_enc = cipher.encrypt(refresh_token) if refresh_token else None
+        now = _utc_now()
+        expires_at = _expires_at(expires_in)
+        with db.transaction(db_path) as conn:
+            cursor = conn.execute(
+                "UPDATE social_accounts "
+                "SET access_token_encrypted = ?, "
+                "    refresh_token_encrypted = COALESCE(?, "
+                "        refresh_token_encrypted), "
+                "    token_expires_at = ?, "
+                "    last_verified_at = ?, updated_at = ? "
+                "WHERE user_id = ? AND provider = ? AND status = ?",
+                (
+                    access_enc,
+                    refresh_enc,
+                    expires_at,
+                    now,
+                    now,
+                    user_id,
+                    provider,
+                    STATUS_LINKED,
+                ),
+            )
+            return cursor.rowcount > 0
 
     @staticmethod
     def unlink(

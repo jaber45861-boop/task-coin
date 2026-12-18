@@ -21,17 +21,15 @@ https://developers.google.com/youtube/v3/guides/authentication
 https://developers.google.com/youtube/v3/getting-started
 """
 
-import hashlib
 import json
 import logging
 import os
-import secrets
-import threading
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+
+import oauth_state
 
 logger = logging.getLogger(__name__)
 
@@ -103,25 +101,33 @@ def get_config() -> OAuthConfig:
 
 
 # ── Server-side OAuth state (single-use, expiring, user-bound) ────────
-# Keyed by SHA-256(state): even a leaked store cannot be replayed.
-_state_lock = threading.Lock()
-_states: dict[str, tuple[int, float]] = {}
+# Delegates to the shared oauth_state store (the ONE state
+# implementation for every Social Accounts provider).  ``_states`` is
+# kept as a compatibility alias of the store's live record map —
+# existing tests read ``len(youtube_oauth._states)`` directly.
+_STATE_NAMESPACE = "youtube"
+_STATE_STORE = oauth_state.STORE
+_state_lock = _STATE_STORE._lock  # compatibility reference
+_states: dict[str, tuple[int, float]] = _STATE_STORE.records
 
 
 def _state_key(state: str) -> str:
-    return hashlib.sha256(state.encode("utf-8")).hexdigest()
+    return oauth_state.StateStore.state_key(state, _STATE_NAMESPACE)
 
 
 def create_state(user_id: int, ttl_seconds: int = STATE_TTL_SECONDS) -> str:
-    """Create a cryptographically random state bound to ``user_id``."""
-    if not user_id:
-        raise StateError("user_id is required to create an OAuth state")
-    state = secrets.token_urlsafe(32)  # 256 bits of entropy
-    expires_at = time.time() + ttl_seconds
-    with _state_lock:
-        _prune_expired()
-        _states[_state_key(state)] = (int(user_id), expires_at)
-    return state
+    """Create a cryptographically random state bound to ``user_id``.
+
+    Shared-store implementation (Phase 2) with this module's own
+    ``StateError`` translated on the way out, so the public API,
+    messages and error hierarchy stay byte-compatible.
+    """
+    try:
+        return _STATE_STORE.create(
+            user_id, ttl_seconds, namespace=_STATE_NAMESPACE
+        )
+    except oauth_state.StateError as exc:
+        raise StateError(str(exc)) from exc
 
 
 def consume_state(state: str) -> int:
@@ -133,30 +139,21 @@ def consume_state(state: str) -> int:
     Raises:
         StateError: missing, malformed, unknown, reused or expired state.
     """
-    if not state or not isinstance(state, str):
-        raise StateError("state is missing or malformed")
-    with _state_lock:
-        record = _states.pop(_state_key(state), None)
-    if record is None:
-        raise StateError("state is invalid, already used, or unknown")
-    user_id, expires_at = record
-    if time.time() > expires_at:
-        raise StateError("state has expired")
-    return user_id
+    try:
+        return _STATE_STORE.consume(state, namespace=_STATE_NAMESPACE)
+    except oauth_state.StateError as exc:
+        raise StateError(str(exc)) from exc
 
 
 def _prune_expired() -> None:
     """Drop expired records (caller holds the lock)."""
-    now = time.time()
-    stale = [k for k, (_, exp) in _states.items() if now > exp]
-    for key in stale:
-        _states.pop(key, None)
+    with _state_lock:
+        _STATE_STORE._prune_expired()
 
 
 def clear_states() -> None:
     """Forget every outstanding state (used by tests / maintenance)."""
-    with _state_lock:
-        _states.clear()
+    _STATE_STORE.clear()
 
 
 def build_authorization_url(config: OAuthConfig, state: str) -> str:
