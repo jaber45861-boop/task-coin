@@ -99,12 +99,17 @@ const App = (() => {
             pageEl = Tasks.render();
         } else if (page === 'review' && typeof Review !== 'undefined') {
             pageEl = Review.render();
-        } else if (page === 'social'
+        } else if (page === 'social' && SHOW_SOCIAL_ACCOUNTS_PAGE
                 && typeof SocialAccountsPage !== 'undefined') {
             // The «الحسابات الاجتماعية» page (five platform cards) —
-            // same dynamic-module routing pattern as Wallet/Profile.
+            // hidden behind SHOW_SOCIAL_ACCOUNTS_PAGE while the
+            // automatic task verification ships; same dynamic-module
+            // routing pattern as Wallet/Profile.
             pageEl = SocialAccountsPage.render();
-        } else if (page === 'profile' && typeof Profile !== 'undefined') {
+        } else if ((page === 'profile' || page === 'social')
+                && typeof Profile !== 'undefined') {
+            // While the entry is hidden, any old navigation to
+            // 'social' lands on the Account page (never a blank).
             pageEl = Profile.render();
         } else {
             const template = document.getElementById(`page-${page}`);

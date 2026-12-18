@@ -25,6 +25,18 @@
  * placeholder.  The backend defines no XP or progression
  * tier, so none is ever shown.
  */
+
+// ── Feature flag: Social Accounts entry (page + route) ─────────────
+// SHOW_SOCIAL_ACCOUNTS_PAGE controls the «الحسابات الاجتماعية»
+// entry on this page AND the matching page === 'social' route in
+// app.js (any old navigation to that page lands on this Account
+// page instead). The entry markup, the social-accounts.js page
+// module, every OAuth service and every linked account row stay
+// fully intact — this flag only hides the way in. Set it to `true`
+// to restore the entry exactly as it is today (pair it with
+// SHOW_ACCOUNT_LINKING in home.js to restore the Home section too).
+const SHOW_SOCIAL_ACCOUNTS_PAGE = false;
+
 const Profile = (() => {
     const ACCOUNT_URL = '/api/me';
     const INIT_DATA_HEADER = 'X-Telegram-Init-Data';
@@ -99,25 +111,43 @@ const Profile = (() => {
                         <span class="profile-field-value" data-testid="profile-id">—</span>
                     </div>
                 </section>
-                <section class="profile-section"
-                         data-testid="profile-social-section">
-                    <button type="button" class="profile-social-entry"
-                            data-goto="social"
-                            data-testid="profile-social-entry">
-                        <span class="profile-social-entry-icon"
-                              aria-hidden="true">🔗</span>
-                        <span class="profile-social-entry-label"
-                              >الحسابات الاجتماعية</span>
-                        <span class="profile-social-entry-hint"
-                              >X · TikTok · Instagram · YouTube · Facebook</span>
-                    </button>
-                </section>
+
                 <button type="button" class="review-entry" data-goto="review" data-testid="review-entry" hidden>مراجعة الإثباتات</button>
             </div>
         `;
 
         _fillIdentity(page);
         _loadAccount(page);
+
+        // Social Accounts entry — hidden behind SHOW_SOCIAL_ACCOUNTS_PAGE
+        // (product decision: reveal it again once the automatic task
+        // verification ships per platform). Static markup only: the
+        // section is built as its OWN element below, so the identity
+        // template above never interpolates it (reviewer-UI rule: no
+        // dynamic interpolation in any innerHTML assignment).
+        if (SHOW_SOCIAL_ACCOUNTS_PAGE) {
+            const socialSection = document.createElement('section');
+            socialSection.className = 'profile-section';
+            socialSection.setAttribute(
+                'data-testid', 'profile-social-section'
+            );
+            socialSection.innerHTML = `
+                <button type="button" class="profile-social-entry"
+                        data-goto="social"
+                        data-testid="profile-social-entry">
+                    <span class="profile-social-entry-icon"
+                          aria-hidden="true">🔗</span>
+                    <span class="profile-social-entry-label"
+                          >الحسابات الاجتماعية</span>
+                    <span class="profile-social-entry-hint"
+                          >X · TikTok · Instagram · YouTube · Facebook</span>
+                </button>
+            `;
+            const socialSlot = page.querySelector('.page-content');
+            if (socialSlot) {
+                socialSlot.appendChild(socialSection);
+            }
+        }
 
         // Wallet shortcuts under the account card: each opens the
         // Wallet page through the existing router FIRST, then runs
