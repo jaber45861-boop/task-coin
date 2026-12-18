@@ -28,7 +28,9 @@ Run:
 from __future__ import annotations
 
 import os
+import urllib.error
 import urllib.parse
+from datetime import datetime, timezone
 
 import pytest
 from cryptography.fernet import Fernet
@@ -259,18 +261,59 @@ class TestExchangeAndIdentity:
 
         def fake_get(url, headers):
             assert "user.info" in url or "fields" in url
+            # OFFICIAL TikTok User Info response shape: the profile
+            # fields are nested under data.user, wrapped in the
+            # standard error envelope (developers.tiktok.com/docs/en/
+            # tiktok-api-v2-get-user-info/).
             return 200, {
                 "data": {
-                    "open_id": "tt-open-1",
-                    "display_name": "TikTok Alice",
-                    "username": "alice_tt",
-                }
+                    "user": {
+                        "open_id": "tt-open-1",
+                        "display_name": "TikTok Alice",
+                        "username": "alice_tt",
+                    }
+                },
+                "error": {"code": "ok", "log_id": "log-1"},
             }
 
         monkeypatch.setattr(tiktok_oauth, "_http_get_json", fake_get)
         assert tiktok_oauth.fetch_identity("tt-access", "tiktok") == (
             "tt-open-1", "alice_tt", "TikTok Alice",
         )
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            # The OLD wrong flat shape — must NOT yield an identity.
+            {"data": {"open_id": "flat-id", "username": "u"}},
+            # Missing / null data envelope.
+            {},
+            {"data": None},
+            {"data": "unexpected"},
+            # user object present but unusable.
+            {"data": {"user": None}},
+            {"data": {"user": "not-an-object"}},
+            {"data": {"user": {"username": "no-open-id"}}},
+            {"data": {"user": {"open_id": ""}}},
+        ],
+        ids=[
+            "flat-shape", "no-data", "null-data", "string-data",
+            "null-user", "string-user", "missing-open-id",
+            "empty-open-id",
+        ],
+    )
+    def test_tiktok_identity_rejects_nonconforming_responses(
+        self, env, monkeypatch, payload
+    ):
+        """A non-official or incomplete response fails SAFELY:
+        TikTokAPIError is raised, so no identity — and therefore no
+        link — can ever be created from it."""
+        monkeypatch.setattr(
+            tiktok_oauth, "_http_get_json",
+            lambda url, headers: (200, payload),
+        )
+        with pytest.raises(tiktok_oauth.TikTokAPIError):
+            tiktok_oauth.fetch_identity("tt-access", "tiktok")
 
     def test_meta_facebook_identity(self, env, monkeypatch):
         def fake_get(url, headers):
@@ -609,6 +652,79 @@ class TestCallbackRoute:
         assert outcome == "professional_required"
         assert SocialAccountService.list_accounts(111) == []
 
+    # ── TikTok: the mock must mirror the OFFICIAL response shape ──
+
+    @staticmethod
+    def _mock_tiktok_http(monkeypatch, user_info_payload):
+        """Mock TikTok token + user-info transports.
+
+        ``user_info_payload`` is what ``/v2/user/info/`` returns —
+        tests pass the official ``data.user`` shape (or a broken one
+        on purpose).
+        """
+        def fake_post(url, data):
+            assert data["grant_type"] == "authorization_code"
+            return 200, {
+                "access_token": "tt-access",
+                "refresh_token": "tt-refresh",
+                "expires_in": 86400,
+                "scope": "user.info.basic",
+            }
+
+        def fake_get(url, headers):
+            assert "user/info" in url
+            return 200, user_info_payload
+
+        monkeypatch.setattr(tiktok_oauth, "_http_post_form", fake_post)
+        monkeypatch.setattr(tiktok_oauth, "_http_get_json", fake_get)
+
+    def test_tiktok_callback_links_with_official_user_info_shape(
+        self, client, monkeypatch
+    ):
+        """End-to-end TikTok callback using the OFFICIAL nested
+        ``data.user`` response — the flow must link the account."""
+        self._mock_tiktok_http(
+            monkeypatch,
+            {
+                "data": {
+                    "user": {
+                        "open_id": "tt-open-9",
+                        "display_name": "TikTok Alice",
+                        "username": "alice_tt",
+                    }
+                },
+                "error": {"code": "ok", "log_id": "log-9"},
+            },
+        )
+        _, resp = _connect(client, "tiktok")
+        state = _state_from(resp)
+        outcome = _callback(
+            client, "tiktok", f"state={state}&code=good-code"
+        )
+        assert outcome == "linked"
+        accounts = SocialAccountService.list_accounts(111)
+        assert [a.provider for a in accounts] == ["tiktok"]
+        assert accounts[0].provider_user_id == "tt-open-9"
+        assert accounts[0].username == "alice_tt"
+        assert accounts[0].display_name == "TikTok Alice"
+
+    def test_tiktok_callback_fails_safely_with_flat_response(
+        self, client, monkeypatch
+    ):
+        """A flat (non-official) user-info response must NOT create
+        a link: the callback fails closed to oauth_failed."""
+        self._mock_tiktok_http(
+            monkeypatch,
+            {"data": {"open_id": "flat-id", "username": "flat"}},
+        )
+        _, resp = _connect(client, "tiktok")
+        state = _state_from(resp)
+        outcome = _callback(
+            client, "tiktok", f"state={state}&code=good-code"
+        )
+        assert outcome == "oauth_failed"
+        assert SocialAccountService.list_accounts(111) == []
+
 
 class TestUnlinkRoute:
     @pytest.mark.parametrize("provider", PHASE3)
@@ -822,3 +938,188 @@ class TestTokenLifecycle:
 
     def test_unknown_provider_returns_none(self, env):
         assert social_tokens.ensure_valid_tokens(111, "mastodon") is None
+
+
+# ══════════════════════════════════════════════════════════════════
+# 4. Meta refresh through the FULL ensure_valid_tokens cycle
+#    (fb_exchange_token takes the CURRENT access token — Meta never
+#    issues a traditional refresh token, and its absence must not
+#    retire the link)
+# ══════════════════════════════════════════════════════════════════
+
+class TestMetaRefreshLifecycle:
+    """Full-cycle Meta token renewal via ``ensure_valid_tokens``.
+
+    These tests exercise the REAL ``meta_oauth`` adapter (only the
+    HTTP transport is mocked) — not an adapter double — so they pin
+    the actual social_tokens ↔ meta_oauth contract.
+    """
+
+    @staticmethod
+    def _link_expired_meta(user_id: int, provider: str) -> None:
+        """Link exactly the way ``meta_oauth.exchange_code`` stores
+        it: access token present, refresh_token=None, already
+        expired (within the 30 s skew)."""
+        SocialAccountService.link(
+            user_id=user_id,
+            provider=provider,
+            provider_user_id=f"pid-{user_id}-{provider}",
+            username="meta_user",
+            scopes="public_profile",
+            access_token="short-lived-token",
+            refresh_token=None,   # Meta never issues one — by design
+            expires_in=1,
+        )
+
+    @staticmethod
+    def _row(user_id: int, provider: str) -> dict:
+        with db.get_connection() as conn:
+            conn.row_factory = None
+            row = conn.execute(
+                "SELECT status, access_token_encrypted, "
+                "refresh_token_encrypted, token_expires_at "
+                "FROM social_accounts "
+                "WHERE user_id = ? AND provider = ?",
+                (user_id, provider),
+            ).fetchone()
+        assert row is not None
+        return dict(row) if hasattr(row, "keys") else {
+            "status": row[0],
+            "access_token_encrypted": row[1],
+            "refresh_token_encrypted": row[2],
+            "token_expires_at": row[3],
+        }
+
+    @pytest.mark.parametrize("provider", ["facebook", "instagram"])
+    def test_expired_meta_token_refreshes_without_refresh_token(
+        self, env, monkeypatch, provider
+    ):
+        """Expired link + NO refresh_token → the refresh still runs,
+        using the CURRENT access token as the fb_exchange_token
+        input, and stores the rotated token + future expiry."""
+        self._link_expired_meta(111, provider)
+        seen: dict[str, str] = {}
+
+        def fake_get(url, headers=None):
+            assert meta_oauth.TOKEN_ENDPOINT in url
+            seen["url"] = url
+            return 200, {
+                "access_token": "long-lived-token",
+                "expires_in": "5184000",
+            }
+
+        monkeypatch.setattr(meta_oauth, "_http_get_json", fake_get)
+
+        tokens = social_tokens.ensure_valid_tokens(111, provider)
+        assert tokens is not None, "expired Meta link must refresh"
+        assert tokens.access_token == "long-lived-token"
+        # The exchange input was the CURRENT (expired) access token:
+        assert "fb_exchange_token=short-lived-token" in seen["url"]
+        assert "grant_type=fb_exchange_token" in seen["url"]
+        # Stored state updated: new token, future expiry, still
+        # linked, still no refresh token column.
+        row = self._row(111, provider)
+        assert row["status"] == "linked"
+        cipher = Fernet(os.environ[TOKEN_ENCRYPTION_KEY_ENV])
+        assert (
+            cipher.decrypt(row["access_token_encrypted"])
+            == b"long-lived-token"
+        )
+        assert row["refresh_token_encrypted"] is None
+        now_text = datetime.now(timezone.utc).strftime(
+            "%Y-%m-%d %H:%M:%S"
+        )
+        assert row["token_expires_at"] > now_text
+        # And the returned tokens are no longer expired.
+        assert social_tokens.is_expired(tokens) is False
+
+    @pytest.mark.parametrize(
+        "transport_result",
+        [
+            (0, {"error": "network", "reason": "connection refused"}),
+            (503, {}),
+            (429, {}),
+        ],
+        ids=["network-down", "service-5xx", "rate-limit"],
+    )
+    def test_meta_transient_failure_keeps_link(
+        self, env, monkeypatch, transport_result
+    ):
+        """Transient failures (network → status 0, 5xx, 429) must
+        NEVER retire the link: no unlink, encrypted tokens intact."""
+        self._link_expired_meta(111, "facebook")
+        monkeypatch.setattr(
+            meta_oauth, "_http_get_json",
+            lambda url, headers=None: transport_result,
+        )
+
+        assert social_tokens.ensure_valid_tokens(111, "facebook") is None
+        account = SocialAccountService.get(111, "facebook")
+        assert account is not None
+        assert account.status == "linked"
+        row = self._row(111, "facebook")
+        cipher = Fernet(os.environ[TOKEN_ENCRYPTION_KEY_ENV])
+        assert (
+            cipher.decrypt(row["access_token_encrypted"])
+            == b"short-lived-token"
+        )
+        assert row["refresh_token_encrypted"] is None
+
+    def test_meta_network_exception_keeps_link(self, env, monkeypatch):
+        """A raised transport error (URLError) is transient too."""
+        self._link_expired_meta(111, "instagram")
+
+        def raise_network(url, headers=None):
+            raise urllib.error.URLError("connection refused")
+
+        monkeypatch.setattr(meta_oauth, "_http_get_json", raise_network)
+        assert social_tokens.ensure_valid_tokens(111, "instagram") is None
+        account = SocialAccountService.get(111, "instagram")
+        assert account is not None
+        assert account.status == "linked"
+
+    @pytest.mark.parametrize("provider", ["facebook", "instagram"])
+    def test_meta_definitive_rejection_retires_link(
+        self, env, monkeypatch, provider
+    ):
+        """Meta's own 4xx refusal (invalid/expired/revoked token)
+        follows the EXISTING project policy: retire the link —
+        status revoked, both token columns wiped."""
+        self._link_expired_meta(111, provider)
+        monkeypatch.setattr(
+            meta_oauth, "_http_get_json",
+            lambda url, headers=None: (
+                400,
+                {"error": {
+                    "message": "Error validating access token: "
+                               "the session has been invalidated",
+                    "type": "OAuthException", "code": 190,
+                }},
+            ),
+        )
+
+        assert social_tokens.ensure_valid_tokens(111, provider) is None
+        row = self._row(111, provider)
+        assert row["status"] == "revoked"
+        assert row["access_token_encrypted"] is None
+        assert row["refresh_token_encrypted"] is None
+
+    def test_meta_refresh_success_does_not_touch_other_providers(
+        self, env, monkeypatch
+    ):
+        """X keeps requiring a real refresh token: absence of one
+        still retires an X link (behavior of other platforms
+        unchanged by the Meta fix)."""
+        _link_expired(111, "twitter")   # refresh_token present
+        with db.get_connection() as conn:
+            conn.execute(
+                "UPDATE social_accounts SET refresh_token_encrypted = NULL "
+                "WHERE user_id = 111 AND provider = 'twitter'"
+            )
+        monkeypatch.setattr(
+            social_tokens, "adapter_for",
+            lambda provider: x_oauth,
+        )
+        assert social_tokens.ensure_valid_tokens(111, "twitter") is None
+        account = SocialAccountService.get(111, "twitter")
+        assert account is None or account.status == "revoked"

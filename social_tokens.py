@@ -13,9 +13,13 @@ Flow (``ensure_valid_tokens(user_id, provider)``):
           ├─ not expired (30 s skew) ──────────────► tokens
           │
           └─ expired
-                ├─ provider refreshes (refresh token present)
+                ├─ provider refreshes (refresh token present, or the
+                │   platform's refresh input IS the current access
+                │   token — Meta's fb_exchange_token, no traditional
+                │   refresh token exists)
                 │     ├─ success ► re-encrypt + store ► tokens
-                │     └─ failure ► retire the link (revoked) ► None
+                │     ├─ transient failure ► keep link ► None
+                │     └─ definitive refusal ► retire (revoked) ► None
                 └─ no refresh flow ► retire the link ► None
 
 Rules:
@@ -108,13 +112,30 @@ def ensure_valid_tokens(user_id: int, provider: str) -> OAuthTokens | None:
     # ── Expired: try the provider's refresh flow ──────────────────────
     adapter = adapter_for(provider)
     refresh = getattr(adapter, "refresh_access_token", None)
-    if refresh is None or not tokens.refresh_token:
+    if refresh is None:
+        _retire(user_id, provider, reason="expired_without_refresh")
+        return None
+
+    if tokens.refresh_token:
+        # Standard OAuth: rotate via the stored refresh token
+        # (X, TikTok, YouTube).
+        refresh_input = tokens.refresh_token
+    elif (
+        getattr(adapter, "REFRESH_INPUT_IS_ACCESS_TOKEN", False)
+        and tokens.access_token
+    ):
+        # Meta-style refresh (fb_exchange_token): the CURRENT access
+        # token IS the exchange input — these platforms never issue
+        # a traditional refresh token, so its absence must not
+        # retire the link.
+        refresh_input = tokens.access_token
+    else:
         _retire(user_id, provider, reason="expired_without_refresh")
         return None
 
     try:
         config = adapter.get_config()
-        rotated = refresh(config, tokens.refresh_token)
+        rotated = refresh(config, refresh_input)
     except Exception:
         # Config missing or provider unreachable: fail closed WITHOUT
         # retiring (a transient outage must not unlink the account).
@@ -124,8 +145,8 @@ def ensure_valid_tokens(user_id: int, provider: str) -> OAuthTokens | None:
         )
         return None
     if rotated is None:
-        # Definitive refusal (invalid_grant / revoked permissions):
-        # the refresh token is dead — retire the link.
+        # Definitive refusal (invalid_grant / revoked permissions /
+        # Meta's 4xx): the refresh input is dead — retire the link.
         _retire(user_id, provider, reason="refresh_rejected")
         return None
 

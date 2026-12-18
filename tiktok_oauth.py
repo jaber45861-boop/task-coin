@@ -14,8 +14,10 @@ Flow (same shape as the YouTube/X integrations):
   ``oauth_state`` store (namespace ``tiktok``)
 - ``exchange_code`` trades the code at TikTok's token endpoint
 - ``fetch_identity`` resolves ``GET /v2/user/info`` →
-  (open_id, username, display_name) — ``open_id`` is the link
-  identity (NOTE: TikTok ``open_id`` is scoped per developer app;
+  (open_id, username, display_name) reading the OFFICIAL nested
+  ``data.user`` object — any other shape fails the lookup instead
+  of linking (``open_id`` is the link identity; NOTE: TikTok
+  ``open_id`` is scoped per developer app;
   the database's (provider, provider_user_id) uniqueness therefore
   holds PER APP — documented in docs/social_oauth_setup.md)
 - ``refresh_access_token`` rotates via ``grant_type=refresh_token``
@@ -197,7 +199,21 @@ def refresh_access_token(
 def fetch_identity(
     access_token: str, provider: str | None = None
 ) -> tuple[str, str | None, str | None]:
-    """Resolve the authenticated TikTok user → (open_id, username, name)."""
+    """Resolve the authenticated TikTok user → (open_id, username, name).
+
+    The official User Info response nests every profile field under
+    ``data.user`` inside the standard envelope::
+
+        {"data": {"user": {"open_id": "...", "username": "...",
+                           "display_name": "..."}},
+         "error": {"code": "ok", ...}}
+
+    Any other shape (flat fields, missing/null ``data``, a
+    non-object ``user``, or an empty/missing ``open_id``) is treated
+    as a FAILED lookup: ``TikTokAPIError`` is raised so no identity
+    — and therefore no link — can ever be created from an
+    unverified response.
+    """
     if not access_token:
         raise TikTokAPIError("access token is required for user lookup")
     query = urllib.parse.urlencode(
@@ -209,14 +225,27 @@ def fetch_identity(
     )
     if status != 200:
         raise TikTokAPIError(f"user lookup failed (http {status})")
-    data = body.get("data") or {}
-    open_id = data.get("open_id")
-    if not open_id:
-        raise TikTokAPIError("TikTok response did not include an open_id")
+    if not isinstance(body, dict):
+        raise TikTokAPIError(
+            "TikTok user lookup returned a non-object response"
+        )
+    data = body.get("data")
+    user = data.get("user") if isinstance(data, dict) else None
+    if not isinstance(user, dict):
+        raise TikTokAPIError("TikTok response did not include data.user")
+    open_id = user.get("open_id")
+    if not isinstance(open_id, (str, int)) or not str(open_id):
+        raise TikTokAPIError(
+            "TikTok user object did not include an open_id"
+        )
+    username = user.get("username")
+    display_name = user.get("display_name")
     return (
         str(open_id),
-        data.get("username") or None,
-        data.get("display_name") or None,
+        username if isinstance(username, str) and username else None,
+        display_name
+        if isinstance(display_name, str) and display_name
+        else None,
     )
 
 

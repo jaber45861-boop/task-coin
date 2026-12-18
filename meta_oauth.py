@@ -85,6 +85,13 @@ STATE_NAMESPACE_INSTAGRAM = "instagram"
 # Stable outcome code for "no professional Instagram account linked".
 IG_PROFESSIONAL_REQUIRED = "instagram_professional_required"
 
+# Contract with ``social_tokens.ensure_valid_tokens``: Meta has NO
+# rolling refresh token — the refresh call must receive the CURRENT
+# access token as its input (fb_exchange_token).  The token layer
+# therefore must not require ``refresh_token`` before attempting a
+# Meta refresh, and its absence must never retire the link.
+REFRESH_INPUT_IS_ACCESS_TOKEN = True
+
 
 # ── Errors (never carry token material) ────────────────────────────────
 class MetaOAuthError(Exception):
@@ -198,8 +205,17 @@ def refresh_access_token(
     """Meta's official long-lived exchange (fb_exchange_token).
 
     ``refresh_token`` here carries the CURRENT short/long-lived user
-    token (Meta has no rolling refresh).  Returns None when Meta
-    refuses — the token layer then retires the link.
+    token (Meta has no rolling refresh; ``social_tokens`` passes the
+    stored access token via ``REFRESH_INPUT_IS_ACCESS_TOKEN``).
+
+    Outcome mapping (so transient trouble never retires a link):
+    - 200 + access token → ``(access, None, expires_in)``
+    - 400/401/403 → ``None``: Meta DEFINITIVELY refuses the token
+      (invalid/expired/revoked) — the token layer retires the link
+      under the existing policy
+    - anything else (network → status 0, 5xx, 429, malformed 200)
+      → RAISES: a transient failure the token layer keeps the link
+      for (its ``except`` path never unlinks)
     """
     if not refresh_token:
         return None
@@ -212,15 +228,25 @@ def refresh_access_token(
         }
     )
     status, body = _http_get_json(TOKEN_ENDPOINT + "?" + query)
-    access_token = body.get("access_token")
-    if status != 200 or not access_token:
+    if status == 200:
+        access_token = (
+            body.get("access_token") if isinstance(body, dict) else None
+        )
+        if not access_token:
+            # 200 without a token: unexpected response — transient.
+            raise MetaAPIError("Meta exchange returned no access token")
+        raw_expires = body.get("expires_in")
+        try:
+            expires_in = int(raw_expires) if raw_expires is not None else None
+        except (TypeError, ValueError):
+            expires_in = None
+        return (access_token, None, expires_in)
+    if status in (400, 401, 403):
+        # Definitive refusal: the token itself is dead.
         return None
-    raw_expires = body.get("expires_in")
-    try:
-        expires_in = int(raw_expires) if raw_expires is not None else None
-    except (TypeError, ValueError):
-        expires_in = None
-    return (access_token, None, expires_in)
+    # Network failure (status 0), rate limit, service outage or any
+    # other unexpected status: transient — raise, never retire.
+    raise MetaAPIError(f"Meta token exchange failed (http {status})")
 
 
 # ── Authenticated identity lookup ──────────────────────────────────────
