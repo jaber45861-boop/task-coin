@@ -8,15 +8,18 @@ ever touched, and no session material is ever logged.
 
 Ownership source of truth (``tasks.advertiser_id`` does NOT exist —
 verified in db.py): ``task_funding.advertiser_id`` compared against
-the verified initData identity.  The page renders a display-only
-owner indicator from that boolean; no management controls exist
-because the backend exposes no owner task-management endpoint.
+the verified initData identity.  The page renders the owner indicator
+from that boolean PLUS the owner management controls (edit / pause /
+archive / delete), each wired to the owner-only endpoints the backend
+exposes (PATCH /owner, POST pause/resume/archive/delete — covered by
+test_owner_task_routes.py).
 
 Run:
     python3 -m pytest test_owner_controls_diagnostic.py -v
 """
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -209,15 +212,31 @@ class TestFrontendOwnerIndicator:
             assert marker in content, f"missing owner marker: {marker}"
 
     def test_no_unimplemented_management_buttons(self):
-        """No edit/pause/resume/archive controls: the backend has no
-        owner task-management endpoint, so the page must not imply
-        one exists.  The only mutating calls remain start/submit."""
+        """Every management control is IMPLEMENTED, not implied.
+
+        Each handler is defined exactly once and wired to an owner
+        endpoint the backend actually exposes (PATCH /owner, POST
+        pause/resume/archive/delete — see test_owner_task_routes.py);
+        the control row is attached to the card (no orphaned stash);
+        and the original list/start/submit fetch counts are untouched.
+        """
         content = self._tasks_js()
-        for banned in ("task-edit", "task-delete", "task-pause",
-                       "task-resume", "task-archive", "task-manage",
-                       "PUT", "PATCH", "DELETE"):
-            assert banned not in content, \
-                f"unimplemented management control found: {banned}"
+        # handlers defined — not merely referenced by the buttons
+        for fn in ("pauseTask", "resumeTask", "archiveTask",
+                   "confirmDeleteTask", "modifyTask", "saveTaskEdit"):
+            assert len(re.findall(rf"function {fn}\s*\(", content)) == 1, \
+                f"expected exactly one definition of {fn}"
+        # wired to the real endpoints
+        for path in ("/pause", "/resume", "/archive", "/delete"):
+            assert f"'{path}'" in content, \
+                f"owner endpoint path {path} not wired"
+        assert "`/api/tasks/${task.id}/owner`" in content
+        assert "method: 'PATCH'" in content
+        assert content.count('{"confirm": true}') >= 2
+        # attached to the DOM — the old orphan stash is gone
+        assert "actions.appendChild(mgmtBtns)" in content
+        assert "window.__taskOwnerManagement" not in content
+        # original fetch counts unchanged
         assert content.count("fetch(LIST_URL") == 1
         assert content.count("`/api/tasks/${task.id}/submit`") == 2
         assert content.count("`/api/tasks/${task.id}/start`") == 1

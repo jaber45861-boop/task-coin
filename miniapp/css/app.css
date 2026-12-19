@@ -2502,6 +2502,46 @@ a.review-proof {
     color: #FFF5F5;
 }
 
+/* ── Inline owner edit form (tasks page) ───────────────────────── */
+.task-edit-form {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    width: 100%;
+    margin-top: 6px;
+}
+
+.task-edit-title,
+.task-edit-description,
+.task-edit-reward {
+    width: 100%;
+    box-sizing: border-box;
+    background-color: var(--bg-secondary);
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    color: var(--text-color);
+    padding: 8px 10px;
+    font-size: 14px;
+}
+
+.task-edit-description {
+    min-height: 72px;
+    resize: vertical;
+}
+
+.task-edit-save,
+.task-edit-cancel {
+    flex: 1;
+}
+
+.task-edit-cancel {
+    background-image: none;
+    background-color: rgba(245, 196, 81, 0.08);
+    border: 1px solid var(--border-color);
+    color: var(--gold-color);
+    box-shadow: none;
+}
+
 .add-task-cta:disabled,
 .add-task-cta:disabled:active {
     background-image: none;

@@ -1464,6 +1464,11 @@ _MSG_PAUSE_OK = "تم إيقاف المهمة مؤقتاً"
 _MSG_RESUME_OK = "تم استئناف المهمة"
 _MSG_ARCHIVE_OK = "تم أرشفة المهمة"
 _MSG_UNARCHIVE_OK = "تم إعادة المهمة إلى القائمة النشطة"
+_MSG_DELETE_OK = "تم حذف المهمة نهائياً"
+_MSG_DELETE_BLOCKED = (
+    "لا يمكن الحذف النهائي: المهمة مرتبطة بسجلات تنفيذ أو تمويل أو "
+    "دفتر أستاذ. يمكنك أرشفتها بدلاً من ذلك."
+)
 
 
 # ── Task owner management (MT-MINIAPP-USER-TASK-MANAGEMENT) ─────────
@@ -1883,4 +1888,61 @@ def archive_owned_task(task_id: int):
 
     return jsonify(
         {"ok": True, "message": _MSG_ARCHIVE_OK, "archived": True}
+    ), 200
+
+
+@tasks_bp.post("/api/tasks/<int:task_id>/delete")
+def delete_owned_task(task_id: int):
+    """Delete the caller's OWN task — final delete, dependency-guarded.
+
+    Same safety rails as the admin delete flow: ``db.delete_task``
+    ALWAYS refuses while user_tasks / task_submissions / task_funding /
+    ledger rows reference the task (``force`` never bypasses them), so
+    claims, funding and financial records stay intact.  A clear
+    confirmation is required (the client must send {"confirm": true}).
+    Only the creator/advertiser may delete.
+    """
+    user = _authenticate()
+    if user is None:
+        return _unauthenticated()
+    user_id = _ensure_user(user)
+
+    _task, err = _task_owner_only(task_id, user_id)
+    if err:
+        return err
+
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or body.get("confirm") is not True:
+        return _error(
+            "confirmation_required",
+            "تأكيد مطلوب قبل الحذف النهائي — أرسل {\"confirm\": true}",
+            400,
+        )
+
+    try:
+        deleted = db.delete_task(task_id, force=True)
+    except Exception:
+        logger.exception("Delete failed: user=%s task=%s", user_id, task_id)
+        return _server_error()
+
+    if not deleted:
+        # Distinguish "vanished" from "blocked by dependencies".
+        if db.get_task(task_id) is None:
+            return _error("task_not_found", _MSG_TASK_NOT_FOUND, 404)
+        return _error("task_has_dependencies", _MSG_DELETE_BLOCKED, 409)
+
+    # The row is gone — the audit trail is its only remaining trace.
+    # A failed audit write must not turn a successful delete into a
+    # misleading 500 (the client would retry into a 404).
+    try:
+        db.write_audit_log(
+            user_id, "task_delete", "task", task_id, '{"force": true}'
+        )
+    except Exception:
+        logger.exception(
+            "Delete audit write failed: user=%s task=%s", user_id, task_id
+        )
+
+    return jsonify(
+        {"ok": True, "message": _MSG_DELETE_OK, "deleted": True}
     ), 200

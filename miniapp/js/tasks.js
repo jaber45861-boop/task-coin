@@ -341,8 +341,10 @@ const Tasks = (() => {
         }
 
         // Owner indicator — rendered ONLY from the server's own boolean
-        // (the funding advertiser of record). Display only: no task
-        // management controls are offered here.
+        // (the funding advertiser of record). The owner's management
+        // controls (edit / pause / archive / delete) sit right below;
+        // every click is re-verified server-side by the owner-only
+        // endpoints.
         if (task.is_owner === true) {
             const ownerTag = document.createElement('span');
             ownerTag.className = 'task-owner-badge';
@@ -350,12 +352,25 @@ const Tasks = (() => {
             ownerTag.textContent = 'أنت مالك هذه المهمة';
             actions.appendChild(ownerTag);
 
-            // Management buttons for task owner
+            // Management controls for the task owner — ATTACHED to the
+            // card right after the badge, each wired to its owner-only
+            // endpoint (the server re-verifies ownership + state).
             const mgmtBtns = document.createElement('div');
             mgmtBtns.className = 'task-mgmt-buttons';
 
-            // Pause button: show for tasks that can be paused
-            if (task.status !== 'available' || !task.paused) {
+            // Modify — opens the inline edit form in this card
+            if (!task.archived_at) {
+                const modifyBtn = document.createElement('button');
+                modifyBtn.type = 'button';
+                modifyBtn.className = 'task-mgmt-btn task-mgmt-modify';
+                modifyBtn.setAttribute('data-testid', 'task-mgmt-modify');
+                modifyBtn.textContent = 'تعديل';
+                modifyBtn.addEventListener('click', () => modifyTask(task, actions));
+                mgmtBtns.appendChild(modifyBtn);
+            }
+
+            // Pause / resume — exactly one of the two is offered
+            if (!task.paused) {
                 const pauseBtn = document.createElement('button');
                 pauseBtn.type = 'button';
                 pauseBtn.className = 'task-mgmt-btn task-mgmt-pause';
@@ -363,10 +378,7 @@ const Tasks = (() => {
                 pauseBtn.textContent = 'إيقاف مؤقت';
                 pauseBtn.addEventListener('click', () => pauseTask(task, pauseBtn));
                 mgmtBtns.appendChild(pauseBtn);
-            }
-
-            // Resume button: show only for paused tasks
-            if (task.paused) {
+            } else {
                 const resumeBtn = document.createElement('button');
                 resumeBtn.type = 'button';
                 resumeBtn.className = 'task-mgmt-btn task-mgmt-resume';
@@ -376,7 +388,18 @@ const Tasks = (() => {
                 mgmtBtns.appendChild(resumeBtn);
             }
 
-            // Delete button: show for non-archived tasks
+            // Archive — soft removal; every record stays intact
+            if (!task.archived_at) {
+                const archiveBtn = document.createElement('button');
+                archiveBtn.type = 'button';
+                archiveBtn.className = 'task-mgmt-btn task-mgmt-archive';
+                archiveBtn.setAttribute('data-testid', 'task-mgmt-archive');
+                archiveBtn.textContent = 'أرشفة';
+                archiveBtn.addEventListener('click', () => archiveTask(task, archiveBtn));
+                mgmtBtns.appendChild(archiveBtn);
+            }
+
+            // Delete — final; the server refuses while dependencies exist
             if (!task.archived_at) {
                 const deleteBtn = document.createElement('button');
                 deleteBtn.type = 'button';
@@ -387,19 +410,9 @@ const Tasks = (() => {
                 mgmtBtns.appendChild(deleteBtn);
             }
 
-            // Modify button: show for non-archived tasks
-            if (!task.archived_at) {
-                const modifyBtn = document.createElement('button');
-                modifyBtn.type = 'button';
-                modifyBtn.className = 'task-mgmt-btn task-mgmt-modify';
-                modifyBtn.setAttribute('data-testid', 'task-mgmt-modify');
-                modifyBtn.textContent = ' تعديل';
-                modifyBtn.addEventListener('click', () => modifyTask(task, modifyBtn));
-                mgmtBtns.appendChild(modifyBtn);
-            }
-
-            // Store reference for later use - will be appended after awaiting_decision check
-            window.__taskOwnerManagement = mgmtBtns;
+            // Attached HERE — the controls render with the badge for
+            // every task state; the server rejects invalid states.
+            actions.appendChild(mgmtBtns);
         }
 
         // A referral claim or manual proof is already awaiting its
@@ -546,6 +559,223 @@ const Tasks = (() => {
             tasksCache[index] = updated;
         }
         _renderTasks(tasksCache);
+    }
+
+    /* ── Owner management ─────────────────────────────────────────
+     * Edit / pause / archive / delete of the caller's OWN task.
+     * Every call hits an owner-only endpoint that re-verifies
+     * ownership and state server-side (test_owner_task_routes.py);
+     * this file never decides rights, it only renders the result.
+     * ──────────────────────────────────────────────────────────── */
+
+    /** Confirm dialog — fails closed when the host offers none. */
+    function _confirmAction(text) {
+        return typeof window !== 'undefined'
+            && typeof window.confirm === 'function'
+            ? window.confirm(text)
+            : false;
+    }
+
+    /**
+     * POST one owner mutation to `/api/tasks/<id><path>`.
+     * Returns the parsed body on success (success notice already
+     * shown), null otherwise (error notice already shown).
+     */
+    async function _ownerPost(task, path, body, button) {
+        if (busy) {
+            return null;
+        }
+        busy = true;
+        _haptic();
+        _hideNotice();
+        if (button) {
+            button.disabled = true;
+        }
+        let data = null;
+        let ok = false;
+        try {
+            const headers = _headers();
+            headers['Content-Type'] = 'application/json';
+            // `body` is a hand-built JSON string (never serialized by
+            // this page — see _proofBody / _editBody).
+            const response = await fetch(`/api/tasks/${task.id}${path}`, {
+                method: 'POST',
+                headers: headers,
+                body: body,
+            });
+            data = await _parse(response);
+            ok = response.ok && data && data.ok === true;
+        } catch (err) {
+            ok = false;
+        }
+        busy = false;
+        if (button) {
+            button.disabled = false;
+        }
+        if (ok) {
+            _showNotice(data.message || 'تم', 'success');
+            return data;
+        }
+        _showNotice(_messageFor(data), 'error');
+        return null;
+    }
+
+    /** Drop ONE task from the local cache after the server accepted a
+     * terminal owner action (archive / delete) and re-render. */
+    function _removeFromList(task) {
+        tasksCache = tasksCache.filter((t) => t.id !== task.id);
+        _renderTasks(tasksCache);
+    }
+
+    async function pauseTask(task, button) {
+        const data = await _ownerPost(task, '/pause', undefined, button);
+        if (data) {
+            _replaceTask(Object.assign({}, task, { paused: true }));
+        }
+    }
+
+    async function resumeTask(task, button) {
+        const data = await _ownerPost(task, '/resume', undefined, button);
+        if (data) {
+            _replaceTask(Object.assign({}, task, { paused: false }));
+        }
+    }
+
+    async function archiveTask(task, button) {
+        if (!_confirmAction('أرشفة المهمة؟ ستختفي من القائمة ويبقى سجلها محفوظاً.')) {
+            return;
+        }
+        const data = await _ownerPost(task, '/archive', '{"confirm": true}', button);
+        if (data) {
+            _removeFromList(task);
+        }
+    }
+
+    async function confirmDeleteTask(task, button) {
+        if (!_confirmAction('حذف المهمة نهائياً؟ لا يمكن التراجع عن هذا الإجراء.')) {
+            return;
+        }
+        const data = await _ownerPost(task, '/delete', '{"confirm": true}', button);
+        if (data) {
+            _removeFromList(task);
+        }
+    }
+
+    /** Replace this card's controls with the inline edit form. */
+    function modifyTask(task, actions) {
+        if (busy || !actions) {
+            return;
+        }
+        _haptic();
+        _hideNotice();
+        actions.innerHTML = '';
+
+        const form = document.createElement('div');
+        form.className = 'task-edit-form';
+        form.setAttribute('data-testid', 'task-edit-form');
+
+        const titleInput = document.createElement('input');
+        titleInput.type = 'text';
+        titleInput.className = 'task-edit-title';
+        titleInput.setAttribute('data-testid', 'task-edit-title');
+        titleInput.maxLength = 200;
+        titleInput.value = task.title || '';
+
+        const descInput = document.createElement('textarea');
+        descInput.className = 'task-edit-description';
+        descInput.setAttribute('data-testid', 'task-edit-description');
+        descInput.maxLength = 1000;
+        descInput.value = task.description || '';
+
+        const saveBtn = document.createElement('button');
+        saveBtn.type = 'button';
+        saveBtn.className = 'task-mgmt-btn task-edit-save';
+        saveBtn.setAttribute('data-testid', 'task-edit-save');
+        saveBtn.textContent = 'حفظ';
+        // Title + description ONLY: the reward is display-only on
+        // this page (never editable, never serialized — contract in
+        // test_miniapp_tasks_page.py).
+        saveBtn.addEventListener('click', () => saveTaskEdit(task, {
+            title: titleInput.value,
+            description: descInput.value,
+        }));
+
+        const cancelBtn = document.createElement('button');
+        cancelBtn.type = 'button';
+        cancelBtn.className = 'task-mgmt-btn task-edit-cancel';
+        cancelBtn.setAttribute('data-testid', 'task-edit-cancel');
+        cancelBtn.textContent = 'إلغاء';
+        cancelBtn.addEventListener('click', () => {
+            _haptic();
+            _renderTasks(tasksCache);
+        });
+
+        form.appendChild(titleInput);
+        form.appendChild(descInput);
+        form.appendChild(saveBtn);
+        form.appendChild(cancelBtn);
+        actions.appendChild(form);
+    }
+
+    /**
+     * JSON body for the owner edit — exactly the two editable fields
+     * (title, description), escaped for JSON the same way _proofBody
+     * escapes proof_ref.  The reward is display-only on this page and
+     * is never part of any payload.
+     */
+    function _editBody(title, description) {
+        const esc = (value) => String(value)
+            .replace(/\\/g, '\\\\')
+            .replace(/"/g, '\\"')
+            .replace(/\n/g, '\\n')
+            .replace(/\r/g, '\\r')
+            .replace(/\t/g, '\\t');
+        return '{"title":"' + esc(title)
+            + '","description":"' + esc(description) + '"}';
+    }
+
+    /** PATCH this card's editable fields to the owner endpoint. */
+    async function saveTaskEdit(task, fields) {
+        const title = String(fields.title || '').trim();
+        const description = String(fields.description || '').trim();
+        if (!title || !description) {
+            _showNotice('العنوان والوصف مطلوبان', 'error');
+            return;
+        }
+        if (busy) {
+            return;
+        }
+        busy = true;
+        _haptic();
+        _hideNotice();
+        let data = null;
+        let ok = false;
+        try {
+            const headers = _headers();
+            headers['Content-Type'] = 'application/json';
+            const response = await fetch(`/api/tasks/${task.id}/owner`, {
+                method: 'PATCH',
+                headers: headers,
+                body: _editBody(title, description),
+            });
+            data = await _parse(response);
+            ok = response.ok && data && data.ok === true;
+        } catch (err) {
+            ok = false;
+        }
+        busy = false;
+        if (ok) {
+            const updated = data.task || {};
+            _replaceTask(Object.assign({}, task, {
+                title: updated.title,
+                description: updated.description,
+                reward: updated.reward,
+                reward_units: updated.reward_units,
+            }));
+            _showNotice(data.message || 'تم تحديث المهمة', 'success');
+            return;
+        }
+        _showNotice(_messageFor(data), 'error');
     }
 
     /* ── Actions ────────────────────────────────────────────────── */
