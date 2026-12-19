@@ -767,12 +767,19 @@ def referral_link():
       inside ``db.register_user``, so the number can neither be
       inflated nor re-attributed after first registration.
     - Read-only: no wallet, ledger, deposit, withdrawal or reward
-      state is touched.
+      state is touched — and NO ``users`` row is created or rewritten
+      either.  The verified initData user id alone is enough to build
+      the link and count; registration keeps flowing through the
+      existing paths (``/start`` and the account endpoints), so a
+      brand-new caller gets link + count 0 with the table untouched.
     """
     user = _authenticate()
     if user is None:
         return _unauthenticated()
-    user_id = _ensure_user(user)
+    # Pure identity read — deliberately NOT _ensure_user(): this GET
+    # must never INSERT or UPDATE a users row.  The id comes only
+    # from cryptographically verified initData.
+    user_id = int(user["user_id"])
 
     bot_username = get_bot_username()
     if not bot_username:
