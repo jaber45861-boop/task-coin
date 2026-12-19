@@ -9,6 +9,7 @@ import wallet
 from wallet import USDT_SCALE
 from test_task_routes import _auth, _create_owned_task, USER_A, USER_B
 from task_creation import TaskSpec, create_task_from_spec
+from task_taxonomy import VERIFICATION_MANUAL
 
 
 OWNER_SEED = 1000 * USDT_SCALE
@@ -392,3 +393,102 @@ def client(env):
     import serve_miniapp
     serve_miniapp.app.config['TESTING'] = True
     return serve_miniapp.app.test_client()
+
+
+class TestOwnerTaskDelete:
+    """POST /api/tasks/<id>/delete — final delete, dependency-guarded.
+
+    db.delete_task ALWAYS refuses while user_tasks / task_submissions /
+    task_funding / ledger rows reference the task (force never bypasses
+    them), so only a dependency-free task can ever disappear.
+    """
+
+    @staticmethod
+    def _create_unfunded_owned_task() -> int:
+        """Creator-owned task with NO funding/claims/ledger rows —
+        the only shape a hard delete can ever accept."""
+        spec = TaskSpec(
+            title="مهمة مملوكة بلا تمويل",
+            description="وصف المهمة",
+            provider="instagram",
+            action="follow",
+            target={},
+            verification=VERIFICATION_MANUAL,
+            reward=1,
+            approver_id=USER_A,
+        )
+        return create_task_from_spec(spec)
+
+    def test_owner_can_delete_dependency_free_task(self, client):
+        tid = self._create_unfunded_owned_task()
+        r = client.post(
+            f'/api/tasks/{tid}/delete',
+            headers=_auth(USER_A),
+            json={'confirm': True},
+        )
+        assert r.status_code == 200
+        data = r.get_json()
+        assert data['ok'] is True
+        assert data['deleted'] is True
+        assert db.get_task(tid) is None
+
+    def test_delete_requires_confirmation(self, client):
+        tid = self._create_unfunded_owned_task()
+        r = client.post(
+            f'/api/tasks/{tid}/delete', headers=_auth(USER_A), json={}
+        )
+        assert r.status_code == 400
+        assert r.get_json()['error'] == 'confirmation_required'
+        assert db.get_task(tid) is not None
+
+    def test_non_owner_cannot_delete(self, client):
+        tid = self._create_unfunded_owned_task()
+        r = client.post(
+            f'/api/tasks/{tid}/delete',
+            headers=_auth(USER_B),
+            json={'confirm': True},
+        )
+        assert r.status_code == 403
+        assert db.get_task(tid) is not None
+
+    def test_delete_blocked_while_dependencies_exist(self, client):
+        # The funded fixture carries task_funding + ledger rows —
+        # they ALWAYS block, even with force=True.
+        tid = _create_owned_task()
+        r = client.post(
+            f'/api/tasks/{tid}/delete',
+            headers=_auth(USER_A),
+            json={'confirm': True},
+        )
+        assert r.status_code == 409
+        assert r.get_json()['error'] == 'task_has_dependencies'
+        assert db.get_task(tid) is not None
+
+    def test_delete_missing_task_404(self, client):
+        r = client.post(
+            '/api/tasks/999999/delete',
+            headers=_auth(USER_A),
+            json={'confirm': True},
+        )
+        assert r.status_code == 404
+
+    def test_second_delete_is_404(self, client):
+        tid = self._create_unfunded_owned_task()
+        r1 = client.post(
+            f'/api/tasks/{tid}/delete',
+            headers=_auth(USER_A),
+            json={'confirm': True},
+        )
+        assert r1.status_code == 200
+        r2 = client.post(
+            f'/api/tasks/{tid}/delete',
+            headers=_auth(USER_A),
+            json={'confirm': True},
+        )
+        assert r2.status_code == 404
+
+    def test_unauthenticated_delete_rejected(self, client):
+        tid = self._create_unfunded_owned_task()
+        r = client.post(f'/api/tasks/{tid}/delete', json={'confirm': True})
+        assert r.status_code == 401
+        assert db.get_task(tid) is not None

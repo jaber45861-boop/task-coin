@@ -199,20 +199,33 @@ class TestProofSubmissionContract:
 
     def test_body_carries_exactly_the_proof_ref_field(self):
         content = _tasks_js()
+        # Page-wide WHITELIST of every JSON literal body field: the
+        # proof field itself plus the owner-management fields (confirm
+        # flag, edit title/description).  Nothing else — never reward,
+        # status, identity or any other field — is ever serialized.
         fields = re.findall(r"'\{\"(\w+)\"", content)
-        assert fields == ["proof_ref"], \
-            f"client must serialize only proof_ref, found: {fields}"
+        assert fields.count("proof_ref") == 1, \
+            f"exactly one proof_ref literal expected, found: {fields}"
+        allowed = {"proof_ref", "confirm", "title", "description"}
+        unexpected = [f for f in fields if f not in allowed]
+        assert not unexpected, \
+            f"client must not serialize field: {unexpected}"
 
     def test_only_one_proof_request_body_in_the_page(self):
         # The PROOF submission is still exactly one JSON body (the
         # existing path).  The screenshot upload uses FormData on its
-        # own endpoint and never submits a proof (MT-ADMIN-34).
+        # own endpoint and never submits a proof (MT-ADMIN-34).  The
+        # owner-management calls carry only pre-built strings (the
+        # confirm flag / the edit fields) — never a serialized object.
         bodies = re.findall(r"body:\s*([^,\n]+)", _tasks_js())
         assert "_proofBody(input.value)" in bodies
         proof_bodies = [b for b in bodies if b.strip() != "payload"]
-        assert all(b.strip() == "_proofBody(input.value)"
-                   for b in proof_bodies), \
-            f"unexpected proof request body: {proof_bodies}"
+        allowed = {"_proofBody(input.value)", "body", "_editBody(title"}
+        unexpected = [
+            b for b in proof_bodies if b.strip() not in allowed
+        ]
+        assert not unexpected, \
+            f"unexpected proof request body: {unexpected}"
         # the upload sends the file itself, never a proof payload
         assert "payload" in bodies
 
