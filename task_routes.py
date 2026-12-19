@@ -101,7 +101,7 @@ from flask import Blueprint, jsonify, request
 
 import db
 import miniapp_auth
-from config import get_channel
+from config import get_bot_username, get_channel
 from channel_task_verifier import CHANNEL_TASK_TYPE
 from telegram_channel_task_verifier import (
     TELEGRAM_CHANNEL_TASK_TYPE,
@@ -737,6 +737,56 @@ def account_summary():
                 "earnedUnits":
                     summary["stats"]["earned_units"],
             },
+        }
+    ), 200
+
+
+# ── GET /api/referral — personal invite link + invited count ─────────
+
+
+@tasks_bp.get("/api/referral")
+def referral_link():
+    """Personal invitation link for the verified caller.
+
+    The link is ``https://t.me/<bot>?start=<user_id>`` — the SAME
+    deep-link format the existing ``/start`` handler already parses
+    (``int(context.args[0])`` → ``db.register_user(referred_by=…)``),
+    so attribution keeps flowing through the untouched registration
+    path and schema (no migration, no new column).
+
+    - Identity comes only from verified initData: a client-supplied
+      ``user_id`` (query or body) is never consulted, so one user can
+      never read another user's link or count.
+    - The bot username comes from project settings via
+      ``config.get_bot_username()`` with NO hardcoded default; when
+      unset or malformed the endpoint fails closed with a clear error
+      and never fabricates a link.  No token or hash is ever part of
+      the response.
+    - ``invitedCount`` is ``db.get_referral_count`` — one row per
+      user, self-referral already blocked and attribution immutable
+      inside ``db.register_user``, so the number can neither be
+      inflated nor re-attributed after first registration.
+    - Read-only: no wallet, ledger, deposit, withdrawal or reward
+      state is touched.
+    """
+    user = _authenticate()
+    if user is None:
+        return _unauthenticated()
+    user_id = _ensure_user(user)
+
+    bot_username = get_bot_username()
+    if not bot_username:
+        return _error(
+            "bot_username_not_configured",
+            "رابط الدعوة غير مهيأ حاليًا",
+            503,
+        )
+
+    return jsonify(
+        {
+            "ok": True,
+            "link": f"https://t.me/{bot_username}?start={user_id}",
+            "invitedCount": db.get_referral_count(user_id),
         }
     ), 200
 
