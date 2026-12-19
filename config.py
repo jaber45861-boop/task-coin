@@ -16,10 +16,36 @@ Usage:
 
 import logging
 import os
+import re
 from typing import Dict
 from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
+
+# ── Bot identity ─────────────────────────────────────────────────────
+# The real bot username from project settings (TELEGRAM_BOT_USERNAME)
+# — used to build the personal invite link https://t.me/<bot>?start=<id>,
+# the same deep-link format the /start handler parses.  There is NO
+# default value: an unset or malformed setting answers "" and the link
+# endpoint fails closed instead of pointing at a made-up bot name.
+# Read at call time so tests and deploys can configure it without
+# re-importing this module.
+
+
+def get_bot_username() -> str:
+    """Return the configured Telegram bot username, or ``""``.
+
+    Tolerates a leading ``@`` (operators often paste ``@name``),
+    validates the Telegram username shape (5-32 letters, digits or
+    underscore) and NEVER falls back to a hardcoded default.
+    """
+    raw = os.environ.get("TELEGRAM_BOT_USERNAME", "").strip()
+    if raw.startswith("@"):
+        raw = raw[1:]
+    if re.fullmatch(r"[A-Za-z0-9_]{5,32}", raw):
+        return raw
+    return ""
+
 
 # ── Admin Configuration ──────────────────────────────────────────────
 # List of Telegram user IDs that have admin privileges.
