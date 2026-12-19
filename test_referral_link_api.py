@@ -13,7 +13,8 @@ Contract under test:
   rules themselves (self-referral blocked, attribution immutable,
   no double counting) are asserted at the ``/start``/db level in
   ``test_referral.py`` and re-verified end-to-end here.
-- read-only: no wallet/ledger/deposit/withdrawal state is involved.
+- read-only: no wallet/ledger/deposit/withdrawal state is involved,
+  and no ``users`` row is created or rewritten by the GET itself.
 """
 
 import pytest
@@ -148,3 +149,54 @@ class TestReferralLink:
         client.get("/api/referral", headers=_auth(USER_A))
         client.get("/api/referral", headers=_auth(USER_A))
         assert db.get_referral_count(USER_A) == before
+
+    def test_get_never_creates_user_row(self, client):
+        """A verified caller with NO users row still gets link +
+        count 0, and the GET leaves the table untouched: no INSERT,
+        not even after repeated calls."""
+        ghost = 99110022  # valid initData, never registered anywhere
+        assert db.get_user(ghost) is None
+
+        for _ in range(2):
+            response = client.get("/api/referral", headers=_auth(ghost))
+            assert response.status_code == 200
+            data = response.get_json()
+            assert data["ok"] is True
+            assert data["link"] == (
+                f"https://t.me/{BOT_USERNAME}?start={ghost}"
+            )
+            assert data["invitedCount"] == 0
+            # the whole point: still no row after the GET
+            assert db.get_user(ghost) is None
+
+    def test_get_never_modifies_user_rows(self, client):
+        """Byte-for-byte users table across the GET: existing rows
+        (identity + attribution columns) are never rewritten."""
+        db.register_user(3007, "carol", "Carol", referred_by=USER_A)
+        db.register_user(4007, "dave", "Dave", referred_by=4007)
+
+        def snapshot():
+            with db.get_connection() as conn:
+                rows = conn.execute(
+                    "SELECT * FROM users ORDER BY user_id"
+                ).fetchall()
+                return [tuple(row) for row in rows]
+
+        before = snapshot()
+        assert before, "fixture must have rows to compare"
+        client.get("/api/referral", headers=_auth(USER_A))
+        client.get("/api/referral", headers=_auth(3007))
+        assert snapshot() == before
+
+    def test_registered_user_link_and_count(self, client):
+        """The happy path for an already-registered user: personal
+        link resolves and invitedCount reflects saved attribution."""
+        db.register_user(3008, "dana", "Dana", referred_by=USER_A)
+
+        response = client.get("/api/referral", headers=_auth(USER_A))
+        assert response.status_code == 200
+        data = response.get_json()
+        assert data["link"] == (
+            f"https://t.me/{BOT_USERNAME}?start={USER_A}"
+        )
+        assert data["invitedCount"] == 1
