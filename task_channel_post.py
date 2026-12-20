@@ -45,8 +45,15 @@ EditFn = Callable[..., Awaitable]
 
 
 def configured_channel() -> str:
-    """The official destination — empty string when not configured."""
-    return (os.environ.get("TASKCOIN_OFFICIAL_CHANNEL") or "").strip()
+    """The official destination — '' when publishing is disabled.
+
+    ``config.get_official_channel()`` supplies the confirmed project
+    default (``@Market_Task_bot``) unless the environment overrides
+    it — an explicitly empty env value turns publishing off.
+    """
+    from config import get_official_channel
+
+    return (get_official_channel() or "").strip()
 
 
 def _startapp_url(task_id: int) -> Optional[str]:

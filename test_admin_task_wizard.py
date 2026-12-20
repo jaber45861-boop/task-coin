@@ -146,11 +146,25 @@ class WizardTestBase(unittest.TestCase):
         wallet.credit_units(ADMIN_A, 1_000_000 * wallet.USDT_SCALE)
         wallet.credit_units(ADMIN_B, 1_000_000 * wallet.USDT_SCALE)
 
+        # PR #12: official-channel publishing stays OFF unless a test
+        # opts in (the config default must not turn every confirm
+        # into a transport attempt).
+        self._original_channel_env = os.environ.get(
+            "TASKCOIN_OFFICIAL_CHANNEL"
+        )
+        os.environ["TASKCOIN_OFFICIAL_CHANNEL"] = ""
+
     def tearDown(self) -> None:
         db.DB_PATH = self._original_db_path
         ADMINS[:] = self._original_admins
         CHANNELS.clear()
         CHANNELS.update(self._original_channels)
+        if self._original_channel_env is None:
+            os.environ.pop("TASKCOIN_OFFICIAL_CHANNEL", None)
+        else:
+            os.environ["TASKCOIN_OFFICIAL_CHANNEL"] = (
+                self._original_channel_env
+            )
         for suffix in ("", "-wal", "-shm"):
             path = self.db_path + suffix
             if os.path.exists(path):

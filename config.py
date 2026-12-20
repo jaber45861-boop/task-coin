@@ -47,6 +47,29 @@ def get_bot_username() -> str:
     return ""
 
 
+# ── Official task-publish channel (PR #12) ──────────────────────────
+# The channel that receives automatic task posts after FINAL
+# approval (task_channel_post).  The operator confirmed the project
+# channel is ``@Market_Task_bot``.  ``TASKCOIN_OFFICIAL_CHANNEL``
+# overrides it per environment; setting it to an empty string
+# disables publishing entirely.  Read at call time (like
+# get_bot_username) so tests and deploys can change it without
+# re-importing this module.
+DEFAULT_OFFICIAL_CHANNEL = "@Market_Task_bot"
+
+
+def get_official_channel() -> str:
+    """Official destination for automatic task posts (may be '').
+
+    Env wins when it is PRESENT (even empty = publishing off);
+    otherwise the confirmed project channel applies.
+    """
+    raw = os.environ.get("TASKCOIN_OFFICIAL_CHANNEL")
+    if raw is not None:
+        return raw.strip()
+    return DEFAULT_OFFICIAL_CHANNEL
+
+
 # ── Admin Configuration ──────────────────────────────────────────────
 # List of Telegram user IDs that have admin privileges.
 # Add more IDs as needed; the bot checks `user_id in ADMINS`.

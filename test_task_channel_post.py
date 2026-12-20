@@ -125,9 +125,35 @@ def _post_row(tid: int):
 # ════════════════════════════════════════════════════════════════════
 
 
+class TestChannelConfiguration:
+    """config.get_official_channel: confirmed default + env override."""
+
+    def test_confirmed_default_channel_applies_when_env_absent(
+        self, monkeypatch
+    ):
+        import config
+
+        monkeypatch.delenv("TASKCOIN_OFFICIAL_CHANNEL", raising=False)
+        assert config.get_official_channel() == "@Market_Task_bot"
+
+    def test_env_override_wins_over_the_default(self, monkeypatch):
+        import config
+
+        monkeypatch.setenv("TASKCOIN_OFFICIAL_CHANNEL", "-100555")
+        assert config.get_official_channel() == "-100555"
+
+    def test_explicit_empty_env_disables_publishing(self, monkeypatch):
+        import config
+
+        monkeypatch.setenv("TASKCOIN_OFFICIAL_CHANNEL", "")
+        assert config.get_official_channel() == ""
+        assert tcp.configured_channel() == ""
+
+
 class TestUnconfiguredIsSilent:
     def test_no_channel_means_no_post_no_claim(self, env, monkeypatch):
-        monkeypatch.delenv("TASKCOIN_OFFICIAL_CHANNEL")
+        # env PRESENT and empty = publishing explicitly disabled
+        monkeypatch.setenv("TASKCOIN_OFFICIAL_CHANNEL", "")
         tid = _create()
         assert _publish(tid, env) is None
         assert env.sent == []
@@ -143,7 +169,7 @@ class TestUnconfiguredIsSilent:
     ):
         tid = _create()
         assert asyncio.run(tcp.publish_task(tid)) is not None  # posted
-        monkeypatch.delenv("TASKCOIN_OFFICIAL_CHANNEL")
+        monkeypatch.setenv("TASKCOIN_OFFICIAL_CHANNEL", "")
         assert tcp.notify_state_change(tid) is False
         assert env.edited == []
 

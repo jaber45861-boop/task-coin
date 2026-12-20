@@ -99,6 +99,10 @@ def env(monkeypatch, tmp_path):
     db.init_db(db_path)
     db.register_user(OWNER, "owner", "Owner")
     monkeypatch.setattr(config, "ADMINS", [ADMIN_A, ADMIN_B])
+    # PR #12: keep official-channel publishing OFF for this whole
+    # suite unless a test opts in (config default must not turn
+    # approvals into transport attempts).
+    monkeypatch.setenv("TASKCOIN_OFFICIAL_CHANNEL", "")
     yield db_path
 
 
