@@ -51,6 +51,7 @@ import rate_admin
 import support_service
 import task_creation
 import task_request_admin
+import deposit_notifications
 import task_request_notifications
 import task_taxonomy
 import withdrawal_admin
@@ -1724,6 +1725,13 @@ def _run_telegram_bot(application: Application, stop_event: threading.Event) -> 
     # loop scheduler (ADMINS private chats only) — bound only while
     # this bot loop runs.
     withdrawal_notifications.bind(_admin_notifier, _schedule_notification)
+    # Deposit submission notices (new 🔔 request + 🧾 proof with the
+    # existing dp: review keyboard) share the SAME AdminNotifier and
+    # loop scheduler — ADMINS private chats only, bound only while
+    # this bot loop runs.
+    deposit_notifications.bind(
+        _admin_notifier, _schedule_notification
+    )
     # Task requests created from the Mini App («إضافة مهمة ➕») share
     # the SAME AdminNotifier and loop scheduler — ADMINS private chats
     # only, bound only while this bot loop runs.
@@ -1767,6 +1775,7 @@ def _run_telegram_bot(application: Application, stop_event: threading.Event) -> 
         support_service.unbind()
         manual_proof_inbox.unbind()
         withdrawal_notifications.unbind()
+        deposit_notifications.unbind()
         task_request_notifications.unbind()
         try:
             loop.run_until_complete(loop.shutdown_asyncgens())
