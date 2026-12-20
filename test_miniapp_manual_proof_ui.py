@@ -108,7 +108,7 @@ class TestAvailableState:
     def test_available_offers_start_action(self):
         available = _branch(
             _tasks_js(),
-            "if (task.status === 'available')",
+            "if (task.status === 'available' || task.status === 'expired')",
             "if (task.status === 'started')",
         )
         assert "'task-start'" in available
@@ -118,7 +118,7 @@ class TestAvailableState:
         """Proof submission only appears once the server says started."""
         available = _branch(
             _tasks_js(),
-            "if (task.status === 'available')",
+            "if (task.status === 'available' || task.status === 'expired')",
             "if (task.status === 'started')",
         )
         assert "task-proof-input" not in available
@@ -128,7 +128,7 @@ class TestAvailableState:
         """One start path for all families — manual included."""
         available = _branch(
             _tasks_js(),
-            "if (task.status === 'available')",
+            "if (task.status === 'available' || task.status === 'expired')",
             "if (task.status === 'started')",
         )
         assert "task.type" not in available
@@ -266,7 +266,7 @@ class TestServerDrivenStates:
     def test_waiting_branch_keys_off_server_field_first(self):
         content = _tasks_js()
         awaiting_pos = content.find("task.awaiting_decision === true")
-        available_pos = content.find("if (task.status === 'available')")
+        available_pos = content.find("if (task.status === 'available' || task.status === 'expired')")
         started_pos = content.find("if (task.status === 'started')")
         assert awaiting_pos >= 0
         assert awaiting_pos < available_pos < started_pos, \
@@ -418,8 +418,10 @@ class TestNoReviewerExposure:
 
     def test_approval_vocabulary_stays_server_side(self):
         content = _tasks_js()
-        for banned in ("pending", "approved", "rejected",
-                       "reserved", "expired"):
+        # 'expired' left this list with the timeout fix: the catalog
+        # now RETURNS it (restartable timeout record), so the client
+        # must know it.  Approval internals stay server-side.
+        for banned in ("pending", "approved", "rejected", "reserved"):
             assert re.search(rf"\b{banned}\b", content) is None, \
                 f"banned status '{banned}' leaked into the client"
 

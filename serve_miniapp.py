@@ -42,6 +42,23 @@ if __name__ == "__main__":
     # before serving the first request (init_db is idempotent).
     db.init_db()
 
+    # Settle execution reservations whose deadline passed
+    # while the service was down (same startup sweep as bot.py — the
+    # web process may be the only one running).
+    import task_capacity
+    try:
+        swept = task_capacity.sweep_expired_reservations()
+        if swept:
+            print(
+                f"Startup reservation sweep released "
+                f"{swept} expired start(s)"
+            )
+    except Exception:
+        import logging
+        logging.getLogger(__name__).exception(
+            "Startup reservation sweep failed"
+        )
+
     print(f"Starting Mini App server on {host}:{port}")
     # The web process also runs the automatic rate refresh so EGP
     # deposits keep working when this server runs without bot.py
@@ -49,4 +66,9 @@ if __name__ == "__main__":
     # rate_store.get_current_quote — never a stale trusted quote).
     import rate_worker
     rate_worker.start()
+    # Keep the persisted timeout state current while the web server
+    # runs: the periodic sweeper (single-copy — in-process tick lock
+    # plus a cross-process flock shared with bot.py) flips cycles
+    # whose execution window closed, with no user request.
+    task_capacity.start_sweeper()
     app.run(host=host, port=port, debug=False)

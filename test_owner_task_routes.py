@@ -396,11 +396,13 @@ def client(env):
 
 
 class TestOwnerTaskDelete:
-    """POST /api/tasks/<id>/delete — final delete, dependency-guarded.
+    """POST /api/tasks/<id>/delete — settled first, history kept.
 
-    db.delete_task ALWAYS refuses while user_tasks / task_submissions /
-    task_funding / ledger rows reference the task (force never bypasses
-    them), so only a dependency-free task can ever disappear.
+    Old execution/financial records never block the delete anymore:
+    the close settlement refunds the advertiser's unclaimed budget,
+    then a task WITH history is safe-HIDDEN (row stays for audit and
+    pending reviews) while a dependency-free task still takes the
+    physical delete.
     """
 
     @staticmethod
@@ -451,18 +453,72 @@ class TestOwnerTaskDelete:
         assert r.status_code == 403
         assert db.get_task(tid) is not None
 
-    def test_delete_blocked_while_dependencies_exist(self, client):
-        # The funded fixture carries task_funding + ledger rows —
-        # they ALWAYS block, even with force=True.
+    def test_delete_settles_financial_task_instead_of_blocking(self, client):
+        """The old contract blocked ANY task with history forever
+        (409) — freezing the advertiser's money with it.  The new
+        contract settles first (refund the unclaimed reward budget to
+        the advertiser) and then SAFE-HIDES the task: every execution,
+        funding and ledger row stays byte-identical for audit while
+        the task disappears from owner views."""
         tid = _create_owned_task()
+        with db.get_connection() as conn:
+            pool = conn.execute(
+                "SELECT reward_units FROM task_funding WHERE task_id = ?",
+                (tid,),
+            ).fetchone()["reward_units"]
+            before = conn.execute(
+                "SELECT available_units FROM wallets WHERE user_id = ?",
+                (USER_A,),
+            ).fetchone()["available_units"]
+
         r = client.post(
             f'/api/tasks/{tid}/delete',
             headers=_auth(USER_A),
             json={'confirm': True},
         )
-        assert r.status_code == 409
-        assert r.get_json()['error'] == 'task_has_dependencies'
-        assert db.get_task(tid) is not None
+        assert r.status_code == 200
+        data = r.get_json()
+        assert data['ok'] is True
+        assert data['deleted'] is True
+        assert data['mode'] == 'hidden'
+        # Untouched task: paid=0, obligations=0 → the whole reward
+        # budget returns to the advertiser (the commission is the
+        # platform's fee and never returns).
+        assert data['refunded_units'] == pool
+
+        with db.get_connection() as conn:
+            after = conn.execute(
+                "SELECT available_units FROM wallets WHERE user_id = ?",
+                (USER_A,),
+            ).fetchone()["available_units"]
+            # financial history kept, refund recorded exactly once
+            assert after - before == pool
+            assert conn.execute(
+                "SELECT COUNT(*) AS c FROM task_funding WHERE task_id = ?",
+                (tid,),
+            ).fetchone()['c'] == 1
+            refunds = conn.execute(
+                "SELECT COUNT(*) AS c FROM ledger "
+                "WHERE entry_type = 'credit' AND reference_type = 'task' "
+                "AND reference_id GLOB ?",
+                (f"task_refund:{tid}:*",),
+            ).fetchone()['c']
+            assert refunds == 1
+
+        # The row survives for audit but is hidden from owner views.
+        task = db.get_task(tid)
+        assert task is not None
+        assert task['deleted_at'] is not None
+        resp = client.get('/api/tasks', headers=_auth(USER_A))
+        assert tid not in [t['id'] for t in resp.get_json()['tasks']]
+
+        # A second delete answers 404 — already gone from the surface.
+        r2 = client.post(
+            f'/api/tasks/{tid}/delete',
+            headers=_auth(USER_A),
+            json={'confirm': True},
+        )
+        assert r2.status_code == 404
 
     def test_delete_missing_task_404(self, client):
         r = client.post(

@@ -147,6 +147,7 @@ import payment_method_store
 import rate_admin
 import rate_store
 import support_service
+import task_channel_post
 import task_request_admin
 import task_taxonomy
 import withdrawal_admin
@@ -2019,6 +2020,27 @@ def build_task_detail_text(task: dict | None) -> str:
     description = str(task.get("description") or "")
     if len(description) > 500:
         description = description[:500] + "…"
+    # Execution plan (MT-TASK-28 / PR #12): the advertiser's TOTAL
+    # across all users plus the live used/remaining counts.  Unset
+    # (legacy rows) reads "unlimited" — never an invented number.
+    plan = task.get("max_executions")
+    if (
+        isinstance(plan, int)
+        and not isinstance(plan, bool)
+        and plan > 0
+    ):
+        try:
+            from task_capacity import claimed_capacity
+
+            used = claimed_capacity(int(task["id"]))
+        except Exception:  # pragma: no cover — display-only fallback
+            used = 0
+        plan_line = (
+            f"🔢 إجمالي التنفيذات: {plan} · المنفَّذ: {used} · "
+            f"المتبقي: {max(0, plan - used)}"
+        )
+    else:
+        plan_line = "🔢 إجمالي التنفيذات: غير محدود"
     return "\n".join(
         [
             TASK_DETAIL_HEADER,
@@ -2027,6 +2049,7 @@ def build_task_detail_text(task: dict | None) -> str:
             f"📌 العنوان: {task.get('title') or NA}",
             f"📝 الوصف: {description or NA}",
             f"💰 المكافأة: {reward_text}",
+            plan_line,
             f"⚡ الحالة: {state}",
             f"📡 النوع: {task.get('type') or NA}",
             repeat,
@@ -2631,6 +2654,13 @@ async def _handle_tasks_op(update, context, query, op: str,
             text, markup, toast = _apply_task_confirm(
                 task_id, kind, chat_id, actor
             )
+            if kind in (
+                "pause", "resume", "archive", "delete", "edit",
+                "enable", "disable",
+            ):
+                # PR #12 — keep the official-channel post in sync
+                # (best-effort; silent no-op unless published).
+                await task_channel_post.sync_post_async(task_id)
         elif op.startswith(f"{OP_TASKS}:cancel:"):
             view = "tasks:detail"
             task_id = int(op.rsplit(":", 1)[1])

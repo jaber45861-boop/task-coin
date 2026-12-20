@@ -49,6 +49,21 @@ def task_request_rate_limit_isolated():
 
 
 @pytest.fixture(autouse=True)
+def official_channel_disabled_by_default(monkeypatch):
+    """Official-channel publishing stays OFF for every test.
+
+    ``config.get_official_channel()`` falls back to the confirmed
+    production channel (``@Market_Task_bot``) when the variable is
+    absent, so without this guard any success path that reaches the
+    publish/sync hooks would try a real transport from the suite.
+    Tests that exercise publishing opt in by setting
+    ``TASKCOIN_OFFICIAL_CHANNEL`` themselves (later setenv wins).
+    """
+    monkeypatch.setenv("TASKCOIN_OFFICIAL_CHANNEL", "")
+    yield
+
+
+@pytest.fixture(autouse=True)
 def rate_worker_start_guarded(request):
     """``rate_worker.start`` is a no-op inside tests.
 

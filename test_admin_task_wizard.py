@@ -58,6 +58,9 @@ from telegram import InlineKeyboardMarkup
 
 import admin_task_wizard
 import db
+import os
+import task_channel_post
+from test_task_channel_post import FakeTransport
 import task_draft_store
 import task_taxonomy
 import wallet
@@ -143,11 +146,25 @@ class WizardTestBase(unittest.TestCase):
         wallet.credit_units(ADMIN_A, 1_000_000 * wallet.USDT_SCALE)
         wallet.credit_units(ADMIN_B, 1_000_000 * wallet.USDT_SCALE)
 
+        # PR #12: official-channel publishing stays OFF unless a test
+        # opts in (the config default must not turn every confirm
+        # into a transport attempt).
+        self._original_channel_env = os.environ.get(
+            "TASKCOIN_OFFICIAL_CHANNEL"
+        )
+        os.environ["TASKCOIN_OFFICIAL_CHANNEL"] = ""
+
     def tearDown(self) -> None:
         db.DB_PATH = self._original_db_path
         ADMINS[:] = self._original_admins
         CHANNELS.clear()
         CHANNELS.update(self._original_channels)
+        if self._original_channel_env is None:
+            os.environ.pop("TASKCOIN_OFFICIAL_CHANNEL", None)
+        else:
+            os.environ["TASKCOIN_OFFICIAL_CHANNEL"] = (
+                self._original_channel_env
+            )
         for suffix in ("", "-wal", "-shm"):
             path = self.db_path + suffix
             if os.path.exists(path):
@@ -1227,10 +1244,39 @@ class TestExecutionLimitsInWizard(WizardTestBase):
 
     def test_limits_are_shown_in_the_preview(self) -> None:
         draft_id = self._drive(max_executions=250,
-                               reservation_minutes=45)
+                               reservation_minutes=30)
         preview, _ = admin_task_wizard.render_step(self._draft(draft_id))
         self.assertIn("250", preview)
-        self.assertIn("45 دقيقة", preview)
+        self.assertIn("30 دقيقة", preview)
+
+    def test_reservation_out_of_bounds_rejected_at_the_step(self) -> None:
+        """The wizard step enforces [10, 1440]: below the floor and
+        past the 24-hour ceiling are refused — the draft stays on
+        the step, and the prompt states the bounds + default."""
+        for bad in ("9", "1441", "0", "abc"):
+            with self.subTest(value=bad):
+                with self.assertRaises(ValueError) as ctx:
+                    admin_task_wizard._validate_text_step(
+                        admin_task_wizard.STEP_RESERVATION, bad, {}
+                    )
+                self.assertIn("reservation_minutes", str(ctx.exception))
+        self.assertIn(
+            "30 دقيقة", admin_task_wizard.MSG_RESERVATION_PROMPT
+        )
+
+    def test_reservation_bounds_accepted_at_the_step(self) -> None:
+        """Floor, ceiling and an arbitrary in-range choice all pass
+        the step validation (the advertiser's free choice)."""
+        for text_value, expected in (
+            ("10", 10), ("45", 45), ("1440", 1440)
+        ):
+            with self.subTest(value=text_value):
+                payload = admin_task_wizard._validate_text_step(
+                    admin_task_wizard.STEP_RESERVATION, text_value, {}
+                )
+                self.assertEqual(
+                    payload["reservation_minutes"], expected
+                )
 
     def test_unset_limits_are_shown_as_unconfigured(self) -> None:
         """A legacy draft keeps the legacy behaviour and says so —
@@ -1239,11 +1285,11 @@ class TestExecutionLimitsInWizard(WizardTestBase):
                                reservation_minutes=None)
         preview, _ = admin_task_wizard.render_step(self._draft(draft_id))
         self.assertIn("بلا حد", preview)
-        self.assertIn("بلا انتهاء", preview)
+        self.assertIn("30 دقيقة المعتمدة", preview)
 
     def test_limits_reach_the_published_task(self) -> None:
         draft_id = self._drive(max_executions=250,
-                               reservation_minutes=45)
+                               reservation_minutes=30)
         self._confirm(draft_id)
         with db.get_connection() as conn:
             last = conn.execute(
@@ -1251,7 +1297,7 @@ class TestExecutionLimitsInWizard(WizardTestBase):
             ).fetchone()["id"]
         task = db.get_task(last)
         self.assertEqual(task["max_executions"], 250)
-        self.assertEqual(task["reservation_minutes"], 45)
+        self.assertEqual(task["reservation_minutes"], 30)
 
     def test_unset_limits_publish_as_null(self) -> None:
         draft_id = self._drive(max_executions=None,
@@ -1285,14 +1331,61 @@ class TestExecutionLimitsInWizard(WizardTestBase):
     def test_invalid_reservation_is_rejected(self) -> None:
         draft_id = self._drive()
         self._press(f"atw:{draft_id}:edit:reservation_minutes")
-        for bad in ("0", "-1", "abc", "2.5", "10081"):
+        # Malformed values, below the 10-minute floor and past the
+        # 1440-minute (24-hour) ceiling — the edit step enforces the
+        # same bounds as creation; the draft stays on the step.
+        for bad in (
+            "0", "-1", "abc", "2.5",
+            "1", "9",            # shorter than the floor
+            "1441", "10081",     # longer than the ceiling
+        ):
             with self.subTest(value=bad):
                 self._send(bad)
                 self.assertEqual(
                     self._step(draft_id),
                     admin_task_wizard.STEP_RESERVATION,
                 )
-        self._send("90")
+        # An in-range choice (the default) is accepted and moves on.
+        self._send("30")
         self.assertEqual(
-            self._payload(draft_id)["reservation_minutes"], 90
+            self._payload(draft_id)["reservation_minutes"], 30
         )
+
+# ════════════════════════════════════════════════════════════════════
+# Z. Official-channel publication (PR #12)
+# ════════════════════════════════════════════════════════════════════
+
+
+class TestChannelPublish(WizardTestBase):
+
+    def test_confirm_publishes_to_the_channel_exactly_once(self):
+        transport = FakeTransport()
+        old_send = task_channel_post._default_send
+        old_env = os.environ.get("TASKCOIN_OFFICIAL_CHANNEL")
+        old_user = os.environ.get("TELEGRAM_BOT_USERNAME")
+        os.environ["TASKCOIN_OFFICIAL_CHANNEL"] = "@market_tasks"
+        os.environ["TELEGRAM_BOT_USERNAME"] = "Market_Task_bot"
+        task_channel_post._default_send = lambda: transport.send
+        try:
+            draft_id = self._drive()
+            self._confirm(draft_id)
+            self.assertEqual(len(transport.sent), 1)
+            post = transport.sent[0]
+            self.assertEqual(post["chat"], "@market_tasks")
+            button = post["markup"].inline_keyboard[0][0]
+            self.assertIn("startapp?startapp=task", button.url)
+            # replayed confirm → the claim blocks a second post
+            self._confirm(draft_id)
+            self.assertEqual(len(transport.sent), 1)
+            self.assertEqual(len(self._tasks()), 1)
+        finally:
+            task_channel_post._default_send = old_send
+            if old_env is None:
+                os.environ.pop("TASKCOIN_OFFICIAL_CHANNEL", None)
+            else:
+                os.environ["TASKCOIN_OFFICIAL_CHANNEL"] = old_env
+            if old_user is None:
+                os.environ.pop("TELEGRAM_BOT_USERNAME", None)
+            else:
+                os.environ["TELEGRAM_BOT_USERNAME"] = old_user
+

@@ -125,6 +125,7 @@ from manual_task import (
     manual_task_approver_user_id,
     worker_awaiting_decision,
 )
+import task_channel_post
 import task_request_notifications
 import wallet
 from urllib.parse import urlsplit
@@ -136,7 +137,9 @@ import task_request_store
 from account_summary import load_summary
 from task_catalog import TaskCatalog
 from task_creation import parse_reward_units
+from task_capacity import claimed_capacity, release_task_reservations
 from task_lifecycle import TaskLifecycle
+from task_settlement import settle_task_close
 from task_start import StartGateError
 from task_submission import FORBIDDEN_FIELDS
 from task_submission_store import TaskSubmissionStore
@@ -199,6 +202,9 @@ _MSG_PROOF_RECEIVED = "تم استلام إثباتك، بانتظار مراج�
 _MSG_INVALID_PROOF = "الإثبات غير صالح، أرسل رابطاً أو نصاً واضحاً"
 # Manual task proof screenshot evidence (MT-ADMIN-34)
 _MSG_PROOF_NOT_STARTED = "ابدأ المهمة قبل إرسال الإثبات"
+_MSG_RESERVATION_EXPIRED = (
+    "انتهت مهلة التنفيذ — أعد المحاولة، لا يمكن المطالبة بعد انتهاء المهلة"
+)
 _MSG_INVALID_IMAGE = "الصورة غير صالحة أو غير مدعومة"
 _MSG_INVALID_UPLOAD = "ملف غير صالح"
 _MSG_FILE_TOO_LARGE = "حجم الصورة كبير جداً"
@@ -328,6 +334,14 @@ def _pipeline_state_error(reason: str):
         return _error(
             "submission_in_progress", _MSG_SUBMISSION_IN_PROGRESS, 409
         )
+    # The execution window (chosen timeout, default 30 minutes):
+    # rejected by the attempt policy while still 'started' (sweeper
+    # not run yet) or after the sweep ended the cycle as the
+    # 'expired' timeout record.
+    if "reservation expired" in lowered:
+        return _error(
+            "reservation_expired", _MSG_RESERVATION_EXPIRED, 409
+        )
     if "no user_task record" in lowered:
         return _error("task_not_available", _MSG_NOT_AVAILABLE, 409)
     if "not found" in lowered:
@@ -348,6 +362,10 @@ def _pipeline_state_error(reason: str):
                 _MSG_NOT_STARTED,
                 409,
                 status=_STATUS_AVAILABLE,
+            )
+        if "current: expired" in lowered:
+            return _error(
+                "reservation_expired", _MSG_RESERVATION_EXPIRED, 409
             )
         return _error("invalid_task_state", _MSG_INVALID_STATE, 409)
     return None
@@ -633,6 +651,33 @@ def list_tasks():
                 "archived_at": task_row["archived_at"] if task_row else None,
                 "is_owner": _get_task_creator_user_id(summary.id, user_id) == user_id,
             }
+            # MT-TASK-28 execution plan for the page: the advertiser's
+            # TOTAL across all users.  approved = executions already
+            # ACCEPTED (paid/passed — the permanent consumption);
+            # claimed = the exact number the start gate counts
+            # (approved + in-flight + pending review); remaining =
+            # what is still startable.  Keys are present only for
+            # tasks with a declared plan — same conditional-key
+            # pattern as join_url/task_url.
+            plan = task_row["max_executions"] if task_row else None
+            if (
+                isinstance(plan, int)
+                and not isinstance(plan, bool)
+                and plan > 0
+            ):
+                claimed = claimed_capacity(summary.id)
+                with db.get_connection() as conn:
+                    approved = int(
+                        conn.execute(
+                            "SELECT COUNT(*) AS c FROM task_submissions "
+                            "WHERE task_id = ? AND status = ?",
+                            (summary.id, db.SUBMISSION_STATUS_PASSED),
+                        ).fetchone()["c"]
+                    )
+                entry["max_executions"] = plan
+                entry["approved_executions"] = approved
+                entry["claimed_executions"] = claimed
+                entry["remaining_executions"] = max(0, plan - claimed)
             join_url = _safe_join_url(summary.id, summary.type)
             if join_url:
                 entry["join_url"] = join_url
@@ -1632,6 +1677,11 @@ def _task_owner_only(task_id: int, user_id: int):
     if task is None:
         return None, _error("task_not_found", _MSG_TASK_NOT_FOUND, 404)
 
+    # A deleted task is gone from every owner surface (404) while its
+    # row stays for audit and for pending reviews.
+    if task.get("deleted_at") is not None:
+        return None, _error("task_not_found", _MSG_TASK_NOT_FOUND, 404)
+
     # Check creator ownership first — authoritative when resolvable.
     creator_user_id = _get_task_creator_user_id(task_id, user_id)
     if creator_user_id is not None:
@@ -1797,6 +1847,9 @@ def update_owned_task(task_id: int):
         return _server_error()
 
     updated = db.get_task(task_id)
+    # PR #12 — keep the official-channel post in sync
+    # (best-effort no-op unless it was published).
+    task_channel_post.notify_state_change(task_id)
     return jsonify(
         {
             "ok": True,
@@ -1836,6 +1889,9 @@ def pause_owned_task(task_id: int):
         logger.exception("Pause failed: user=%s task=%s", user_id, task_id)
         return _server_error()
 
+    # PR #12 — keep the official-channel post in sync
+    # (best-effort no-op unless it was published).
+    task_channel_post.notify_state_change(task_id)
     return jsonify(
         {"ok": True, "message": _MSG_PAUSE_OK, "paused": True}
     ), 200
@@ -1894,6 +1950,9 @@ def resume_owned_task(task_id: int):
         logger.exception("Resume failed: user=%s task=%s", user_id, task_id)
         return _server_error()
 
+    # PR #12 — keep the official-channel post in sync
+    # (best-effort no-op unless it was published).
+    task_channel_post.notify_state_change(task_id)
     return jsonify(
         {"ok": True, "message": _MSG_RESUME_OK, "paused": False}
     ), 200
@@ -1901,13 +1960,17 @@ def resume_owned_task(task_id: int):
 
 @tasks_bp.post("/api/tasks/<int:task_id>/archive")
 def archive_owned_task(task_id: int):
-    """Archive the caller's OWN task (soft delete).
+    """Archive the caller's OWN task (soft delete + close settlement).
 
     Archives the task — sets archived_at — without deleting any rows:
     user_tasks, task_submissions, task_funding, ledger entries and audit
-    records all stay intact.  Only the advertiser may archive, and a
-    clear confirmation is required (the client must send
-    {"confirm": true}).
+    records all stay intact.  In the SAME transaction the close
+    settlement runs first: every unfinished start without a proof ends
+    as the 'expired' timeout record and the advertiser is refunded all
+    unclaimed budget units; proofs awaiting review keep their rows and
+    their budget obligation until the reviewer decides.  Only the
+    advertiser may archive, and a clear confirmation is required (the
+    client must send {"confirm": true}).
     """
     user = _authenticate()
     if user is None:
@@ -1931,10 +1994,25 @@ def archive_owned_task(task_id: int):
     try:
         with db.transaction() as conn:
             fresh = db.get_task(task_id)
-            if fresh is None:
+            if fresh is None or fresh.get("deleted_at") is not None:
                 return _error("task_not_found", _MSG_TASK_NOT_FOUND, 404)
             if fresh.get("archived_at") is not None:
                 return _error("already_archived", _MSG_TASK_ALREADY_ARCHIVED, 409)
+
+            # Close settlement, ONE transaction (BEGIN IMMEDIATE):
+            # 1. every unfinished start WITHOUT a proof ends as the
+            #    'expired' timeout record (started_at / reserved_until
+            #    kept) — its claim on the budget is freed;
+            # 2. the advertiser is refunded every unclaimed unit
+            #    (pending proofs are skipped by the release and stay
+            #    subtracted as obligations until the reviewer decides);
+            # 3. then the archive flag lands — a failure anywhere rolls
+            #    all three back together, so there is never an archived
+            #    task with an unrefunded budget or a double refund.
+            released = release_task_reservations(task_id, conn)
+            refunded = settle_task_close(
+                task_id, reason="archive", connection=conn
+            )
             conn.execute(
                 "UPDATE tasks SET archived_at = CURRENT_TIMESTAMP WHERE id = ?",
                 (task_id,),
@@ -1943,21 +2021,38 @@ def archive_owned_task(task_id: int):
         logger.exception("Archive failed: user=%s task=%s", user_id, task_id)
         return _server_error()
 
+    # PR #12 — keep the official-channel post in sync
+    # (best-effort no-op unless it was published).
+    task_channel_post.notify_state_change(task_id)
     return jsonify(
-        {"ok": True, "message": _MSG_ARCHIVE_OK, "archived": True}
+        {
+            "ok": True,
+            "message": _MSG_ARCHIVE_OK,
+            "archived": True,
+            "released_reservations": released,
+            "refunded_units": refunded,
+        }
     ), 200
 
 
 @tasks_bp.post("/api/tasks/<int:task_id>/delete")
 def delete_owned_task(task_id: int):
-    """Delete the caller's OWN task — final delete, dependency-guarded.
+    """Delete the caller's OWN task — settled first, history kept.
 
-    Same safety rails as the admin delete flow: ``db.delete_task``
-    ALWAYS refuses while user_tasks / task_submissions / task_funding /
-    ledger rows reference the task (``force`` never bypasses them), so
-    claims, funding and financial records stay intact.  A clear
-    confirmation is required (the client must send {"confirm": true}).
-    Only the creator/advertiser may delete.
+    Old execution records NEVER block this delete: the close
+    settlement runs first in one transaction (unfinished reservations
+    end as the 'expired' record, every unclaimed unit is refunded to
+    the advertiser, pending proofs keep their obligation).  Then:
+
+    - no dependency rows at all → the real physical DELETE;
+    - any user_tasks / task_submissions / task_funding / ledger
+      history → SAFE HIDE (deleted_at + archived_at): the task
+      disappears from every owner/catalog view while all financial
+      and execution rows stay byte-identical for audit and pending
+      reviews keep working.
+
+    A clear confirmation is required ({"confirm": true}); only the
+    creator/advertiser may delete.
     """
     user = _authenticate()
     if user is None:
@@ -1977,29 +2072,86 @@ def delete_owned_task(task_id: int):
         )
 
     try:
-        deleted = db.delete_task(task_id, force=True)
+        with db.transaction() as conn:
+            fresh = conn.execute(
+                "SELECT id, deleted_at FROM tasks WHERE id = ?",
+                (task_id,),
+            ).fetchone()
+            if fresh is None or fresh["deleted_at"] is not None:
+                # Gone (or already hidden by a previous delete) — the
+                # owner surface answers 404 either way.
+                return _error("task_not_found", _MSG_TASK_NOT_FOUND, 404)
+
+            # Close settlement FIRST, one transaction: unfinished
+            # reservations end as the 'expired' timeout record and
+            # every unclaimed unit returns to the advertiser; pending
+            # proofs keep their rows and their budget obligation until
+            # the reviewer decides (release_task_reservations skips
+            # any cycle that already sent a proof).
+            released = release_task_reservations(task_id, conn)
+            refunded = settle_task_close(
+                task_id, reason="delete", connection=conn
+            )
+
+            # Old execution/financial records must NOT block deletion
+            # forever — but they must never be lost either.  A task
+            # with any dependency row is HIDDEN instead of physically
+            # removed: deleted_at + archived_at make it vanish from
+            # every owner/catalog view while user_tasks,
+            # task_submissions, task_funding and the ledger stay
+            # byte-identical for audit and pending reviews.  A task
+            # with no history at all still takes the physical delete.
+            if db._task_dependency_count(conn, task_id) == 0:
+                conn.execute(
+                    "DELETE FROM tasks WHERE id = ?", (task_id,)
+                )
+                mode = "physical"
+            else:
+                conn.execute(
+                    "UPDATE tasks SET deleted_at = CURRENT_TIMESTAMP, "
+                    "archived_at = COALESCE(archived_at, CURRENT_TIMESTAMP) "
+                    "WHERE id = ?",
+                    (task_id,),
+                )
+                mode = "hidden"
     except Exception:
         logger.exception("Delete failed: user=%s task=%s", user_id, task_id)
         return _server_error()
 
-    if not deleted:
-        # Distinguish "vanished" from "blocked by dependencies".
-        if db.get_task(task_id) is None:
-            return _error("task_not_found", _MSG_TASK_NOT_FOUND, 404)
-        return _error("task_has_dependencies", _MSG_DELETE_BLOCKED, 409)
-
-    # The row is gone — the audit trail is its only remaining trace.
-    # A failed audit write must not turn a successful delete into a
-    # misleading 500 (the client would retry into a 404).
+    # The audit trail records HOW the delete happened (physical vs
+    # hidden) and what was refunded.  A failed audit write must not
+    # turn a successful delete into a misleading 500 (the client
+    # would retry into a 404).
     try:
         db.write_audit_log(
-            user_id, "task_delete", "task", task_id, '{"force": true}'
+            user_id,
+            "task_delete",
+            "task",
+            task_id,
+            json.dumps(
+                {
+                    "mode": mode,
+                    "refunded_units": refunded,
+                    "released_reservations": released,
+                },
+                ensure_ascii=False,
+            ),
         )
     except Exception:
         logger.exception(
             "Delete audit write failed: user=%s task=%s", user_id, task_id
         )
 
+    # PR #12 — keep the official-channel post in sync
+    # (best-effort no-op unless it was published).
+    task_channel_post.notify_state_change(task_id)
     return jsonify(
-        {"ok": True, "message": _MSG_DELETE_OK, "deleted": True}
+        {
+            "ok": True,
+            "message": _MSG_DELETE_OK,
+            "deleted": True,
+            "mode": mode,
+            "released_reservations": released,
+            "refunded_units": refunded,
+        }
     ), 200

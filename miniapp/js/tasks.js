@@ -54,11 +54,15 @@ const Tasks = (() => {
         task_deleted_ok: 'تم إلغاء المهمة بنجاح'
     };
 
-    // Exactly the three statuses the backend supports.
+    // Statuses the backend supports. 'expired' is the timeout record:
+    // the 30-minute window closed with no proof — the cycle is over
+    // but restartable, so it renders with its own label and the same
+    // start button as an available task.
     const STATUS_LABELS = {
         available: 'متاحة',
         started: 'بدأت',
-        completed: 'مكتملة'
+        completed: 'مكتملة',
+        expired: 'انتهت المهلة'
     };
 
     const TYPE_LABELS = {
@@ -246,6 +250,39 @@ const Tasks = (() => {
 
         tasksCache = Array.isArray(data.tasks) ? data.tasks : [];
         _renderTasks(tasksCache);
+        _focusDeepLinkedTask();
+    }
+
+    /**
+     * Deep link from the official-channel post (the startapp URL is
+     * built SERVER-side only — this file must never hardcode a
+     * Telegram domain, guarded by test_no_hardcoded_channel_url):
+     *   <bot startapp>?startapp=task<id>  (Telegram start_param)
+     *   ?task=<id>                        (browser fallback)
+     * Highlights and scrolls the task card the link points at.
+     */
+    function _deepLinkedTaskId() {
+        try {
+            var sp = (window.Telegram && window.Telegram.WebApp
+                && window.Telegram.WebApp.initDataUnsafe
+                && window.Telegram.WebApp.initDataUnsafe.start_param) || '';
+            var m = /^task(\d+)$/.exec(sp);
+            if (m) return m[1];
+        } catch (e) { /* not inside Telegram */ }
+        try {
+            var q = new URLSearchParams(window.location.search).get('task');
+            if (q && /^\d+$/.test(q)) return q;
+        } catch (e) { /* no query string */ }
+        return null;
+    }
+
+    function _focusDeepLinkedTask() {
+        var id = _deepLinkedTaskId();
+        if (!id) return;
+        var card = document.querySelector('[data-task-id="' + id + '"]');
+        if (!card) return;
+        card.classList.add('task-card-deep-link');
+        if (card.scrollIntoView) card.scrollIntoView({ block: 'center' });
     }
 
     function _showError(message) {
@@ -291,6 +328,7 @@ const Tasks = (() => {
         const card = document.createElement('article');
         card.className = 'task-card';
         card.setAttribute('data-testid', 'task-card');
+        card.setAttribute('data-task-id', String(task.id));
         card.setAttribute('data-status', task.status);
         card.setAttribute('data-type', task.type);
 
@@ -307,6 +345,7 @@ const Tasks = (() => {
             <div class="task-meta">
                 <span class="task-type-badge" data-testid="task-type"></span>
                 <span class="task-reward" data-testid="task-reward"></span>
+                <span class="task-executions" data-testid="task-executions"></span>
             </div>
             <div class="task-actions" data-testid="task-actions"></div>
         `;
@@ -330,6 +369,25 @@ const Tasks = (() => {
             : String(task.reward);
         card.querySelector('[data-testid="task-reward"]').textContent =
             'المكافأة: ' + rewardText;
+
+        // Execution plan (server-computed, conditional key): the
+        // advertiser's TOTAL across all users, the ACCEPTED
+        // executions and what is still startable — rendered only
+        // when the task declares a plan.  Plain integers from the
+        // API; no math beyond display happens here.
+        if (task.max_executions) {
+            const execEl =
+                card.querySelector('[data-testid="task-executions"]');
+            const doneExecutions =
+                typeof task.approved_executions === 'number'
+                ? task.approved_executions : 0;
+            const remaining = typeof task.remaining_executions === 'number'
+                ? task.remaining_executions : 0;
+            if (execEl) {
+                execEl.textContent = 'التنفيذ: ' + doneExecutions + ' من '
+                    + task.max_executions + ' · متبقٍ ' + remaining;
+            }
+        }
 
         _buildActions(card.querySelector('[data-testid="task-actions"]'), task);
         return card;
@@ -431,7 +489,10 @@ const Tasks = (() => {
             return;
         }
 
-        if (task.status === 'available') {
+        // An 'expired' timeout record is restartable: the window closed
+        // with no proof, the slot went back to the pool — show the same
+        // start button as a fresh available cycle.
+        if (task.status === 'available' || task.status === 'expired') {
             const startBtn = document.createElement('button');
             startBtn.type = 'button';
             startBtn.className = 'task-action-btn';

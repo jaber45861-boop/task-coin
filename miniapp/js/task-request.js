@@ -312,6 +312,24 @@ const TaskRequestUI = (() => {
                        inputmode="decimal" autocomplete="off"
                        data-testid="taskreq-reward" placeholder="0.5">
             </div>
+            <div class="taskreq-field"
+                 data-testid="taskreq-max-executions-field">
+                <label class="taskreq-label"
+                       for="taskreq-max-executions">
+                    <span class="taskreq-label-icon" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" x2="20" y1="9" y2="9"/><line x1="4" x2="20" y1="15" y2="15"/><line x1="10" x2="8" y1="3" y2="21"/><line x1="16" x2="14" y1="3" y2="21"/></svg></span>
+                    إجمالي عدد التنفيذات
+                </label>
+                <input class="taskreq-input" id="taskreq-max-executions"
+                       type="text" inputmode="numeric" pattern="[0-9]*"
+                       autocomplete="off"
+                       data-testid="taskreq-max-executions"
+                       placeholder="مثال: 10">
+                <div class="taskreq-hint"
+                     data-testid="taskreq-max-executions-hint">
+                    الحد الأقصى لجميع المستخدمين معًا — اتركه فارغًا
+                    لعدم محدودية العدد.
+                </div>
+            </div>
             <div class="taskreq-field">
                 <label class="taskreq-label" for="taskreq-repeat-policy">سياسة التكرار</label>
                 <select class="taskreq-select" id="taskreq-repeat-policy"
@@ -460,6 +478,7 @@ const TaskRequestUI = (() => {
         _setField('taskreq-description', '');
         _setField('taskreq-target', '');
         _setField('taskreq-reward', '');
+        _setField('taskreq-max-executions', '');
         const provider = overlay.querySelector(
             '[data-testid="taskreq-provider"]'
         );
@@ -492,6 +511,11 @@ const TaskRequestUI = (() => {
             request.reward_units !== undefined && typeof WalletData !== 'undefined'
             ? WalletData.formatUsdt(request.reward_units)
             : String(request.reward));
+        _setField('taskreq-max-executions',
+            request.max_executions === null
+                || request.max_executions === undefined
+                || request.max_executions === ''
+                ? '' : String(request.max_executions));
         const provider = overlay.querySelector(
             '[data-testid="taskreq-provider"]'
         );
@@ -558,6 +582,20 @@ const TaskRequestUI = (() => {
             _formError('أدخل عنوان المهمة ووصفها والمكافأة');
             return;
         }
+        // Optional execution plan: an EMPTY field is omitted (server
+        // stores None = unlimited, the legacy contract); otherwise it
+        // must be a positive integer within the server's ceiling —
+        // the server re-validates every value authoritatively.
+        const maxExecRaw = _field('taskreq-max-executions').trim();
+        if (maxExecRaw !== '') {
+            if (!/^[1-9][0-9]{0,6}$/.test(maxExecRaw)
+                    || Number(maxExecRaw) > 1000000) {
+                _formError('إجمالي عدد التنفيذات يجب أن يكون رقمًا صحيحًا موجبًا بين 1 و1000000.');
+                return;
+            }
+            payload.max_executions = Number(maxExecRaw);
+        }
+
         // The interval applies to repeatable tasks only, so it is sent
         // only then — a one_time task must never carry repeat_hours
         // (the server rejects that combination).  Send a strict integer:

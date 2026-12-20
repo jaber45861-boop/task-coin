@@ -33,38 +33,79 @@ A reservation ends in exactly one of three ways:
    slot and the reservation is no longer the limiting factor
    (``decision`` decides, never the clock);
 2. the reservation EXPIRES before a proof → the slot is released and
-   the cycle returns to ``available`` so someone else may take it;
+   the cycle ends as ``expired`` — a TIMEOUT record that keeps
+   ``started_at`` / ``reserved_until`` for audit, so someone else may
+   take the slot and the original user may start a fresh cycle;
 3. the approver decides → approved counts forever, rejected frees the
    slot for another attempt subject to the attempt policy.
 
 Expiry is COMPUTED from persisted server timestamps
 (``user_tasks.reserved_until``), never from client input and never
-from a background scheduler's own clock.  The sweeper below is only a
-convenience that applies the same rule; the rule itself holds even if
-the sweeper never runs, because every reader evaluates the deadline.
+from a background scheduler's own clock.  The EXECUTION window is the
+advertiser's per-task ``reservation_minutes``: free choice inside
+``[RESERVATION_MINUTES_MIN, RESERVATION_MINUTES_MAX]`` (10 minutes …
+24 hours), ``DEFAULT_RESERVATION_MINUTES`` (30) when unset — so every
+attempt expires exactly ``started_at + its chosen timeout``.
+Readers evaluate the deadline on every start/submit, AND an
+in-service periodic sweeper (:func:`start_sweeper`) flips lapsed
+cycles to the timeout record while the service runs — no user request
+required.  The sweep tick is single-copy: an in-process lock skips
+overlapping ticks and a ``flock`` on ``<db>.reservation_sweep.lock``
+skips a second process (bot + web on the same host).
+
+The execution window and the proof REVIEW are deliberately separate
+clocks.  The window only bounds how long a worker may hold an
+UNFINISHED start; a proof submitted before its deadline owns the
+cycle from then on.  Review has no deadline of its own: the sweeper
+never ends a cycle that carries a live proof (pending approval or
+mid-verification) — only the reviewer's decision moves it (the
+live-proof guards in :func:`release_expired_reservation` /
+:func:`find_expired_reservations`).
 
 Nothing in this module touches a wallet, a ledger or a reward.  It
-only reads task state and moves a cycle between ``started`` and
-``available``.
+only reads task state and moves a cycle between ``started``,
+``available`` and the timeout record ``expired`` (the budget-side
+settlement of a closed task lives in ``task_settlement``).
 """
 
 from __future__ import annotations
 
 import logging
+import os
+import threading
 from datetime import datetime, timedelta, timezone
+
+try:  # POSIX (server + Linux CI); the file lock guards cross-process copies
+    import fcntl
+except ImportError:  # pragma: no cover — non-POSIX fallback: thread lock only
+    fcntl = None
 
 import db
 
 logger = logging.getLogger(__name__)
 
-# ── Legacy-compatibility policy (MT-TASK-28) ────────────────────────
-# NULL means "not configured" and preserves legacy behaviour exactly:
-#   max_executions NULL      → unlimited executions
-#   reservation_minutes NULL → a start never expires
-# No default number is ever invented for a legacy row.
+# ── Reservation policy (MT-TASK-28 + timeout fix) ────────────────────
+# NULL means "not configured":
+#   max_executions NULL      → unlimited executions (unchanged)
+#   reservation_minutes NULL → DEFAULT_RESERVATION_MINUTES applies
+#
+# The execution window is the ADVERTISER'S CHOICE per task: any whole
+# number of minutes inside [RESERVATION_MINUTES_MIN,
+# RESERVATION_MINUTES_MAX] (10 minutes … 24 hours), defaulting to
+# DEFAULT_RESERVATION_MINUTES (30) when unset.  No proof by the
+# deadline → the cycle ends as the timeout record, the slot is
+# released and the claim on the task budget evaporates; a proof
+# submitted in time is never raced by that clock (review owns it and
+# has no deadline).  Every write surface rejects out-of-bounds
+# values, and reservation_deadline() anchors started_at + the chosen
+# timeout — the deadline always follows the task's own window.
 
+DEFAULT_RESERVATION_MINUTES = 30
 MAX_EXECUTIONS_CEILING = 1_000_000
-RESERVATION_MINUTES_CEILING = 7 * 24 * 60  # one week
+# The advertiser's bounds for reservation_minutes (whole minutes):
+# minimum 10, maximum 1440 = 24 hours; the default for unset is 30.
+RESERVATION_MINUTES_MIN = 10
+RESERVATION_MINUTES_MAX = 24 * 60
 
 
 def _normalize_positive_int(value: object, field: str) -> int | None:
@@ -102,16 +143,48 @@ def validate_max_executions(value: object) -> int | None:
 
 
 def validate_reservation_minutes(value: object) -> int | None:
+    """Optional execution window: unset, or whole minutes in bounds.
+
+    The advertiser may choose any whole number of minutes from
+    RESERVATION_MINUTES_MIN (10) through RESERVATION_MINUTES_MAX
+    (1440 = 24 hours); anything else — 0, 9, 1441, a week — is
+    rejected at EVERY write surface (wizard step, TaskSpec /
+    task-creation, task-request store and API).  None / empty stays
+    None = "not configured": the 30-minute default applies at read
+    time (never "never expires").
+    """
     normalized = _normalize_positive_int(value, "reservation_minutes")
-    if (
-        normalized is not None
-        and normalized > RESERVATION_MINUTES_CEILING
-    ):
+    if normalized is None:
+        return None
+    if normalized < RESERVATION_MINUTES_MIN:
+        raise ValueError(
+            "reservation_minutes must be at least "
+            f"{RESERVATION_MINUTES_MIN} minutes"
+        )
+    if normalized > RESERVATION_MINUTES_MAX:
         raise ValueError(
             "reservation_minutes cannot exceed "
-            f"{RESERVATION_MINUTES_CEILING}"
+            f"{RESERVATION_MINUTES_MAX} minutes (24 hours)"
         )
     return normalized
+
+
+def effective_reservation_minutes(task: dict | None) -> int:
+    """The execution window actually in force for *task*, in minutes.
+
+    The task's own ``reservation_minutes`` when it is a stored int,
+    else DEFAULT_RESERVATION_MINUTES (30).  A stored legacy value
+    outside [10, 1440] is clamped into range — the SAME clamp
+    init_db() persists, so the read agrees with the migration even
+    before it runs.  Never None: an unset window is the default
+    duration, not "never expires".
+    """
+    minutes = (task or {}).get("reservation_minutes")
+    if isinstance(minutes, bool) or not isinstance(minutes, int):
+        return DEFAULT_RESERVATION_MINUTES
+    return max(
+        RESERVATION_MINUTES_MIN, min(RESERVATION_MINUTES_MAX, minutes)
+    )
 
 
 def _utcnow_text(now: datetime | None = None) -> str:
@@ -139,19 +212,16 @@ def _parse_instant(value: object) -> datetime | None:
 
 
 def reservation_deadline(task: dict, started_at: object = None) -> str | None:
-    """The stored ``reserved_until`` text for a start, or None.
+    """The stored ``reserved_until`` text for a start.
 
-    Derived ONLY from the task's server-side policy and the persisted
-    start instant; a legacy task (``reservation_minutes`` NULL) always
-    returns None, i.e. "never expires".
+    The deadline is ``started_at + the task's OWN execution window``:
+    its chosen ``reservation_minutes`` (10…1440, clamped into range by
+    :func:`effective_reservation_minutes`), defaulting to 30 when the
+    task sets no policy.  An unreadable ``started_at`` anchors at the
+    server clock instead (never "never expires"); this never returns
+    None for a readable start — there is always a deadline.
     """
-    minutes = task.get("reservation_minutes")
-    if (
-        isinstance(minutes, bool)
-        or not isinstance(minutes, int)
-        or minutes <= 0
-    ):
-        return None
+    minutes = effective_reservation_minutes(task)
     started = _parse_instant(started_at)
     if started is None:
         started = datetime.now(timezone.utc)
@@ -228,7 +298,9 @@ def claimed_capacity(task_id: int, connection=None) -> int:
         "    UNION"
         "    SELECT user_id FROM user_tasks "
         "    WHERE task_id = ? AND status = ?"
-        "    AND (reserved_until IS NULL OR reserved_until > ?)"
+        "    AND (reserved_until IS NULL "
+        "    OR julianday(reserved_until) IS NULL "
+        "    OR julianday(reserved_until) > julianday(?))"
         "    AND NOT EXISTS ("
         "        SELECT 1 FROM task_submissions "
         "        WHERE task_submissions.task_id = user_tasks.task_id "
@@ -278,49 +350,119 @@ class ReservationExpiredError(Exception):
 def release_expired_reservation(
     user_id: int, task_id: int, now: datetime | None = None
 ) -> bool:
-    """Return one expired, unfinished start to the available pool.
+    """End one expired, unfinished start with a TIMEOUT record.
 
     Released only when the cycle is still ``started``, its deadline
     has passed, AND no proof was ever submitted for it — a submitted
     proof keeps its slot until the reviewer decides.  The comparison
     and the write are one guarded statement, so a concurrent
     submission cannot be undone by an expiry sweep.
+
+    The row is NOT deleted or reset: ``status`` becomes
+    ``USER_TASK_STATUS_EXPIRED`` while ``started_at`` and
+    ``reserved_until`` stay intact, so the execution record still
+    shows when the cycle started and when its deadline passed
+    (requirement: keep the record with a timeout status).
+
+    A cycle carrying a LIVE proof of its own (awaiting review, or an
+    auto-verification still in flight) is never released — the
+    reviewer's decision, not the clock, owns it.  Decided proofs of
+    earlier attempts do not count: their cycle may end and be retried.
     """
     now = now or datetime.now(timezone.utc)
     with db.transaction() as conn:
         cursor = conn.execute(
-            "UPDATE user_tasks SET status = ?, "
-            "started_at = NULL, reserved_until = NULL "
+            "UPDATE user_tasks SET status = ? "
             "WHERE user_id = ? AND task_id = ? AND status = ? "
-            "AND reserved_until IS NOT NULL AND reserved_until <= ? "
+            "AND reserved_until IS NOT NULL "
+            "AND julianday(reserved_until) IS NOT NULL "
+            "AND julianday(reserved_until) <= julianday(?) "
             "AND NOT EXISTS ("
-            "    SELECT 1 FROM task_submissions "
-            "    WHERE user_id = ? AND task_id = ?"
+            "    SELECT 1 FROM task_submissions s "
+            "    WHERE s.user_id = user_tasks.user_id "
+            "    AND s.task_id = user_tasks.task_id "
+            "    AND julianday(s.created_at) >= julianday(user_tasks.started_at) "
+            "    AND ("
+            "        s.approval_status = 'pending' "
+            "        OR (s.approval_status IS NULL AND s.status = 'submitted')"
+            "    )"
             ")",
             (
-                db.USER_TASK_STATUS_AVAILABLE,
+                db.USER_TASK_STATUS_EXPIRED,
                 user_id,
                 task_id,
                 db.USER_TASK_STATUS_STARTED,
                 _utcnow_text(now),
-                user_id,
-                task_id,
             ),
         )
         return cursor.rowcount == 1
 
 
+def release_task_reservations(
+    task_id: int, connection
+) -> int:
+    """End EVERY unfinished start of *task_id* on the caller's
+    connection — used when the advertiser closes the task (archive or
+    delete).
+
+    Unlike the deadline sweep this ignores the clock: closing the
+    task settles all no-proof reservations immediately, because their
+    claim on the budget must be freed for the refund.  A cycle that
+    carries a LIVE proof of its own (awaiting review or mid-
+    verification) is left ``started`` — it waits for the reviewer and
+    its obligation is protected; decided proofs of earlier attempts
+    do not block the release.  Guarded single statement on the
+    caller's transaction (BEGIN IMMEDIATE), so a concurrent
+    submission either lands first (row skipped) or arrives after (the
+    attempt policy rejects it) — never both.  Returns the number of
+    released cycles.
+    """
+    cursor = connection.execute(
+        "UPDATE user_tasks SET status = ? "
+        "WHERE task_id = ? AND status = ? "
+        "AND NOT EXISTS ("
+        "    SELECT 1 FROM task_submissions s "
+        "    WHERE s.user_id = user_tasks.user_id "
+        "    AND s.task_id = user_tasks.task_id "
+        "    AND julianday(s.created_at) >= julianday(user_tasks.started_at) "
+        "    AND ("
+        "        s.approval_status = 'pending' "
+        "        OR (s.approval_status IS NULL AND s.status = 'submitted')"
+        "    )"
+        ")",
+        (
+            db.USER_TASK_STATUS_EXPIRED,
+            task_id,
+            db.USER_TASK_STATUS_STARTED,
+        ),
+    )
+    return cursor.rowcount
+
+
 def find_expired_reservations(limit: int = 100) -> list[tuple[int, int]]:
-    """(user_id, task_id) pairs whose reservation has lapsed unused."""
+    """(user_id, task_id) pairs whose reservation has lapsed unused.
+
+    A cycle whose CURRENT attempt already carries a live proof
+    (awaiting review or mid-verification) is skipped: that cycle is
+    owned by the reviewer, not by the clock.  Decided proofs of
+    earlier attempts do not count — their lapsed cycle releases
+    normally.
+    """
     with db.transaction() as conn:
         rows = conn.execute(
             "SELECT user_id, task_id FROM user_tasks "
             "WHERE status = ? AND reserved_until IS NOT NULL "
-            "AND reserved_until <= ? "
+            "AND julianday(reserved_until) IS NOT NULL "
+            "AND julianday(reserved_until) <= julianday(?) "
             "AND NOT EXISTS ("
-            "    SELECT 1 FROM task_submissions "
-            "    WHERE task_submissions.user_id = user_tasks.user_id "
-            "    AND task_submissions.task_id = user_tasks.task_id"
+            "    SELECT 1 FROM task_submissions s "
+            "    WHERE s.user_id = user_tasks.user_id "
+            "    AND s.task_id = user_tasks.task_id "
+            "    AND julianday(s.created_at) >= julianday(user_tasks.started_at) "
+            "    AND ("
+            "        s.approval_status = 'pending' "
+            "        OR (s.approval_status IS NULL AND s.status = 'submitted')"
+            "    )"
             ") ORDER BY reserved_until LIMIT ?",
             (db.USER_TASK_STATUS_STARTED, _utcnow_text(), limit),
         ).fetchall()
@@ -346,3 +488,128 @@ def sweep_expired_reservations(limit: int = 100) -> int:
                 task_id,
             )
     return released
+
+
+# ── In-service periodic sweeper (single-copy) ─────────────────────────
+
+# How often a RUNNING service flips lapsed cycles to the timeout
+# record with no user request involved.  The task's own execution
+# window (chosen timeout) is still evaluated by every reader
+# (start/submit) — this tick only keeps the persisted state (status +
+# freed capacity) current while the service is up.  Override with
+# RESERVATION_SWEEP_INTERVAL_SECONDS.
+SWEEP_INTERVAL_SECONDS = 30.0
+
+_sweeper_start_lock = threading.Lock()
+_sweep_tick_lock = threading.Lock()  # skip an overlapping in-process tick
+_sweeper_thread: threading.Thread | None = None
+_sweeper_stop = threading.Event()
+
+
+def _sweep_lock_path() -> str:
+    return f"{db.DB_PATH}.reservation_sweep.lock"
+
+
+def run_sweep_once() -> int | None:
+    """One guarded sweep tick — exactly one copy runs at a time.
+
+    Returns the released count, or ``None`` when the tick was SKIPPED:
+    an overlapping tick in this process still holds
+    ``_sweep_tick_lock``, or another process (bot.py and
+    serve_miniapp.py against the same database) holds the ``flock``
+    on ``<db>.reservation_sweep.lock``.  The lock guards duplicate
+    WORK; correctness never depends on it — each release is a
+    per-row compare-and-set inside its own BEGIN IMMEDIATE, so even a
+    lost lock cannot double-release a cycle.
+    """
+    if not _sweep_tick_lock.acquire(blocking=False):
+        logger.debug(
+            "Reservation sweep tick skipped: previous tick still running"
+        )
+        return None
+    lock_file = None
+    try:
+        try:
+            lock_file = open(_sweep_lock_path(), "a+", encoding="utf-8")
+        except OSError:
+            lock_file = None
+            logger.warning(
+                "Reservation sweep lock file unavailable; running this "
+                "tick unguarded (per-row CAS still protects correctness)"
+            )
+        if lock_file is not None and fcntl is not None:
+            try:
+                fcntl.flock(
+                    lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB
+                )
+            except OSError:
+                logger.debug(
+                    "Reservation sweep tick skipped: another process "
+                    "is sweeping"
+                )
+                return None
+        return sweep_expired_reservations()
+    finally:
+        if lock_file is not None:
+            if fcntl is not None:
+                try:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            lock_file.close()
+        _sweep_tick_lock.release()
+
+
+def _sweeper_loop(interval: float) -> None:
+    # First tick immediately (parity with the startup sweep), then on
+    # every interval until stop() — expiry keeps applying for as long
+    # as the service runs, without any request from the user.
+    while not _sweeper_stop.is_set():
+        try:
+            run_sweep_once()
+        except Exception:
+            logger.exception("Periodic reservation sweep failed")
+        if _sweeper_stop.wait(interval):
+            break
+
+
+def start_sweeper(interval_seconds: float | None = None) -> None:
+    """Start the in-service periodic sweeper (daemon).  Idempotent.
+
+    Mirrors ``rate_worker.start()``: one daemon thread per process;
+    the single-copy guarantees live in :func:`run_sweep_once` (thread
+    lock + flock), so bot.py and serve_miniapp.py running together
+    never sweep concurrently.
+    """
+    global _sweeper_thread
+    if interval_seconds is None:
+        raw = os.environ.get("RESERVATION_SWEEP_INTERVAL_SECONDS", "")
+        try:
+            interval_seconds = float(raw) if raw else SWEEP_INTERVAL_SECONDS
+        except ValueError:
+            interval_seconds = SWEEP_INTERVAL_SECONDS
+        if interval_seconds <= 0:
+            interval_seconds = SWEEP_INTERVAL_SECONDS
+    with _sweeper_start_lock:
+        if _sweeper_thread is not None and _sweeper_thread.is_alive():
+            return
+        _sweeper_stop.clear()
+        _sweeper_thread = threading.Thread(
+            target=_sweeper_loop,
+            args=(float(interval_seconds),),
+            name="taskcoin-reservation-sweeper",
+            daemon=True,
+        )
+        _sweeper_thread.start()
+    logger.info(
+        "Reservation sweeper started (interval=%.1fs)",
+        float(interval_seconds),
+    )
+
+
+def stop_sweeper(timeout: float = 2.0) -> None:
+    """Ask the periodic sweeper to stop (controlled shutdown/tests)."""
+    _sweeper_stop.set()
+    thread = _sweeper_thread
+    if thread is not None and thread.is_alive():
+        thread.join(timeout=timeout)

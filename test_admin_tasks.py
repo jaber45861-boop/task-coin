@@ -440,7 +440,9 @@ class TestTasksDetail(TasksTestBase):
         label — nothing else can leak into the card."""
         task_id = self._seed_task("عنوان", "وصف")
         _u, text, _m = self._view(f"ctl:tasks:v:{task_id}")
-        allowed = ("🆔", "📌", "📝", "💰", "⚡", "📡", "🔁", "📅")
+        # 🔢 = the execution-plan line (total / used / remaining) —
+        # an administrative label added with the request-form field.
+        allowed = ("🆔", "📌", "📝", "💰", "🔢", "⚡", "📡", "🔁", "📅")
         for line in text.splitlines():
             if not line or line == TASK_DETAIL_HEADER:
                 continue
@@ -453,6 +455,25 @@ class TestTasksDetail(TasksTestBase):
             "storage_key", "api_key",
         ):
             self.assertNotIn(forbidden, text.lower())
+
+    def test_11b_detail_shows_execution_plan_counts(self) -> None:
+        """The card carries the advertiser's TOTAL plan with the live
+        used/remaining counts; an unset (legacy) plan reads as
+        unlimited — never an invented number."""
+        task_id = self._seed_task("عنوان", "وصف")
+        with db.transaction() as conn:
+            conn.execute(
+                "UPDATE tasks SET max_executions = 7 WHERE id = ?",
+                (task_id,),
+            )
+        _u, text, _m = self._view(f"ctl:tasks:v:{task_id}")
+        self.assertIn("🔢 إجمالي التنفيذات: 7", text)
+        self.assertIn("المنفَّذ: 0", text)
+        self.assertIn("المتبقي: 7", text)
+
+        legacy_id = self._seed_task("قديمة", "وصف")
+        _u, legacy_text, _m = self._view(f"ctl:tasks:v:{legacy_id}")
+        self.assertIn("🔢 إجمالي التنفيذات: غير محدود", legacy_text)
 
 
 # ══════════════════════════════════════════════════════════════════

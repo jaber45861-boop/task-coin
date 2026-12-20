@@ -47,7 +47,10 @@ import logging
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 import db
+import platform_settings
+import task_channel_post
 import task_draft_store
+import wallet
 from config import ADMINS, CHANNELS, is_admin
 from task_capacity import (
     validate_max_executions,
@@ -56,6 +59,8 @@ from task_capacity import (
 from task_creation import (
     TaskCreationError,
     TaskSpec,
+    cost_breakdown,
+    cost_breakdown_lines,
     create_task_from_spec,
     parse_reward_units,
     reward_payload_value,
@@ -242,8 +247,9 @@ MSG_MAX_EXECUTIONS_PROMPT = (
 )
 MSG_RESERVATION_PROMPT = (
     "⏳ مدة حجز التنفيذ (بالدقائق):\n"
-    "المتاح للمنفّف لإكمال المهمة وإرسال الإثبات "
-    "(حتى أسبوع كامل = 10080 دقيقة)."
+    "المتاح للمنفّذ لإكمال المهمة وإرسال الإثبات\n"
+    "من 10 إلى 1440 دقيقة (24 ساعة)؛ الافتراضي 30 دقيقة.\n"
+    "مهلة تنفيذ فقط — مهلة مراجعة الإثبات منفصلة ولا تنتهي بها."
 )
 MSG_EDIT_PROMPT = "✏️ اختر ما تريد تعديله:"
 
@@ -553,6 +559,24 @@ def build_preview_text(draft: TaskDraft) -> str:
         f"💰 المكافأة: "
         f"{reward_value if reward_value is not None else '—'} USDT"
     )
+    # Roadmap-4 money picture — exactly what publishing will reserve
+    # (price × total plan + commission), identical integers to the
+    # admin's request-review detail.  Best-effort: a missing
+    # commission setting simply omits the breakdown lines.
+    try:
+        bp = platform_settings.get_required_setting(
+            platform_settings.ADVERTISER_COMMISSION
+        )
+        units = wallet.decimal_to_units(reward_value, field="reward")
+        lines.extend(
+            cost_breakdown_lines(
+                cost_breakdown(
+                    units, p.get("max_executions"), bp
+                )
+            )
+        )
+    except Exception:
+        logger.debug("Preview cost breakdown unavailable", exc_info=True)
     if p.get("repeat_policy") == db.REPEAT_POLICY_REPEATABLE:
         hours = p.get("repeat_hours")
         lines.append(f"🔁 التكرار: كل {hours} ساعة" if hours
@@ -573,7 +597,7 @@ def build_preview_text(draft: TaskDraft) -> str:
     lines.append(
         "⏳ مدة الحجز: "
         + (f"{minutes} دقيقة" if minutes is not None
-           else "غير محددة (بلا انتهاء)")
+           else "غير محددة (يُطبَّق30 دقيقة المعتمدة)")
     )
     return "\n".join(lines)
 
@@ -1025,6 +1049,9 @@ async def wizard_callback(update, context) -> None:
         else:
             await _safe_answer(query, MSG_PUBLISHED_TOAST)
             await _safe_edit(query, _published_text(task_id), None)
+            # PR #12 — the official-channel post exists only after the
+            # task exists and is approved.  Idempotent + best-effort.
+            await task_channel_post.publish_task(task_id)
         return
 
     # ── edit: menu / back / jump to a field ───────────────────────────

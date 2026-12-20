@@ -140,19 +140,26 @@ class TestRealApiData:
 
     def test_inactive_status_vocabulary_not_introduced(self):
         content = _tasks_js()
-        for banned in ("pending", "approved", "rejected",
-                       "reserved", "expired"):
+        # Approval/reservation internals stay banned; 'expired' is now
+        # a real catalog status (the restartable timeout record).
+        for banned in ("pending", "approved", "rejected", "reserved"):
             assert re.search(rf"\b{banned}\b", content) is None, \
                 f"banned status '{banned}' found in tasks.js"
 
-    def test_only_three_statuses_defined(self):
+    def test_status_labels_cover_backend_vocabulary(self):
+        """available / started / completed plus the restartable
+        'expired' timeout record the close fix introduced."""
         block = _tasks_js()
         match = re.search(
             r"STATUS_LABELS\s*=\s*\{(.*?)\}", block, re.DOTALL
         )
         assert match, "STATUS_LABELS missing"
         keys = re.findall(r"(\w+)\s*:", match.group(1))
-        assert keys == ["available", "started", "completed"]
+        assert keys == ["available", "started", "completed", "expired"]
+        assert "انتهت المهلة" in block
+        # the timeout record is restartable — same start path
+        assert "task.status === 'available' || task.status === 'expired'" \
+            in block
 
 
 # ════════════════════════════════════════════════════════════════════

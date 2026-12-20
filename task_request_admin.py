@@ -56,10 +56,14 @@ import math
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 import db
+import platform_settings
+import task_channel_post
 import task_request_store
 from config import is_admin
 from task_creation import (
     TaskCreationError,
+    cost_breakdown,
+    cost_breakdown_lines,
     create_task_from_spec,
     reward_units_to_text,
 )
@@ -297,6 +301,22 @@ def build_detail_text(request: TaskRequest) -> str:
         f"الهدف: {p.get('target_ref') or '—'}",
         f"المكافأة: {reward_text} USDT",
     ]
+    # Price-review picture (roadmap-4): the reviewer sees the SAME
+    # breakdown the advertiser saw — price × total plan + commission
+    # + the exact amount approving will reserve.  Integers only.
+    try:
+        bp = platform_settings.get_required_setting(
+            platform_settings.ADVERTISER_COMMISSION
+        )
+        lines.extend(
+            cost_breakdown_lines(
+                cost_breakdown(
+                    request.reward_units, request.max_executions, bp
+                )
+            )
+        )
+    except Exception:
+        logger.debug("Request cost breakdown unavailable", exc_info=True)
     if request.status == STATUS_APPROVED and request.published_task_id:
         lines.append(f"المهمة المنشورة: #{request.published_task_id}")
     if request.status in (STATUS_REJECTED, STATUS_CHANGES_REQUESTED):
@@ -565,6 +585,11 @@ async def _approve(query, actor: int, request_id: int) -> None:
             build_decided_text(approved, MSG_APPROVED),
             build_detail_keyboard(approved),
         )
+    # PR #12 — the OFFICIAL channel gets the task only NOW, after
+    # the final approval committed.  Best-effort: the module never
+    # raises, claims the post idempotently, and is a silent no-op
+    # until TASKCOIN_OFFICIAL_CHANNEL is configured.
+    await task_channel_post.publish_task(task_id)
     logger.info(
         "Task request approved: request_id=%s admin=%s task=%s",
         request_id, actor, task_id,
