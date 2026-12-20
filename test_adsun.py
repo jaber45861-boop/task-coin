@@ -1,0 +1,498 @@
+"""
+Adsun Integration Tests
+=======================
+
+Covered (the operator's twelve requirements):
+
+ 1. the Adsun card is mounted in the Tasks section   → UI test file
+ 2. a successful ad request fetches + delivers       → TestAdRequest
+ 3. HTTP 204 (no ad) is surfaced, nothing sent       → TestAdRequest
+ 4. an Adsun connection failure fails soft           → TestAdRequest
+ 5. a Telegram send failure fails soft               → TestAdRequest
+ 6. a valid callback credits exactly once            → TestRewardCallback
+ 7. a replayed callback adds nothing                 → TestRewardCallback
+ 8. a wrong secret is refused                        → TestRewardCallback
+ 9. wrong user / block data is refused               → TestRewardCallback
+10. failed verification never moves a balance        → TestRewardCallback
+11. existing tasks/deposits/withdrawals stay intact  → full suite run
+12. dedup survives a bot/module restart              → TestRestartDedup
+
+Plus the standing guards: identity comes only from initData, the
+cooldown defuses request spam, and no Adsun secret ever appears in
+any response.
+
+Run:
+    python -m pytest test_adsun.py -q
+"""
+
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+import importlib
+import json
+import os
+import time
+import urllib.parse
+import urllib.request
+import urllib.error
+
+import pytest
+
+import adsun_service
+import db
+import serve_miniapp
+import wallet
+
+from test_miniapp_auth import _TEST_BOT_TOKEN, _make_init_data
+
+# ── Constants (test-only values — never production secrets) ─────────
+
+INIT_DATA_HEADER = "X-Telegram-Init-Data"
+USER_A = 4401
+ADSUN_BLOCK = "50001"
+ADSUN_TOKEN = "pub-token-test-value"
+ADSUN_SECRET = "reward-secret-test-value"
+ADSUN_AMOUNT = "0.05"
+AMOUNT_UNITS = 5_000_000  #0.05 USDT at100_000_000 units/USDT
+
+AD_PAYLOAD = {
+    "text_html": "<b>Velo</b> — follow us\nAd. 18+",
+    "click_url": "https://short.example/AwJ8ughbhDH",
+    "button_name": "Follow us!",
+    "image_url": "https://cdn.example/ad.jpg",
+    "button_reward_name": "Claim reward!",
+    "reward_url": "https://short.example/DvvpNWxAtaG",
+}
+
+
+# ── Fixtures ────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def env(monkeypatch, tmp_path):
+    """Isolated DB + Adsun configuration + verified bot token."""
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", _TEST_BOT_TOKEN)
+    monkeypatch.setenv("ADSUN_API_TOKEN", ADSUN_TOKEN)
+    monkeypatch.setenv("ADSUN_BOT_BLOCK_ID", ADSUN_BLOCK)
+    monkeypatch.setenv("ADSUN_REWARD_SECRET", ADSUN_SECRET)
+    monkeypatch.setenv("ADSUN_REWARD_AMOUNT", ADSUN_AMOUNT)
+    db_path = str(tmp_path / "adsun.db")
+    monkeypatch.setattr(db, "DB_PATH", db_path)
+    db.init_db(db_path)
+    db.register_user(USER_A, "alice", "Alice")
+    adsun_service.reset_request_state()
+    yield db_path
+    adsun_service.reset_request_state()
+
+
+@pytest.fixture
+def client(env):
+    serve_miniapp.app.config["TESTING"] = True
+    return serve_miniapp.app.test_client()
+
+
+def _auth(user_id: int = USER_A) -> dict:
+    return {INIT_DATA_HEADER: _make_init_data(user_id=user_id)}
+
+
+# ── Adsun HTTP fake ─────────────────────────────────────────────────
+
+
+class _FakeResponse:
+    def __init__(self, status: int, payload=None):
+        self.status = status
+        self._body = (
+            b"" if payload is None
+            else json.dumps(payload).encode("utf-8")
+        )
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+    def read(self) -> bytes:
+        return self._body
+
+    def getcode(self) -> int:
+        return self.status
+
+
+def _mock_adsun(monkeypatch, status: int = 200, payload=None, fail=None):
+    """Replace urllib so /advbot answers deterministically.
+
+    Returns the capture dict holding the OUTBOUND request URL (the
+    one place the publisher token legitimately travels).
+    """
+    captured: dict = {}
+
+    def urlopen(request, timeout=None):
+        captured["url"] = request.full_url
+        captured["timeout"] = timeout
+        if fail is not None:
+            raise fail
+        return _FakeResponse(status, payload)
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    return captured
+
+
+# ── Bot sender fake (bound exactly like bot.py binds it) ────────────
+
+
+def _eager_scheduler(coroutine):
+    future: concurrent.futures.Future = concurrent.futures.Future()
+    try:
+        asyncio.run(coroutine)
+    except BaseException as exc:  # noqa: BLE001 — surfaced as send failure
+        future.set_exception(exc)
+    else:
+        future.set_result(None)
+    return future
+
+
+class _Sender:
+    """Async sender recording every delivery (or raising on demand)."""
+
+    def __init__(self, fail: bool = False):
+        self.calls: list[tuple[int, object]] = []
+        self.fail = fail
+
+    async def __call__(self, chat_id, ad):
+        if self.fail:
+            raise RuntimeError("telegram is down")
+        self.calls.append((chat_id, ad))
+
+
+@pytest.fixture
+def sender():
+    fake = _Sender()
+    adsun_service.bind(fake, _eager_scheduler)
+    yield fake
+    adsun_service.unbind()
+
+
+# ── State readers ───────────────────────────────────────────────────
+
+
+def _wallet_units(user_id: int = USER_A) -> int:
+    return wallet.wallet_units(user_id).available_units
+
+
+def _event_rows() -> list:
+    with db.get_connection() as conn:
+        return conn.execute(
+            "SELECT * FROM adsun_reward_events ORDER BY id"
+        ).fetchall()
+
+
+def _adsun_ledger_rows() -> list:
+    with db.get_connection() as conn:
+        return conn.execute(
+            "SELECT * FROM ledger WHERE reference_id LIKE 'adsun:%'"
+        ).fetchall()
+
+
+def _reward_query(**overrides) -> str:
+    params = {
+        "key": ADSUN_SECRET,
+        "userid": str(USER_A),
+        "block": ADSUN_BLOCK,
+        "timestamp": str(int(time.time())),
+    }
+    params.update(overrides)
+    return "/api/adsun/reward?" + urllib.parse.urlencode(params)
+
+
+# ════════════════════════════════════════════════════════════════════
+# A. Ad request — success /204 / network / send failures
+# ════════════════════════════════════════════════════════════════════
+
+
+class TestAdRequest:
+
+    def test_success_fetches_and_sends_ad(
+        self, client, env, monkeypatch, sender  # noqa: F811
+    ):
+        captured = _mock_adsun(monkeypatch, 200, AD_PAYLOAD)
+        response = client.post("/api/adsun/request", headers=_auth())
+        assert response.status_code == 200
+        data = response.get_json()
+        assert data["ok"] is True
+        assert "تم إرسال الإعلان" in data["message"]
+
+        # outbound Adsun call: verified identity only + config
+        url = captured["url"]
+        assert f"tgid={USER_A}" in url
+        assert f"blockid={ADSUN_BLOCK}" in url
+        assert urllib.parse.quote(ADSUN_TOKEN) in url
+        assert "language=ar" in url
+
+        # delivered to the AUTHENTICATED user's private chat with the
+        # original Adsun payload + both original URL buttons
+        assert len(sender.calls) == 1
+        chat_id, ad = sender.calls[0]
+        assert chat_id == USER_A
+        assert ad.text_html == AD_PAYLOAD["text_html"]
+        assert ad.image_url == AD_PAYLOAD["image_url"]
+        assert ad.buttons == (
+            (AD_PAYLOAD["button_name"], AD_PAYLOAD["click_url"]),
+            (AD_PAYLOAD["button_reward_name"], AD_PAYLOAD["reward_url"]),
+        )
+
+    def test_no_ad_http_204(
+        self, client, env, monkeypatch, sender  # noqa: F811
+    ):
+        _mock_adsun(monkeypatch, 204, None)
+        response = client.post("/api/adsun/request", headers=_auth())
+        assert response.status_code == 200
+        data = response.get_json()
+        assert data["ok"] is False
+        assert data["error"] == "no_ad"
+        assert "الإعلان غير متاح" in data["message"]
+        # nothing sent, nothing credited, cooldown NOT consumed
+        assert sender.calls == []
+        assert _wallet_units() == 0
+        assert adsun_service.request_allowed(USER_A) is True
+
+    def test_adsun_connection_failure(
+        self, client, env, monkeypatch, sender  # noqa: F811
+    ):
+        _mock_adsun(
+            monkeypatch,
+            fail=urllib.error.URLError("name or service not known"),
+        )
+        response = client.post("/api/adsun/request", headers=_auth())
+        assert response.status_code == 503
+        data = response.get_json()
+        assert data["ok"] is False
+        assert data["error"] == "adsun_unavailable"
+        assert "خطأ في الخدمة" in data["message"]
+        # the service failure never leaks the endpoint or the token
+        assert ADSUN_TOKEN not in response.get_data(as_text=True)
+        assert "adsun.io" not in response.get_data(as_text=True)
+        assert sender.calls == []
+
+    def test_telegram_send_failure(
+        self, client, env, monkeypatch  # noqa: F811
+    ):
+        _mock_adsun(monkeypatch, 200, AD_PAYLOAD)
+        failing = _Sender(fail=True)
+        adsun_service.bind(failing, _eager_scheduler)
+        try:
+            response = client.post("/api/adsun/request", headers=_auth())
+        finally:
+            adsun_service.unbind()
+        assert response.status_code == 502
+        data = response.get_json()
+        assert data["ok"] is False
+        assert data["error"] == "send_failed"
+        assert "محادثة البوت" in data["message"]
+        # a failed delivery consumed the cooldown (no send-spam) and
+        # credited nothing
+        assert adsun_service.request_allowed(USER_A) is False
+        assert _wallet_units() == 0
+
+    def test_identity_comes_from_initdata_only(
+        self, client, env, monkeypatch, sender  # noqa: F811
+    ):
+        """A body-supplied Telegram id can never redirect the ad."""
+        captured = _mock_adsun(monkeypatch, 200, AD_PAYLOAD)
+        response = client.post(
+            "/api/adsun/request",
+            headers=_auth(),
+            json={"user_id": 999_999_999, "tgid": 999_999_999},
+        )
+        assert response.status_code == 200
+        assert f"tgid={USER_A}" in captured["url"]
+        assert "999999999" not in captured["url"]
+        assert sender.calls[0][0] == USER_A
+
+    def test_cooldown_defuses_request_spam(
+        self, client, env, monkeypatch, sender  # noqa: F811
+    ):
+        _mock_adsun(monkeypatch, 200, AD_PAYLOAD)
+        first = client.post("/api/adsun/request", headers=_auth())
+        assert first.status_code == 200
+        second = client.post("/api/adsun/request", headers=_auth())
+        assert second.status_code == 429
+        assert second.get_json()["error"] == "cooldown"
+        assert len(sender.calls) == 1
+        # after the window the request is allowed again
+        real_now = adsun_service._now
+        monkeypatch.setattr(
+            adsun_service,
+            "_now",
+            lambda: real_now() + adsun_service.REQUEST_COOLDOWN_SECONDS + 1,
+        )
+        third = client.post("/api/adsun/request", headers=_auth())
+        assert third.status_code == 200
+        assert len(sender.calls) == 2
+
+    def test_unauthenticated_request_rejected(
+        self, client, env, monkeypatch, sender  # noqa: F811
+    ):
+        captured = _mock_adsun(monkeypatch, 200, AD_PAYLOAD)
+        response = client.post("/api/adsun/request")
+        assert response.status_code == 401
+        assert "url" not in captured  # Adsun was never called
+        assert sender.calls == []
+
+    def test_missing_configuration_fails_soft(
+        self, client, env, monkeypatch, sender  # noqa: F811
+    ):
+        monkeypatch.delenv("ADSUN_API_TOKEN", raising=False)
+        response = client.post("/api/adsun/request", headers=_auth())
+        assert response.status_code == 503
+        data = response.get_json()
+        assert data["ok"] is False
+        assert data["error"] == "not_configured"
+        assert sender.calls == []
+
+
+# ════════════════════════════════════════════════════════════════════
+# B. Reward callback — verify, credit once, refuse forgeries
+# ════════════════════════════════════════════════════════════════════
+
+
+class TestRewardCallback:
+
+    def test_valid_callback_credits_once(self, client, env):  # noqa: F811
+        response = client.get(_reward_query())
+        assert response.status_code == 200
+        data = response.get_json()
+        assert data["ok"] is True
+        assert data.get("duplicate") is not True
+
+        assert _wallet_units() == AMOUNT_UNITS
+        events = _event_rows()
+        assert len(events) == 1
+        assert events[0]["user_id"] == USER_A
+        assert events[0]["block_id"] == ADSUN_BLOCK
+        assert events[0]["amount_units"] == AMOUNT_UNITS
+        rows = _adsun_ledger_rows()
+        assert len(rows) == 1
+        assert rows[0]["entry_type"] == "credit"
+        assert rows[0]["amount_units"] == AMOUNT_UNITS
+        assert rows[0]["reference_type"] == "task"
+        assert rows[0]["reference_id"] == events[0]["event_key"]
+
+    def test_replayed_callback_adds_nothing(self, client, env):  # noqa: F811
+        first = client.get(_reward_query())
+        assert first.get_json()["ok"] is True
+        balance_after_first = _wallet_units()
+
+        replay = client.get(_reward_query())  # identical event
+        assert replay.status_code == 200
+        assert replay.get_json()["duplicate"] is True
+        assert _wallet_units() == balance_after_first
+        assert len(_event_rows()) == 1
+        assert len(_adsun_ledger_rows()) == 1
+
+    def test_wrong_secret_rejected(self, client, env):  # noqa: F811
+        response = client.get(_reward_query(key="not-the-secret"))
+        assert response.status_code == 403
+        assert response.get_json()["error"] == "invalid_secret"
+        assert _wallet_units() == 0
+        assert _event_rows() == []
+        # the presented secret is never echoed back
+        body = response.get_data(as_text=True)
+        assert "not-the-secret" not in body
+        assert ADSUN_SECRET not in body
+
+    def test_wrong_user_shape_rejected(self, client, env):  # noqa: F811
+        response = client.get(_reward_query(userid="not-a-number"))
+        assert response.status_code == 400
+        assert response.get_json()["error"] == "invalid_user"
+        assert _wallet_units() == 0
+
+    def test_wrong_block_rejected(self, client, env):  # noqa: F811
+        response = client.get(_reward_query(block="99999"))
+        assert response.status_code == 400
+        assert response.get_json()["error"] == "invalid_block"
+        assert _wallet_units() == 0
+        assert _event_rows() == []
+
+    def test_stale_or_future_timestamp_rejected(self, client, env):  # noqa: F811
+        future = str(int(time.time()) + 86_400)
+        stale = str(int(time.time()) - 60 * 24 * 3600)
+        for ts in (future, stale):
+            response = client.get(_reward_query(timestamp=ts))
+            assert response.status_code == 400
+            assert response.get_json()["error"] == "invalid_timestamp"
+        assert _wallet_units() == 0
+        assert _event_rows() == []
+
+    def test_failed_verification_keeps_balance_untouched(
+        self, client, env  # noqa: F811
+    ):
+        """Every rejection path — zero balance/ledger/event writes."""
+        before = _wallet_units()
+        rejections = [
+            _reward_query(key="bad"),
+            _reward_query(block="00000"),
+            _reward_query(userid="42.5"),
+            _reward_query(timestamp="soon"),
+        ]
+        for url in rejections:
+            response = client.get(url)
+            assert response.status_code >= 400
+            assert response.get_json()["ok"] is False
+        assert _wallet_units() == before
+        assert _event_rows() == []
+        assert _adsun_ledger_rows() == []
+
+    def test_missing_configuration_refuses_credit(
+        self, client, env, monkeypatch  # noqa: F811
+    ):
+        monkeypatch.delenv("ADSUN_REWARD_SECRET", raising=False)
+        response = client.get(_reward_query())
+        assert response.status_code == 503
+        assert response.get_json()["error"] == "not_configured"
+        assert _wallet_units() == 0
+
+    def test_callback_auto_registers_missing_user(
+        self, client, env  # noqa: F811
+    ):
+        """A verified event for a user with no row is still credited."""
+        stranger = 424_242
+        assert db.get_user(stranger) is None
+        response = client.get(_reward_query(userid=str(stranger)))
+        assert response.status_code == 200
+        assert response.get_json()["ok"] is True
+        assert db.get_user(stranger) is not None
+        assert _wallet_units(stranger) == AMOUNT_UNITS
+        assert _wallet_units(USER_A) == 0
+
+
+# ════════════════════════════════════════════════════════════════════
+# C. Restart-proof dedup (requirement12)
+# ════════════════════════════════════════════════════════════════════
+
+
+class TestRestartDedup:
+
+    def test_dedup_survives_restart(self, client, env, monkeypatch):  # noqa: F811
+        first = client.get(_reward_query())
+        assert first.get_json()["ok"] is True
+        assert _wallet_units() == AMOUNT_UNITS
+
+        # Simulate a bot/module restart: reload wipes ALL in-memory
+        # module state (cooldown bookkeeping, bindings) — the dedup
+        # must come back purely from SQLite.
+        importlib.reload(adsun_service)
+        reloaded_sender = _Sender()
+        adsun_service.bind(reloaded_sender, _eager_scheduler)
+        try:
+            replay = client.get(_reward_query())
+        finally:
+            adsun_service.unbind()
+        assert replay.status_code == 200
+        assert replay.get_json()["duplicate"] is True
+        assert _wallet_units() == AMOUNT_UNITS
+        assert len(_event_rows()) == 1
+        assert len(_adsun_ledger_rows()) == 1
+        # nothing was re-sent either (reward flow never pages the bot)
+        assert reloaded_sender.calls == []

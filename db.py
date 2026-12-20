@@ -1932,6 +1932,32 @@ def init_db(db_path: str | None = None) -> None:
                 updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        # Adsun rewarded-ad events: one row per VERIFIED reward
+        # callback, keyed by a UNIQUE event id (adsun:block:user:ts).
+        # Additive + startup-safe (CREATE TABLE IF NOT EXISTS): the
+        # insert runs inside the SAME transaction as the wallet credit
+        # and the ledger entry, so this table is the dedup authority
+        # for "one reward per event" — it survives restarts because
+        # the uniqueness lives in SQLite, not in process memory.  No
+        # secrets, no ad payloads and no Telegram transport data are
+        # ever stored here.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS adsun_reward_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_key TEXT NOT NULL UNIQUE,
+                user_id INTEGER NOT NULL,
+                block_id TEXT NOT NULL,
+                reward_timestamp INTEGER NOT NULL,
+                amount_units INTEGER NOT NULL CHECK (amount_units > 0),
+                status TEXT NOT NULL CHECK (status IN ('credited')),
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (user_id) REFERENCES users(user_id)
+            )
+        """)
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_adsun_reward_events_user
+            ON adsun_reward_events (user_id, id DESC)
+        """)
         # Seed the audited defaults for keys that have no row yet.
         # The key -> default registry is the single source of truth in
         # ``platform_settings``; the import is function-local on purpose
