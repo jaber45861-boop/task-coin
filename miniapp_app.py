@@ -52,10 +52,12 @@ def create_mini_app() -> Flask:
     - ``withdrawal_bp`` — withdrawal methods + create
     - ``deposit_bp``    — deposit methods, intent, payment proof
     - ``social_bp``     — YouTube OAuth linking + linked accounts
+    - ``adsun_bp``      — rewarded-ad request + Adsun Reward URL
     """
     # Imported lazily so importing this module never pulls the whole
     # route stack (and its dependencies) into a caller that only needs
     # the static-file app.
+    from adsun_routes import adsun_bp
     from deposit_routes import deposit_bp
     from social_routes import social_bp
     from task_routes import tasks_bp
@@ -70,6 +72,7 @@ def create_mini_app() -> Flask:
     mini_app.register_blueprint(withdrawal_bp)
     mini_app.register_blueprint(deposit_bp)
     mini_app.register_blueprint(social_bp)
+    mini_app.register_blueprint(adsun_bp)
 
     @mini_app.route("/")
     def mini_app_index():

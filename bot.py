@@ -41,6 +41,7 @@ from waitress import create_server
 
 import db
 import miniapp_app
+import adsun_service
 import admin_control
 import admin_review_queue
 import admin_task_wizard
@@ -1738,6 +1739,36 @@ def _run_telegram_bot(application: Application, stop_event: threading.Event) -> 
     task_request_notifications.bind(
         _admin_notifier, _schedule_notification
     )
+    # Adsun rewarded ads («شاهد إعلان واربح»): a DEDICATED raw
+    # transport — the ad must ride HTML parse mode + protect_content
+    # with Adsun's own URL buttons, so it deliberately reuses no
+    # text/photo notifier.  Bound only while this bot loop runs.
+    async def _send_adsun_ad(chat_id: int, ad) -> None:
+        markup = InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton(text=label, url=url)]
+                for label, url in ad.buttons
+            ]
+        )
+        if ad.image_url:
+            await application.bot.send_photo(
+                chat_id=chat_id,
+                photo=ad.image_url,
+                caption=ad.text_html,
+                parse_mode="HTML",
+                reply_markup=markup,
+                protect_content=True,
+            )
+        else:
+            await application.bot.send_message(
+                chat_id=chat_id,
+                text=ad.text_html,
+                parse_mode="HTML",
+                reply_markup=markup,
+                protect_content=True,
+            )
+
+    adsun_service.bind(_send_adsun_ad, _schedule_notification)
 
     def _error_callback(exc: TelegramError) -> None:
         application.create_task(application.process_error(error=exc, update=None))
@@ -1777,6 +1808,7 @@ def _run_telegram_bot(application: Application, stop_event: threading.Event) -> 
         withdrawal_notifications.unbind()
         deposit_notifications.unbind()
         task_request_notifications.unbind()
+        adsun_service.unbind()
         try:
             loop.run_until_complete(loop.shutdown_asyncgens())
         finally:
