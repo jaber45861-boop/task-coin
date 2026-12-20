@@ -29,6 +29,10 @@ check for the 30-minute default:
 8. ``test_startup_sweep_continues_after_restart`` — deadlines that
    pass while the service is down are released by the startup sweep
    wired into both entrypoints.
+9. ``TestPeriodicSweeper`` — the in-service PERIODIC sweeper flips
+   lapsed cycles while the service runs with NO user request at all,
+   never touches a live proof (pending / mid-verification), and its
+   tick is single-copy (flock + in-process lock).
 
 Everything runs against a temporary SQLite file; no production wallet
 or ledger is ever touched.
@@ -36,8 +40,10 @@ or ledger is ever touched.
 
 from __future__ import annotations
 
+import time
 from datetime import datetime, timedelta, timezone
 
+import task_capacity
 import db
 import serve_miniapp
 import wallet
@@ -703,3 +709,96 @@ class TestMigrationBackfill:
         assert _row(USER_D, tid)["reserved_until"] == (
             "2026-01-01T00:30:00+00:00"
         )
+
+
+# ════════════════════════════════════════════════════════════════════
+# Periodic in-service sweeper (expiry applies BY ITSELF while the
+# service runs — no startup check, no user request)
+# ════════════════════════════════════════════════════════════════════
+
+
+class TestPeriodicSweeper:
+    def test_periodic_sweeper_expires_without_any_user_request(
+        self, monkeypatch, tmp_path
+    ):
+        """The running service flips a lapsed cycle to 'expired' on
+        its own — after this setup not a single request is made."""
+        _env(monkeypatch, tmp_path)
+        c = _client()
+        tid = _create_task()
+        _start(c, tid, USER_B)  # last user action of the scenario
+        _force_lapsed(tid, [USER_B])
+
+        task_capacity.start_sweeper(interval_seconds=0.05)
+        try:
+            deadline = time.time() + 3.0
+            while time.time() < deadline:
+                if (
+                    _row(USER_B, tid)["status"]
+                    == db.USER_TASK_STATUS_EXPIRED
+                ):
+                    break
+                time.sleep(0.02)
+        finally:
+            task_capacity.stop_sweeper()
+
+        row = _row(USER_B, tid)
+        assert row["status"] == db.USER_TASK_STATUS_EXPIRED
+        assert row["started_at"] is not None
+        assert row["reserved_until"] is not None
+        assert claimed_capacity(tid) == 0
+        # budget claim released too (read-side effect of the expiry)
+        assert task_budget(tid)["reserved_units"] == 0
+
+        # Both entrypoints start this sweeper alongside rate_worker.
+        for source in ("bot.py", "serve_miniapp.py"):
+            with open(source, encoding="utf-8") as fh:
+                assert "start_sweeper(" in fh.read(), source
+
+    def test_sweeper_never_releases_a_live_proof(
+        self, monkeypatch, tmp_path
+    ):
+        """A pending review and an in-flight verification survive the
+        periodic tick even with deadlines far in the past."""
+        _env(monkeypatch, tmp_path)
+        c = _client()
+        tid = _create_task()
+
+        # live proof 1: awaiting the reviewer's decision
+        _start(c, tid, USER_B)
+        assert _submit(c, tid, USER_B).status_code == 200
+        # live proof 2: auto verification still in flight
+        _start(c, tid, USER_C)
+        with db.get_connection() as conn:
+            conn.execute(
+                "INSERT INTO task_submissions "
+                "(user_id, task_id, attempt_number, status, "
+                " idempotency_key) VALUES (?, ?, 1, 'submitted', ?)",
+                (USER_C, tid, "live-inflight"),
+            )
+        _force_lapsed(tid, [USER_B, USER_C])
+
+        released = task_capacity.run_sweep_once()
+        assert released == 0
+        for uid in (USER_B, USER_C):
+            assert _row(uid, tid)["status"] == db.USER_TASK_STATUS_STARTED
+
+    def test_sweep_tick_is_single_copy(self, monkeypatch, tmp_path):
+        """While another process holds the sweep flock, the tick
+        skips entirely (no second settlement copy runs)."""
+        _env(monkeypatch, tmp_path)
+        _create_task()
+        try:
+            import fcntl
+        except ImportError:  # pragma: no cover — POSIX CI has it
+            import unittest
+
+            raise unittest.SkipTest("fcntl unavailable")
+        lock_path = task_capacity._sweep_lock_path()
+        with open(lock_path, "a+", encoding="utf-8") as holder:
+            fcntl.flock(holder.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # another "process" (separate fd) owns the lock → skip
+            assert task_capacity.run_sweep_once() is None
+            fcntl.flock(holder.fileno(), fcntl.LOCK_UN)
+        # lock released → the tick runs normally (0 rows here)
+        assert task_capacity.run_sweep_once() == 0

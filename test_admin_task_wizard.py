@@ -1299,14 +1299,18 @@ class TestExecutionLimitsInWizard(WizardTestBase):
         self._press(f"atw:{draft_id}:edit:reservation_minutes")
         # Malformed values AND anything beyond the approved 30-minute
         # ceiling (the edit step enforces the same bound as creation).
-        for bad in ("0", "-1", "abc", "2.5", "31", "90", "10081"):
+        for bad in (
+            "0", "-1", "abc", "2.5",
+            "10", "15", "25",  # shorter than the fixed window
+            "31", "90", "10081",  # longer than the fixed window
+        ):
             with self.subTest(value=bad):
                 self._send(bad)
                 self.assertEqual(
                     self._step(draft_id),
                     admin_task_wizard.STEP_RESERVATION,
                 )
-        self._send("25")
+        self._send("30")
         self.assertEqual(
-            self._payload(draft_id)["reservation_minutes"], 25
+            self._payload(draft_id)["reservation_minutes"], 30
         )

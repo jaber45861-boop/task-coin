@@ -66,4 +66,9 @@ if __name__ == "__main__":
     # rate_store.get_current_quote — never a stale trusted quote).
     import rate_worker
     rate_worker.start()
+    # Keep the persisted timeout state current while the web server
+    # runs: the periodic sweeper (single-copy — in-process tick lock
+    # plus a cross-process flock shared with bot.py) flips cycles
+    # whose fixed 30-minute window closed, with no user request.
+    task_capacity.start_sweeper()
     app.run(host=host, port=port, debug=False)

@@ -1910,6 +1910,12 @@ def main() -> None:
     import rate_worker
     rate_worker.start()
 
+    # Keep the persisted timeout state current while the bot runs:
+    # the periodic sweeper (single-copy — in-process tick lock plus a
+    # cross-process flock shared with serve_miniapp) flips cycles
+    # whose fixed 30-minute window closed, with no user request.
+    task_capacity.start_sweeper()
+
     app = ApplicationBuilder().token(token).build()
 
     # Clear legacy command menus registered by earlier bot versions.

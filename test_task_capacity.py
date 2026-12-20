@@ -129,7 +129,6 @@ class TestExecutionLimitValidation(unittest.TestCase):
         self.assertEqual(validate_max_executions("500"), 500)
         self.assertEqual(validate_reservation_minutes(30), 30)
         self.assertEqual(validate_reservation_minutes("30"), 30)
-        self.assertEqual(validate_reservation_minutes(10), 10)
 
     def test_zero_rejected(self):
         for bad in (0, "0", 0.0, False):
@@ -157,13 +156,14 @@ class TestExecutionLimitValidation(unittest.TestCase):
     def test_ceiling_enforced(self):
         with self.assertRaises(ValueError):
             validate_max_executions(MAX_EXECUTIONS_CEILING + 1)
-        # Product ceiling:30 minutes, no exception setting exists —
-        # every value above it is rejected at every write surface.
+        # Fixed product window: 30 minutes for EVERY attempt, no
+        # exception setting exists — shorter (10/15) and longer
+        # values are both rejected at every write surface.
         with self.assertRaises(ValueError):
             validate_reservation_minutes(RESERVATION_MINUTES_CEILING + 1)
-        for over in (31, 45, 60, 7 * 24 * 60):
+        for not_fixed in (1, 10, 15, 29, 31, 45, 60, 7 * 24 * 60):
             with self.assertRaises(ValueError):
-                validate_reservation_minutes(over)
+                validate_reservation_minutes(not_fixed)
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -324,30 +324,22 @@ class TestReservationExpiry(CapacityTestBase):
                 is_reservation_expired({"reserved_until": bad}, task)
             )
 
-    def test_deadline_is_derived_from_the_task_policy(self):
-        # A below-cap policy is honoured as-is...
-        self.assertEqual(
-            reservation_deadline(
-                {"reservation_minutes": 15}, "2026-01-01T00:00:00+00:00"
-            ),
-            "2026-01-01T00:15:00+00:00",
-        )
-        # ...an oversized legacy policy is clamped to the approved
-        # 30-minute window (product ceiling; no exception exists)...
-        self.assertEqual(
-            reservation_deadline(
-                {"reservation_minutes": 60}, "2026-01-01T00:00:00+00:00"
-            ),
-            "2026-01-01T00:30:00+00:00",
-        )
-        # Unset policy → the fixed 30-minute execution window, never
-        # "never expires" (the freeze this fix removes).
-        self.assertEqual(
-            reservation_deadline(
-                {"reservation_minutes": None}, "2026-01-01T00:00:00+00:00"
-            ),
-            "2026-01-01T00:30:00+00:00",
-        )
+    def test_deadline_is_the_fixed_30_minute_window(self):
+        # THE fixed product window: every attempt — whatever the
+        # legacy task field says (or fails to say) — expires exactly
+        # 30 minutes after its start.  Never 10, never 15, never a
+        # week; never "never expires".
+        for policy in (None, 10, 15, 60, {"garbage": True}):
+            self.assertEqual(
+                reservation_deadline(
+                    {"reservation_minutes": policy}
+                    if not isinstance(policy, dict)
+                    else policy,
+                    "2026-01-01T00:00:00+00:00",
+                ),
+                "2026-01-01T00:30:00+00:00",
+                policy,
+            )
 
     def test_sweep_releases_every_lapsed_reservation(self):
         tid = _task(max_executions=10, reservation_minutes=30)
@@ -476,19 +468,25 @@ class TestLegacyCompatibility(CapacityTestBase):
             db.get_user_task(1, tid)["status"], db.USER_TASK_STATUS_STARTED
         )
 
-    def test_migration_normalizes_overlong_reservation_policy(self):
-        """The product ceiling rewrites legacy >30 task policies once
-        (idempotent: a compliant value never moves)."""
-        tid = _task(max_executions=3, reservation_minutes=45)
-        self.assertEqual(db.get_task(tid)["reservation_minutes"], 45)
-        db.init_db(self.db_path)
-        self.assertEqual(db.get_task(tid)["reservation_minutes"], 30)
-        db.init_db(self.db_path)
-        self.assertEqual(db.get_task(tid)["reservation_minutes"], 30)
+    def test_migration_normalizes_reservation_policy_to_fixed_30(self):
+        """The fixed window rewrites ANY legacy task policy (long AND
+        short: 45 → 30, 15 → 30) once — idempotent: a converged30
+        never moves."""
+        for legacy in (45, 15):
+            tid = _task(max_executions=3, reservation_minutes=legacy)
+            self.assertEqual(
+                db.get_task(tid)["reservation_minutes"], legacy
+            )
+            db.init_db(self.db_path)
+            self.assertEqual(db.get_task(tid)["reservation_minutes"], 30)
+            db.init_db(self.db_path)
+            self.assertEqual(db.get_task(tid)["reservation_minutes"], 30)
 
     def test_migration_is_additive_and_idempotent(self):
-        """Re-running init_db must not disturb existing rows."""
-        tid = _task(max_executions=3, reservation_minutes=15)
+        """Re-running init_db must not disturb existing rows (the
+        fixed-window pass only rewrites values that are not yet the
+        converged 30)."""
+        tid = _task(max_executions=3, reservation_minutes=30)
         before = db.get_task(tid)
         db.init_db(self.db_path)          # second run
         db.init_db(self.db_path)          # third run
@@ -610,12 +608,12 @@ class TestLimitsReachTheTaskRow(CapacityTestBase):
             reward=10,
             approver_id=1,
             max_executions=7,
-            reservation_minutes=20,
+            reservation_minutes=30,  # the fixed window is the only value
         )
         tid = create_task_from_spec(spec)
         task = db.get_task(tid)
         self.assertEqual(task["max_executions"], 7)
-        self.assertEqual(task["reservation_minutes"], 20)
+        self.assertEqual(task["reservation_minutes"], 30)
 
     def test_task_spec_without_limits_stays_legacy(self):
         """A spec that carries no limits keeps the legacy behaviour."""

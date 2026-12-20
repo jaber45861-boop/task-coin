@@ -525,7 +525,7 @@ class TestRepeatIntervals:
 class TestExecutionLimits:
     @pytest.mark.parametrize("executions, minutes", [
         (100, 30),
-        (1, 10),
+        (1, 30),
         (1_000_000, 30),
     ])
     def test_all_four_together_accepted(self, env, executions, minutes):
@@ -551,7 +551,8 @@ class TestExecutionLimits:
             _create(repeat_policy="repeatable", repeat_hours=6,
                     max_executions=bad)
 
-    @pytest.mark.parametrize("bad", [0, -10, "abc", 2.5, True])
+    @pytest.mark.parametrize(
+        "bad", [0, -10, "abc", 2.5, True, 10, 15])
     def test_reservation_minutes_rejected(self, env, bad):
         with pytest.raises(TaskRequestError, match="reservation_minutes"):
             _create(repeat_policy="repeatable", repeat_hours=6,

@@ -802,7 +802,7 @@ class TestExecutionLimits:
 
     @pytest.mark.parametrize("executions, minutes", [
         (100, 30),
-        (1, 10),
+        (1, 30),
         (1_000_000, 30),
     ])
     def test_all_four_together_accepted(self, client, executions, minutes):
@@ -829,7 +829,8 @@ class TestExecutionLimits:
             max_executions=bad,
         ).status_code == 400
 
-    @pytest.mark.parametrize("bad", [0, -10, "abc", 2.5, True])
+    @pytest.mark.parametrize(
+        "bad", [0, -10, "abc", 2.5, True, 10, 15])
     def test_reservation_minutes_rejected(self, client, bad):
         assert self._post(
             client, repeat_policy="repeatable", repeat_hours=6,

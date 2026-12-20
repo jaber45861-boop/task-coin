@@ -25,6 +25,13 @@ pay exactly once and re-settlement must never duplicate a refund.
    close with BOTH a pending proof and an in-flight verification,
    decide everything: final budget shows nothing reserved, nothing
    unowed, nothing stuck.
+7. ``test_settlement_retry_after_first_failure_succeeds`` — the
+   verdict commits, the settlement blows up once, and retrying the
+   SAME decision re-runs only the settlement (never the decision):
+   money lands exactly once.
+8. ``test_retry_never_duplicates_a_ledger_entry`` — hammering every
+   retry surface (decision replay, direct settlement, store-level
+   re-write) keeps exactly ONE refund row and one wallet movement.
 
 Every scenario runs against a temporary SQLite file — no production
 wallet or ledger is ever touched.
@@ -35,6 +42,7 @@ from __future__ import annotations
 import json
 
 import db
+import task_settlement
 from manual_task import ManualReviewService
 from task_capacity import claimed_capacity
 from task_settlement import (
@@ -42,6 +50,7 @@ from task_settlement import (
     settle_task_if_closed,
     task_budget,
 )
+from task_submission import TaskSubmissionService
 from task_submission_store import TaskSubmissionStore
 
 from test_task_timeout_settlement import (
@@ -394,3 +403,153 @@ class TestNothingStuckAfterAllVerdicts:
             assert settle_task_close(tid, reason="final", connection=conn) == 0
         assert len(_refund_rows(tid)) == 1
         assert _available(USER_A) - advertiser_before == REWARD
+
+
+# ════════════════════════════════════════════════════════════════════
+# Retry contract: verdict committed + settlement failed → retry the
+# settlement ONLY — never the decision, never a second refund
+# ════════════════════════════════════════════════════════════════════
+
+
+class TestSettlementRetry:
+    @staticmethod
+    def _flaky_settlement(monkeypatch, failures: int):
+        """Replace the hook with one that raises `failures` times
+        (simulating a crashed settlement AFTER the verdict commit),
+        then delegates to the real implementation."""
+        real = task_settlement.settle_task_if_closed
+        calls = {"n": 0}
+
+        def flaky(task_id, *, reason):
+            calls["n"] += 1
+            if calls["n"] <= failures:
+                raise RuntimeError("injected settlement failure")
+            return real(task_id, reason=reason)
+
+        monkeypatch.setattr(
+            task_settlement, "settle_task_if_closed", flaky
+        )
+        return calls
+
+    @staticmethod
+    def _closed_task_with_pending_proof(c):
+        tid = _create_task()
+        _start(c, tid, USER_B)
+        assert _submit(c, tid, USER_B).status_code == 200
+        assert _close(c, tid, "archive").status_code == 200
+        assert _refund_rows(tid) == []  # obligation withheld at close
+        return tid
+
+    def test_settlement_retry_after_first_failure_succeeds(
+        self, monkeypatch, tmp_path
+    ):
+        from test_task_timeout_settlement import _env
+
+        _env(monkeypatch, tmp_path)
+        c = _client()
+        tid = self._closed_task_with_pending_proof(c)
+        sid = _pending_submission(tid)
+        advertiser_before = _available(USER_A)
+        calls = self._flaky_settlement(monkeypatch, failures=1)
+
+        # Attempt 1: the verdict COMMITS, then the settlement blows up.
+        try:
+            ManualReviewService.decide(USER_A, tid, sid, approve=False)
+            raise AssertionError("expected the injected failure")
+        except RuntimeError as exc:
+            assert "injected settlement failure" in str(exc)
+
+        # Verdict is durable (decided exactly once), money not moved.
+        record = TaskSubmissionStore.get_submission(sid)
+        assert record.approval_status == db.SUBMISSION_APPROVAL_REJECTED
+        assert record.status == db.SUBMISSION_STATUS_FAILED
+        assert _available(USER_A) == advertiser_before
+        assert _refund_rows(tid) == []
+
+        # Retry the SAME decision: the CAS-loses branch re-runs ONLY
+        # the settlement — the decision itself never repeats.
+        outcome = ManualReviewService.decide(
+            USER_A, tid, sid, approve=False
+        )
+        assert outcome.state == "rejected"
+        assert calls["n"] >= 2
+
+        # Money landed exactly once; verdict still the same single one.
+        assert _available(USER_A) - advertiser_before == REWARD
+        assert len(_refund_rows(tid)) == 1
+        record = TaskSubmissionStore.get_submission(sid)
+        assert record.approval_status == db.SUBMISSION_APPROVAL_REJECTED
+        assert record.status == db.SUBMISSION_STATUS_FAILED
+        assert _count_submissions(tid) == 1  # no decision/claim cloned
+
+    def test_retry_never_duplicates_a_ledger_entry(
+        self, monkeypatch, tmp_path
+    ):
+        from test_task_timeout_settlement import _env
+
+        _env(monkeypatch, tmp_path)
+        c = _client()
+        tid = self._closed_task_with_pending_proof(c)
+        sid = _pending_submission(tid)
+        key = TaskSubmissionStore.get_submission(sid).idempotency_key
+        advertiser_before = _available(USER_A)
+        calls = self._flaky_settlement(monkeypatch, failures=2)
+
+        # Two failed settlement attempts around the committed verdict…
+        for _ in range(2):
+            try:
+                ManualReviewService.decide(
+                    USER_A, tid, sid, approve=False
+                )
+                raise AssertionError("expected the injected failure")
+            except RuntimeError:
+                pass
+        assert _refund_rows(tid) == []
+
+        # …then every retry surface succeeds and may re-run the hook:
+        # (a) the decision replay,
+        ManualReviewService.decide(USER_A, tid, sid, approve=False)
+        assert len(_refund_rows(tid)) == 1
+        # (b) the store-level terminal re-write (auto path),
+        assert (
+            TaskSubmissionStore.record_verification_result(
+                sid, db.SUBMISSION_STATUS_FAILED, "verifier mismatch"
+            )
+            is None
+        )
+        # (c) the idempotent submit replay path,
+        replayed = TaskSubmissionService.replay_result(
+            USER_B, tid, key
+        )
+        assert replayed is not None
+        assert replayed.status.value == "failed"
+        # (d) a direct settlement.
+        with db.transaction() as conn:
+            assert (
+                settle_task_close(tid, reason="retry", connection=conn)
+                == 0
+            )
+
+        # Regardless of all those re-runs: ONE refund row, ONE wallet
+        # movement, one rejected verdict, one submission.
+        assert calls["n"] >= 3
+        assert _available(USER_A) - advertiser_before == REWARD
+        assert len(_refund_rows(tid)) == 1
+        record = TaskSubmissionStore.get_submission(sid)
+        assert record.approval_status == db.SUBMISSION_APPROVAL_REJECTED
+        assert record.status == db.SUBMISSION_STATUS_FAILED
+        assert _count_submissions(tid) == 1
+        budget = task_budget(tid)
+        assert budget["refunded_units"] == REWARD
+        assert budget["refundable_units"] == 0
+
+
+def _count_submissions(tid: int) -> int:
+    with db.get_connection() as conn:
+        return int(
+            conn.execute(
+                "SELECT COUNT(*) AS c FROM task_submissions "
+                "WHERE task_id = ?",
+                (tid,),
+            ).fetchone()["c"]
+        )

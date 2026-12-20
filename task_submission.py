@@ -381,6 +381,21 @@ class TaskSubmissionService:
                     status=VerificationStatus.ERROR,
                     reason=IN_PROGRESS_REASON,
                 )
+        # A failed/error replay may be retrying AFTER its post-close
+        # settlement failed once (the verdict persisted, the refund
+        # did not).  settle_task_if_closed is idempotent and exits on
+        # a cheap read for open tasks, so re-running it here lets the
+        # SAME idempotent submit retry finish the money movement —
+        # never repeating the verdict or a ledger entry.
+        if record.status in (
+            db.SUBMISSION_STATUS_FAILED,
+            db.SUBMISSION_STATUS_ERROR,
+        ):
+            from task_settlement import settle_task_if_closed
+
+            settle_task_if_closed(
+                task_id, reason=f"proof_{record.status}_after_close"
+            )
         return _result_from_record(record)
 
     # ── Completion stamping (MT-TASK-04) ──────────────────────────

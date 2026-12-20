@@ -200,13 +200,23 @@ class TaskSubmissionStore:
         """Persist a terminal verification outcome (CAS on 'submitted').
 
         Only a record still in 'submitted' state transitions; a second
-        writer can never overwrite an existing outcome.  Returns the
-        updated record, or ``None`` when the record was not found or
-        already terminal.
+        writer can never overwrite an existing outcome — RETRYING this
+        call never repeats a decision.  Returns the updated record, or
+        ``None`` when the record was not found or already terminal.
+
+        Retry contract for the settlement hook: if the verdict WAS
+        committed but the post-close settlement failed, the retry
+        finds the record already terminal (CAS loses) and re-runs the
+        (idempotent) settlement HERE — same verdict, never a second
+        refund — while a fresh terminal write runs it after the CAS
+        wins.  ``settle_task_if_closed`` recomputes from committed
+        rows inside BEGIN IMMEDIATE, so the first call pays at most
+        once and every later call computes zero.
         """
         if status not in _TERMINAL_STATUSES:
             raise ValueError(f"invalid submission status: {status!r}")
         task_id: int | None = None
+        transitioned = False
         with db.transaction(db_path) as conn:
             cursor = conn.execute(
                 "UPDATE task_submissions "
@@ -219,14 +229,41 @@ class TaskSubmissionStore:
                     db.SUBMISSION_STATUS_SUBMITTED,
                 ),
             )
-            if cursor.rowcount != 1:
-                return None
-            owner = conn.execute(
-                "SELECT task_id FROM task_submissions "
-                "WHERE submission_id = ?",
-                (submission_id,),
-            ).fetchone()
-            task_id = owner["task_id"] if owner is not None else None
+            transitioned = cursor.rowcount == 1
+            existing_status = status
+            if not transitioned:
+                # CAS lost (retry or concurrent writer): read the
+                # EXISTING verdict — the decision is final, but a
+                # failed/error outcome may still owe a settlement
+                # re-run to a task that closed in between.
+                owner = conn.execute(
+                    "SELECT task_id, status FROM task_submissions "
+                    "WHERE submission_id = ?",
+                    (submission_id,),
+                ).fetchone()
+                if owner is None:
+                    return None  # record vanished — nothing to settle
+                task_id = owner["task_id"]
+                existing_status = owner["status"]
+            else:
+                owner = conn.execute(
+                    "SELECT task_id FROM task_submissions "
+                    "WHERE submission_id = ?",
+                    (submission_id,),
+                ).fetchone()
+                task_id = owner["task_id"] if owner is not None else None
+        if not transitioned:
+            if task_id is not None and existing_status in (
+                db.SUBMISSION_STATUS_FAILED,
+                db.SUBMISSION_STATUS_ERROR,
+            ):
+                from task_settlement import settle_task_if_closed
+
+                settle_task_if_closed(
+                    task_id,
+                    reason=f"proof_{existing_status}_after_close",
+                )
+            return None
         logger.info(
             "Submission result recorded: submission=%d status=%s",
             submission_id, status,
@@ -238,9 +275,9 @@ class TaskSubmissionStore:
         # settlement withheld this proof's obligation and this hook
         # returns it to the advertiser immediately (idempotent; a
         # no-op while the task is open, where it never opens a
-        # transaction).  Exceptions propagate on purpose: the verdict
-        # itself is committed, so a retry of the same decision hits
-        # the already-decided branch and re-runs the hook.
+        # transaction).  Exceptions propagate: the verdict itself is
+        # committed, so retrying the decision hits the already-decided
+        # branch above and re-runs exactly this settlement.
         if task_id is not None and status in (
             db.SUBMISSION_STATUS_FAILED,
             db.SUBMISSION_STATUS_ERROR,

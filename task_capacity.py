@@ -41,9 +41,15 @@ A reservation ends in exactly one of three ways:
 
 Expiry is COMPUTED from persisted server timestamps
 (``user_tasks.reserved_until``), never from client input and never
-from a background scheduler's own clock.  The sweeper below is only a
-convenience that applies the same rule; the rule itself holds even if
-the sweeper never runs, because every reader evaluates the deadline.
+from a background scheduler's own clock.  The window itself is FIXED
+at ``DEFAULT_RESERVATION_MINUTES`` (30) for every attempt — a task
+policy can neither shorten nor extend it.  Readers evaluate the
+deadline on every start/submit, AND an in-service periodic sweeper
+(:func:`start_sweeper`) flips lapsed cycles to the timeout record
+while the service runs — no user request required.  The sweep tick is
+single-copy: an in-process lock skips overlapping ticks and a
+``flock`` on ``<db>.reservation_sweep.lock`` skips a second process
+(bot + web on the same host).
 
 Nothing in this module touches a wallet, a ledger or a reward.  It
 only reads task state and moves a cycle between ``started``,
@@ -54,7 +60,14 @@ settlement of a closed task lives in ``task_settlement``).
 from __future__ import annotations
 
 import logging
+import os
+import threading
 from datetime import datetime, timedelta, timezone
+
+try:  # POSIX (server + Linux CI); the file lock guards cross-process copies
+    import fcntl
+except ImportError:  # pragma: no cover — non-POSIX fallback: thread lock only
+    fcntl = None
 
 import db
 
@@ -75,12 +88,13 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_RESERVATION_MINUTES = 30
 MAX_EXECUTIONS_CEILING = 1_000_000
-# The product-approved execution window: 30 minutes for EVERY start.
-# No exception setting exists today (no env/config/flag can raise it),
-# so this ceiling is hard: writes above it are rejected by
-# validate_reservation_minutes() and reservation_deadline() clamps
-# any legacy stored policy back to this window.
-RESERVATION_MINUTES_CEILING = 30
+# The product-approved execution window: a FIXED 30 minutes for every
+# attempt — not a ceiling a task may sit under.  No exception setting
+# exists today (no env/config/flag can change it): writes must carry
+# exactly this value (or stay unset), reservation_deadline() always
+# computes started_at + 30 regardless of any legacy stored policy,
+# and init_db() normalizes every legacy value to it.
+RESERVATION_MINUTES_CEILING = 30  # == DEFAULT_RESERVATION_MINUTES, by design
 
 
 def _normalize_positive_int(value: object, field: str) -> int | None:
@@ -118,14 +132,20 @@ def validate_max_executions(value: object) -> int | None:
 
 
 def validate_reservation_minutes(value: object) -> int | None:
+    """Only unset (legacy "not configured") or the EXACT fixed window.
+
+    The product window is 30 minutes for every attempt: 10, 15 or 45
+    are rejected at every write surface so no task can even claim a
+    different duration; the deadline computation enforces the same
+    value regardless.
+    """
     normalized = _normalize_positive_int(value, "reservation_minutes")
-    if (
-        normalized is not None
-        and normalized > RESERVATION_MINUTES_CEILING
-    ):
+    if normalized is None:
+        return None
+    if normalized != RESERVATION_MINUTES_CEILING:
         raise ValueError(
-            "reservation_minutes cannot exceed "
-            f"{RESERVATION_MINUTES_CEILING}"
+            "reservation_minutes is fixed at "
+            f"{RESERVATION_MINUTES_CEILING} minutes for every attempt"
         )
     return normalized
 
@@ -157,29 +177,18 @@ def _parse_instant(value: object) -> datetime | None:
 def reservation_deadline(task: dict, started_at: object = None) -> str | None:
     """The stored ``reserved_until`` text for a start, or None.
 
-    Derived from the task's server-side policy and the persisted start
-    instant.  An explicit positive ``reservation_minutes`` is honoured
-    up to the product-approved ``RESERVATION_MINUTES_CEILING`` (30) —
-    a larger legacy policy is clamped, never honoured; an
-    unset/invalid policy (None, 0, negative, bool, garbage) falls back
-    to ``DEFAULT_RESERVATION_MINUTES`` (30) — an unfinished execution
-    always gets a bounded window.  None is returned only when
-    ``started_at`` cannot be parsed at all (nothing to anchor a
-    deadline to), never as "never expires".
+    The window is FIXED: every attempt gets exactly
+    ``DEFAULT_RESERVATION_MINUTES`` (30) anchored at the persisted
+    start instant — the task's legacy ``reservation_minutes`` field
+    never shortens (10/15) nor extends (45/60) it; writes only accept
+    unset-or-30 and init_db() normalizes older stored values.  None is
+    returned only when ``started_at`` cannot be parsed at all (nothing
+    to anchor a deadline to), never as "never expires".
     """
-    minutes = task.get("reservation_minutes")
-    if (
-        isinstance(minutes, bool)
-        or not isinstance(minutes, int)
-        or minutes <= 0
-    ):
-        minutes = DEFAULT_RESERVATION_MINUTES
-    if minutes > RESERVATION_MINUTES_CEILING:
-        minutes = RESERVATION_MINUTES_CEILING
     started = _parse_instant(started_at)
     if started is None:
         started = datetime.now(timezone.utc)
-    instant = started + timedelta(minutes=minutes)
+    instant = started + timedelta(minutes=DEFAULT_RESERVATION_MINUTES)
     return instant.isoformat()
 
 
@@ -437,3 +446,127 @@ def sweep_expired_reservations(limit: int = 100) -> int:
                 task_id,
             )
     return released
+
+
+# ── In-service periodic sweeper (single-copy) ─────────────────────────
+
+# How often a RUNNING service flips lapsed cycles to the timeout
+# record with no user request involved.  The exact 30-minute rule is
+# still evaluated by every reader (start/submit) — this tick only
+# keeps the persisted state (status + freed capacity) current while
+# the service is up.  Override with RESERVATION_SWEEP_INTERVAL_SECONDS.
+SWEEP_INTERVAL_SECONDS = 30.0
+
+_sweeper_start_lock = threading.Lock()
+_sweep_tick_lock = threading.Lock()  # skip an overlapping in-process tick
+_sweeper_thread: threading.Thread | None = None
+_sweeper_stop = threading.Event()
+
+
+def _sweep_lock_path() -> str:
+    return f"{db.DB_PATH}.reservation_sweep.lock"
+
+
+def run_sweep_once() -> int | None:
+    """One guarded sweep tick — exactly one copy runs at a time.
+
+    Returns the released count, or ``None`` when the tick was SKIPPED:
+    an overlapping tick in this process still holds
+    ``_sweep_tick_lock``, or another process (bot.py and
+    serve_miniapp.py against the same database) holds the ``flock``
+    on ``<db>.reservation_sweep.lock``.  The lock guards duplicate
+    WORK; correctness never depends on it — each release is a
+    per-row compare-and-set inside its own BEGIN IMMEDIATE, so even a
+    lost lock cannot double-release a cycle.
+    """
+    if not _sweep_tick_lock.acquire(blocking=False):
+        logger.debug(
+            "Reservation sweep tick skipped: previous tick still running"
+        )
+        return None
+    lock_file = None
+    try:
+        try:
+            lock_file = open(_sweep_lock_path(), "a+", encoding="utf-8")
+        except OSError:
+            lock_file = None
+            logger.warning(
+                "Reservation sweep lock file unavailable; running this "
+                "tick unguarded (per-row CAS still protects correctness)"
+            )
+        if lock_file is not None and fcntl is not None:
+            try:
+                fcntl.flock(
+                    lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB
+                )
+            except OSError:
+                logger.debug(
+                    "Reservation sweep tick skipped: another process "
+                    "is sweeping"
+                )
+                return None
+        return sweep_expired_reservations()
+    finally:
+        if lock_file is not None:
+            if fcntl is not None:
+                try:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            lock_file.close()
+        _sweep_tick_lock.release()
+
+
+def _sweeper_loop(interval: float) -> None:
+    # First tick immediately (parity with the startup sweep), then on
+    # every interval until stop() — expiry keeps applying for as long
+    # as the service runs, without any request from the user.
+    while not _sweeper_stop.is_set():
+        try:
+            run_sweep_once()
+        except Exception:
+            logger.exception("Periodic reservation sweep failed")
+        if _sweeper_stop.wait(interval):
+            break
+
+
+def start_sweeper(interval_seconds: float | None = None) -> None:
+    """Start the in-service periodic sweeper (daemon).  Idempotent.
+
+    Mirrors ``rate_worker.start()``: one daemon thread per process;
+    the single-copy guarantees live in :func:`run_sweep_once` (thread
+    lock + flock), so bot.py and serve_miniapp.py running together
+    never sweep concurrently.
+    """
+    global _sweeper_thread
+    if interval_seconds is None:
+        raw = os.environ.get("RESERVATION_SWEEP_INTERVAL_SECONDS", "")
+        try:
+            interval_seconds = float(raw) if raw else SWEEP_INTERVAL_SECONDS
+        except ValueError:
+            interval_seconds = SWEEP_INTERVAL_SECONDS
+        if interval_seconds <= 0:
+            interval_seconds = SWEEP_INTERVAL_SECONDS
+    with _sweeper_start_lock:
+        if _sweeper_thread is not None and _sweeper_thread.is_alive():
+            return
+        _sweeper_stop.clear()
+        _sweeper_thread = threading.Thread(
+            target=_sweeper_loop,
+            args=(float(interval_seconds),),
+            name="taskcoin-reservation-sweeper",
+            daemon=True,
+        )
+        _sweeper_thread.start()
+    logger.info(
+        "Reservation sweeper started (interval=%.1fs)",
+        float(interval_seconds),
+    )
+
+
+def stop_sweeper(timeout: float = 2.0) -> None:
+    """Ask the periodic sweeper to stop (controlled shutdown/tests)."""
+    _sweeper_stop.set()
+    thread = _sweeper_thread
+    if thread is not None and thread.is_alive():
+        thread.join(timeout=timeout)
