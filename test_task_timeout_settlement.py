@@ -729,8 +729,18 @@ class TestPeriodicSweeper:
         _start(c, tid, USER_B)  # last user action of the scenario
         _force_lapsed(tid, [USER_B])
 
+        # Several tests invoke bot.main() with mocks, and production
+        # main() legitimately starts the DEFAULT-interval sweeper —
+        # a leftover thread would make start_sweeper() no-op here and
+        # its 30s cadence would outlive this test's 3s window.  Take
+        # ownership of the lifecycle: disarm first, then run OUR fast
+        # tick.  (stop_sweeper() stops whichever thread is live —
+        # they share the same stop event.)
+        task_capacity.stop_sweeper()
         task_capacity.start_sweeper(interval_seconds=0.05)
         try:
+            owned = task_capacity._sweeper_thread
+            assert owned is not None and owned.is_alive()
             deadline = time.time() + 3.0
             while time.time() < deadline:
                 if (
