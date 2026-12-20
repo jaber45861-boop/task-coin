@@ -739,6 +739,20 @@ def init_db(db_path: str | None = None) -> None:
         except sqlite3.OperationalError:
             pass  # column already exists
 
+        # ── Official-channel publication claims (PR #12) ───────────
+        # Additive: one row per posted task; PRIMARY KEY task_id is
+        # the exactly-once guard (INSERT OR IGNORE claims BEFORE the
+        # send), message_id fills in after a successful post.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS task_channel_posts (
+                task_id INTEGER PRIMARY KEY,
+                message_id INTEGER,
+                state TEXT NOT NULL DEFAULT 'active',
+                claimed_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
         # ── Execution capacity columns (MT-TASK-28) ────────────────
         # Additive and NULLable: a pre-existing row keeps NULL for
         # both, i.e. unlimited executions and a start that never

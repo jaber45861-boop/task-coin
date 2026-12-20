@@ -2688,3 +2688,10 @@ textarea:focus-visible {
     outline: 2px solid var(--gold-color);
     outline-offset: 2px;
 }
+
+
+/* Deep-linked task card (startapp?startapp=task<id> / ?task=<id>) */
+.task-card-deep-link {
+    outline: 2px solid var(--gold-color);
+    outline-offset: 2px;
+}

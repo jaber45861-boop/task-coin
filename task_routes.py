@@ -125,6 +125,7 @@ from manual_task import (
     manual_task_approver_user_id,
     worker_awaiting_decision,
 )
+import task_channel_post
 import task_request_notifications
 import wallet
 from urllib.parse import urlsplit
@@ -136,7 +137,7 @@ import task_request_store
 from account_summary import load_summary
 from task_catalog import TaskCatalog
 from task_creation import parse_reward_units
-from task_capacity import release_task_reservations
+from task_capacity import claimed_capacity, release_task_reservations
 from task_lifecycle import TaskLifecycle
 from task_settlement import settle_task_close
 from task_start import StartGateError
@@ -650,6 +651,33 @@ def list_tasks():
                 "archived_at": task_row["archived_at"] if task_row else None,
                 "is_owner": _get_task_creator_user_id(summary.id, user_id) == user_id,
             }
+            # MT-TASK-28 execution plan for the page: the advertiser's
+            # TOTAL across all users.  approved = executions already
+            # ACCEPTED (paid/passed — the permanent consumption);
+            # claimed = the exact number the start gate counts
+            # (approved + in-flight + pending review); remaining =
+            # what is still startable.  Keys are present only for
+            # tasks with a declared plan — same conditional-key
+            # pattern as join_url/task_url.
+            plan = task_row["max_executions"] if task_row else None
+            if (
+                isinstance(plan, int)
+                and not isinstance(plan, bool)
+                and plan > 0
+            ):
+                claimed = claimed_capacity(summary.id)
+                with db.get_connection() as conn:
+                    approved = int(
+                        conn.execute(
+                            "SELECT COUNT(*) AS c FROM task_submissions "
+                            "WHERE task_id = ? AND status = ?",
+                            (summary.id, db.SUBMISSION_STATUS_PASSED),
+                        ).fetchone()["c"]
+                    )
+                entry["max_executions"] = plan
+                entry["approved_executions"] = approved
+                entry["claimed_executions"] = claimed
+                entry["remaining_executions"] = max(0, plan - claimed)
             join_url = _safe_join_url(summary.id, summary.type)
             if join_url:
                 entry["join_url"] = join_url
@@ -1819,6 +1847,9 @@ def update_owned_task(task_id: int):
         return _server_error()
 
     updated = db.get_task(task_id)
+    # PR #12 — keep the official-channel post in sync
+    # (best-effort no-op unless it was published).
+    task_channel_post.notify_state_change(task_id)
     return jsonify(
         {
             "ok": True,
@@ -1858,6 +1889,9 @@ def pause_owned_task(task_id: int):
         logger.exception("Pause failed: user=%s task=%s", user_id, task_id)
         return _server_error()
 
+    # PR #12 — keep the official-channel post in sync
+    # (best-effort no-op unless it was published).
+    task_channel_post.notify_state_change(task_id)
     return jsonify(
         {"ok": True, "message": _MSG_PAUSE_OK, "paused": True}
     ), 200
@@ -1916,6 +1950,9 @@ def resume_owned_task(task_id: int):
         logger.exception("Resume failed: user=%s task=%s", user_id, task_id)
         return _server_error()
 
+    # PR #12 — keep the official-channel post in sync
+    # (best-effort no-op unless it was published).
+    task_channel_post.notify_state_change(task_id)
     return jsonify(
         {"ok": True, "message": _MSG_RESUME_OK, "paused": False}
     ), 200
@@ -1984,6 +2021,9 @@ def archive_owned_task(task_id: int):
         logger.exception("Archive failed: user=%s task=%s", user_id, task_id)
         return _server_error()
 
+    # PR #12 — keep the official-channel post in sync
+    # (best-effort no-op unless it was published).
+    task_channel_post.notify_state_change(task_id)
     return jsonify(
         {
             "ok": True,
@@ -2102,6 +2142,9 @@ def delete_owned_task(task_id: int):
             "Delete audit write failed: user=%s task=%s", user_id, task_id
         )
 
+    # PR #12 — keep the official-channel post in sync
+    # (best-effort no-op unless it was published).
+    task_channel_post.notify_state_change(task_id)
     return jsonify(
         {
             "ok": True,

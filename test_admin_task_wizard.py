@@ -58,6 +58,9 @@ from telegram import InlineKeyboardMarkup
 
 import admin_task_wizard
 import db
+import os
+import task_channel_post
+from test_task_channel_post import FakeTransport
 import task_draft_store
 import task_taxonomy
 import wallet
@@ -1333,3 +1336,42 @@ class TestExecutionLimitsInWizard(WizardTestBase):
         self.assertEqual(
             self._payload(draft_id)["reservation_minutes"], 30
         )
+
+# ════════════════════════════════════════════════════════════════════
+# Z. Official-channel publication (PR #12)
+# ════════════════════════════════════════════════════════════════════
+
+
+class TestChannelPublish(WizardTestBase):
+
+    def test_confirm_publishes_to_the_channel_exactly_once(self):
+        transport = FakeTransport()
+        old_send = task_channel_post._default_send
+        old_env = os.environ.get("TASKCOIN_OFFICIAL_CHANNEL")
+        old_user = os.environ.get("TELEGRAM_BOT_USERNAME")
+        os.environ["TASKCOIN_OFFICIAL_CHANNEL"] = "@market_tasks"
+        os.environ["TELEGRAM_BOT_USERNAME"] = "Market_Task_bot"
+        task_channel_post._default_send = lambda: transport.send
+        try:
+            draft_id = self._drive()
+            self._confirm(draft_id)
+            self.assertEqual(len(transport.sent), 1)
+            post = transport.sent[0]
+            self.assertEqual(post["chat"], "@market_tasks")
+            button = post["markup"].inline_keyboard[0][0]
+            self.assertIn("startapp?startapp=task", button.url)
+            # replayed confirm → the claim blocks a second post
+            self._confirm(draft_id)
+            self.assertEqual(len(transport.sent), 1)
+            self.assertEqual(len(self._tasks()), 1)
+        finally:
+            task_channel_post._default_send = old_send
+            if old_env is None:
+                os.environ.pop("TASKCOIN_OFFICIAL_CHANNEL", None)
+            else:
+                os.environ["TASKCOIN_OFFICIAL_CHANNEL"] = old_env
+            if old_user is None:
+                os.environ.pop("TELEGRAM_BOT_USERNAME", None)
+            else:
+                os.environ["TELEGRAM_BOT_USERNAME"] = old_user
+

@@ -147,6 +147,7 @@ import payment_method_store
 import rate_admin
 import rate_store
 import support_service
+import task_channel_post
 import task_request_admin
 import task_taxonomy
 import withdrawal_admin
@@ -2631,6 +2632,13 @@ async def _handle_tasks_op(update, context, query, op: str,
             text, markup, toast = _apply_task_confirm(
                 task_id, kind, chat_id, actor
             )
+            if kind in (
+                "pause", "resume", "archive", "delete", "edit",
+                "enable", "disable",
+            ):
+                # PR #12 — keep the official-channel post in sync
+                # (best-effort; silent no-op unless published).
+                await task_channel_post.sync_post_async(task_id)
         elif op.startswith(f"{OP_TASKS}:cancel:"):
             view = "tasks:detail"
             task_id = int(op.rsplit(":", 1)[1])

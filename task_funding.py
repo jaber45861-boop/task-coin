@@ -11,14 +11,20 @@ same transaction that creates the task
 
 Financial meaning (derived from the existing model, not invented):
 
-    advertiser total cost = worker reward + platform commission
-                          = ``tasks.reward_units`` + ``tasks.commission_units``
+    executions        = ``tasks.max_executions`` when the advertiser
+                        set a TOTAL plan, else a single execution
+    reward pool       = ``tasks.reward_units`` × executions
+                        (``pool_units_for`` — exact int math)
+    advertiser cost   = reward pool + platform commission
+                      = pool + ``tasks.commission_units``
 
-Both amounts are the task's IMMUTABLE creation-time snapshot: the
-commission is read from the persisted ``commission_units`` column and
-never recomputed from the live ``advertiser_commission`` setting
-(current rate × historical task is forbidden — the snapshot is the
-accounting source of that task).
+Both money amounts are the task's IMMUTABLE creation-time snapshot:
+the commission is read from the persisted ``commission_units``
+column (computed at creation on the SAME pool base) and never
+recomputed from the live ``advertiser_commission`` setting (current
+rate × historical task is forbidden — the snapshot is the accounting
+source of that task).  The reservation is exactly this cost — never
+the advertiser's whole balance.
 
 Wallet movement (existing wallet vocabulary only — this module never
 writes SQL against ``wallets`` or ``ledger``):
@@ -155,22 +161,48 @@ def _require_units(value: object, *, field: str) -> int:
     return value
 
 
+def pool_units_for(reward_units: int, max_executions) -> int:
+    """The funded reward pool: per-execution price × the execution plan.
+
+    When the advertiser set ``max_executions`` (the TOTAL plan across
+    all users) the whole plan is reserved up front —
+    ``reward_units × N``, exact integer math, never a float.  An
+    unset plan (None) keeps the legacy single-unit charge.  A
+    bool/non-int/≤0 plan never occurs (task_capacity validates every
+    write); garbage falls back to the single-unit charge rather than
+    inventing a multiplier.
+    """
+    if (
+        isinstance(max_executions, bool)
+        or not isinstance(max_executions, int)
+        or max_executions <= 0
+    ):
+        return reward_units
+    return reward_units * max_executions
+
+
 def _cost_snapshot(
     connection: sqlite3.Connection, task_id: int
 ) -> tuple[int, int]:
-    """(reward_units, commission_units) — the task's immutable snapshot.
+    """(reward_pool_units, commission_units) — the immutable charge.
 
-    The commission comes VERBATIM from ``tasks.commission_units``; a
-    NULL snapshot (legacy/direct-created row whose commission was never
-    resolved) is refused rather than guessed from the live setting —
-    charging a historical task at the current rate is forbidden.
+    The reward side is the FOUNDED POOL: per-execution price × the
+    advertiser's total execution plan (``pool_units_for``), or a
+    single unit when the plan is unset.  The commission comes
+    VERBATIM from ``tasks.commission_units`` (snapshotted on the same
+    base at creation); a NULL snapshot (legacy/direct-created row
+    whose commission was never resolved) is refused rather than
+    guessed from the live setting — charging a historical task at the
+    current rate is forbidden.
 
-    ``tasks.reward_units`` is authoritative when populated; a NULL
-    there falls back to the same whole-USDT derivation
-    ``db.create_task``/``task_reward`` accept for legacy rows.
+    ``tasks.reward_units`` (the PER-EXECUTION payment authority) is
+    authoritative when populated; a NULL there falls back to the same
+    whole-USDT derivation ``db.create_task``/``task_reward`` accept
+    for legacy rows.  The multiplication NEVER touches that column —
+    workers are still paid the per-execution price.
     """
     row = connection.execute(
-        "SELECT reward, reward_units, commission_units "
+        "SELECT reward, reward_units, commission_units, max_executions "
         "FROM tasks WHERE id = ?",
         (task_id,),
     ).fetchone()
@@ -198,6 +230,7 @@ def _cost_snapshot(
             )
         reward_units = legacy_reward * wallet.USDT_SCALE
     _require_units(reward_units, field="reward_units")
+    reward_units = pool_units_for(reward_units, row["max_executions"])
 
     if reward_units + commission_units > _SQLITE_INT64_MAX:
         raise TaskFundingError(
@@ -321,6 +354,10 @@ def fund_task(
             "fund_task must run inside the caller's db.transaction()"
         )
 
+    # ``reward_units`` is the FOUNDED POOL (per-execution price ×
+    # the advertiser's total plan; a single unit when the plan is
+    # unset) — the reservation is exactly this pool + the snapshotted
+    # commission, never the advertiser's whole balance.
     reward_units, commission_units = _cost_snapshot(connection, task_id)
     total_units = reward_units + commission_units
 
