@@ -206,6 +206,7 @@ class TaskSubmissionStore:
         """
         if status not in _TERMINAL_STATUSES:
             raise ValueError(f"invalid submission status: {status!r}")
+        task_id: int | None = None
         with db.transaction(db_path) as conn:
             cursor = conn.execute(
                 "UPDATE task_submissions "
@@ -220,10 +221,35 @@ class TaskSubmissionStore:
             )
             if cursor.rowcount != 1:
                 return None
+            owner = conn.execute(
+                "SELECT task_id FROM task_submissions "
+                "WHERE submission_id = ?",
+                (submission_id,),
+            ).fetchone()
+            task_id = owner["task_id"] if owner is not None else None
         logger.info(
             "Submission result recorded: submission=%d status=%s",
             submission_id, status,
         )
+        # Every verdict — manual reject, referral reject, auto
+        # verification failure/error — lands here (CAS above), so this
+        # is the ONE place that must settle a CLOSED task: if the
+        # advertiser already archived/deleted the task, the close
+        # settlement withheld this proof's obligation and this hook
+        # returns it to the advertiser immediately (idempotent; a
+        # no-op while the task is open, where it never opens a
+        # transaction).  Exceptions propagate on purpose: the verdict
+        # itself is committed, so a retry of the same decision hits
+        # the already-decided branch and re-runs the hook.
+        if task_id is not None and status in (
+            db.SUBMISSION_STATUS_FAILED,
+            db.SUBMISSION_STATUS_ERROR,
+        ):
+            from task_settlement import settle_task_if_closed
+
+            settle_task_if_closed(
+                task_id, reason=f"proof_{status}_after_close"
+            )
         return TaskSubmissionStore.get_submission(
             submission_id, db_path=db_path
         )

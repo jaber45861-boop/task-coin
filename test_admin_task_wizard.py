@@ -1227,10 +1227,22 @@ class TestExecutionLimitsInWizard(WizardTestBase):
 
     def test_limits_are_shown_in_the_preview(self) -> None:
         draft_id = self._drive(max_executions=250,
-                               reservation_minutes=45)
+                               reservation_minutes=30)
         preview, _ = admin_task_wizard.render_step(self._draft(draft_id))
         self.assertIn("250", preview)
-        self.assertIn("45 دقيقة", preview)
+        self.assertIn("30 دقيقة", preview)
+
+    def test_reservation_above_ceiling_rejected_at_the_step(self) -> None:
+        """The wizard step refuses any value beyond the approved
+        30-minute window — the draft stays on the step."""
+        with self.assertRaises(ValueError) as ctx:
+            admin_task_wizard._validate_text_step(
+                admin_task_wizard.STEP_RESERVATION, "45", {}
+            )
+        self.assertIn("30", str(ctx.exception))
+        self.assertIn(
+            "30 دقيقة", admin_task_wizard.MSG_RESERVATION_PROMPT
+        )
 
     def test_unset_limits_are_shown_as_unconfigured(self) -> None:
         """A legacy draft keeps the legacy behaviour and says so —
@@ -1239,11 +1251,11 @@ class TestExecutionLimitsInWizard(WizardTestBase):
                                reservation_minutes=None)
         preview, _ = admin_task_wizard.render_step(self._draft(draft_id))
         self.assertIn("بلا حد", preview)
-        self.assertIn("بلا انتهاء", preview)
+        self.assertIn("30 دقيقة المعتمدة", preview)
 
     def test_limits_reach_the_published_task(self) -> None:
         draft_id = self._drive(max_executions=250,
-                               reservation_minutes=45)
+                               reservation_minutes=30)
         self._confirm(draft_id)
         with db.get_connection() as conn:
             last = conn.execute(
@@ -1251,7 +1263,7 @@ class TestExecutionLimitsInWizard(WizardTestBase):
             ).fetchone()["id"]
         task = db.get_task(last)
         self.assertEqual(task["max_executions"], 250)
-        self.assertEqual(task["reservation_minutes"], 45)
+        self.assertEqual(task["reservation_minutes"], 30)
 
     def test_unset_limits_publish_as_null(self) -> None:
         draft_id = self._drive(max_executions=None,
@@ -1285,14 +1297,16 @@ class TestExecutionLimitsInWizard(WizardTestBase):
     def test_invalid_reservation_is_rejected(self) -> None:
         draft_id = self._drive()
         self._press(f"atw:{draft_id}:edit:reservation_minutes")
-        for bad in ("0", "-1", "abc", "2.5", "10081"):
+        # Malformed values AND anything beyond the approved 30-minute
+        # ceiling (the edit step enforces the same bound as creation).
+        for bad in ("0", "-1", "abc", "2.5", "31", "90", "10081"):
             with self.subTest(value=bad):
                 self._send(bad)
                 self.assertEqual(
                     self._step(draft_id),
                     admin_task_wizard.STEP_RESERVATION,
                 )
-        self._send("90")
+        self._send("25")
         self.assertEqual(
-            self._payload(draft_id)["reservation_minutes"], 90
+            self._payload(draft_id)["reservation_minutes"], 25
         )

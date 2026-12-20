@@ -128,7 +128,8 @@ class TestExecutionLimitValidation(unittest.TestCase):
         self.assertEqual(validate_max_executions(100), 100)
         self.assertEqual(validate_max_executions("500"), 500)
         self.assertEqual(validate_reservation_minutes(30), 30)
-        self.assertEqual(validate_reservation_minutes("60"), 60)
+        self.assertEqual(validate_reservation_minutes("30"), 30)
+        self.assertEqual(validate_reservation_minutes(10), 10)
 
     def test_zero_rejected(self):
         for bad in (0, "0", 0.0, False):
@@ -156,8 +157,13 @@ class TestExecutionLimitValidation(unittest.TestCase):
     def test_ceiling_enforced(self):
         with self.assertRaises(ValueError):
             validate_max_executions(MAX_EXECUTIONS_CEILING + 1)
+        # Product ceiling:30 minutes, no exception setting exists —
+        # every value above it is rejected at every write surface.
         with self.assertRaises(ValueError):
             validate_reservation_minutes(RESERVATION_MINUTES_CEILING + 1)
+        for over in (31, 45, 60, 7 * 24 * 60):
+            with self.assertRaises(ValueError):
+                validate_reservation_minutes(over)
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -319,10 +325,20 @@ class TestReservationExpiry(CapacityTestBase):
             )
 
     def test_deadline_is_derived_from_the_task_policy(self):
-        task = {"reservation_minutes": 60}
+        # A below-cap policy is honoured as-is...
         self.assertEqual(
-            reservation_deadline(task, "2026-01-01T00:00:00+00:00"),
-            "2026-01-01T01:00:00+00:00",
+            reservation_deadline(
+                {"reservation_minutes": 15}, "2026-01-01T00:00:00+00:00"
+            ),
+            "2026-01-01T00:15:00+00:00",
+        )
+        # ...an oversized legacy policy is clamped to the approved
+        # 30-minute window (product ceiling; no exception exists)...
+        self.assertEqual(
+            reservation_deadline(
+                {"reservation_minutes": 60}, "2026-01-01T00:00:00+00:00"
+            ),
+            "2026-01-01T00:30:00+00:00",
         )
         # Unset policy → the fixed 30-minute execution window, never
         # "never expires" (the freeze this fix removes).
@@ -459,6 +475,16 @@ class TestLegacyCompatibility(CapacityTestBase):
         self.assertEqual(
             db.get_user_task(1, tid)["status"], db.USER_TASK_STATUS_STARTED
         )
+
+    def test_migration_normalizes_overlong_reservation_policy(self):
+        """The product ceiling rewrites legacy >30 task policies once
+        (idempotent: a compliant value never moves)."""
+        tid = _task(max_executions=3, reservation_minutes=45)
+        self.assertEqual(db.get_task(tid)["reservation_minutes"], 45)
+        db.init_db(self.db_path)
+        self.assertEqual(db.get_task(tid)["reservation_minutes"], 30)
+        db.init_db(self.db_path)
+        self.assertEqual(db.get_task(tid)["reservation_minutes"], 30)
 
     def test_migration_is_additive_and_idempotent(self):
         """Re-running init_db must not disturb existing rows."""

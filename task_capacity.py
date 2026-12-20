@@ -75,7 +75,12 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_RESERVATION_MINUTES = 30
 MAX_EXECUTIONS_CEILING = 1_000_000
-RESERVATION_MINUTES_CEILING = 7 * 24 * 60  # one week
+# The product-approved execution window: 30 minutes for EVERY start.
+# No exception setting exists today (no env/config/flag can raise it),
+# so this ceiling is hard: writes above it are rejected by
+# validate_reservation_minutes() and reservation_deadline() clamps
+# any legacy stored policy back to this window.
+RESERVATION_MINUTES_CEILING = 30
 
 
 def _normalize_positive_int(value: object, field: str) -> int | None:
@@ -154,9 +159,11 @@ def reservation_deadline(task: dict, started_at: object = None) -> str | None:
 
     Derived from the task's server-side policy and the persisted start
     instant.  An explicit positive ``reservation_minutes`` is honoured
-    as-is; an unset/invalid policy (None, 0, negative, bool, garbage)
-    falls back to ``DEFAULT_RESERVATION_MINUTES`` (30) — an unfinished
-    execution always gets a bounded window.  None is returned only when
+    up to the product-approved ``RESERVATION_MINUTES_CEILING`` (30) —
+    a larger legacy policy is clamped, never honoured; an
+    unset/invalid policy (None, 0, negative, bool, garbage) falls back
+    to ``DEFAULT_RESERVATION_MINUTES`` (30) — an unfinished execution
+    always gets a bounded window.  None is returned only when
     ``started_at`` cannot be parsed at all (nothing to anchor a
     deadline to), never as "never expires".
     """
@@ -167,6 +174,8 @@ def reservation_deadline(task: dict, started_at: object = None) -> str | None:
         or minutes <= 0
     ):
         minutes = DEFAULT_RESERVATION_MINUTES
+    if minutes > RESERVATION_MINUTES_CEILING:
+        minutes = RESERVATION_MINUTES_CEILING
     started = _parse_instant(started_at)
     if started is None:
         started = datetime.now(timezone.utc)

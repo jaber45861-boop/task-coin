@@ -803,7 +803,7 @@ class TestExecutionLimits:
     @pytest.mark.parametrize("executions, minutes", [
         (100, 30),
         (1, 10),
-        (1_000_000, 7 * 24 * 60),
+        (1_000_000, 30),
     ])
     def test_all_four_together_accepted(self, client, executions, minutes):
         response = self._post(

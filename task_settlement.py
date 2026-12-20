@@ -5,8 +5,12 @@ Task Close Settlement — reservations + refund (timeout/archive/delete)
 The ONE place an unfinished execution's claim on the task budget is
 settled and the advertiser's unclaimed money is returned.  Used when
 the advertiser closes a task (``POST /api/tasks/<id>/archive`` or
-``.../delete``); the deadline sweep itself (``task_capacity``) only
-ends cycles — the money side of a timeout is observed through
+``.../delete``), and — through :func:`settle_task_if_closed` —
+whenever a verdict lands AFTER the close on a proof the close
+withheld (manual reject, referral reject, auto-verification
+failure/error): the released obligation is paid back on the spot,
+never left reserved.  The deadline sweep itself (``task_capacity``)
+only ends cycles — the money side of a timeout is observed through
 :func:`task_budget` (the freed claim raises ``refundable_units``).
 
 Existing money model (nothing here invents a new one)
@@ -237,6 +241,50 @@ def task_budget(
 
 
 # ── Settlement (inside the caller's transaction) ──────────────────────
+
+
+def settle_task_if_closed(task_id: int, *, reason: str) -> int:
+    """Post-decision settlement: free a released obligation on a CLOSED task.
+
+    The close settlement (archive/delete) withholds every obligation
+    awaiting a verdict.  When that verdict then lands as FAILED /
+    REJECTED, the money is no longer owed to anyone — this hook pays
+    it back to the advertiser IMMEDIATELY instead of leaving it
+    reserved forever.  Approval consumes the obligation into the
+    worker's reward and needs no hook (``paid`` covers it).
+
+    Read-first design: one cheap non-transactional SELECT decides
+    whether the task is archived/deleted, so the hot path (an open
+    task's verification failure) never opens a write transaction.
+    The actual settlement re-checks ``archived_at``/``deleted_at``
+    inside its own ``BEGIN IMMEDIATE`` (an unarchive racing between
+    the two reads must not collect a refund) and recomputes the
+    formula — calling this twice, or racing the close settlement
+    itself, can never pay twice.
+
+    Returns the units refunded (0 when the task is open, still fully
+    allocated, or already settled to zero).
+    """
+    with db.get_connection() as conn:
+        row = conn.execute(
+            "SELECT archived_at, deleted_at FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+    if row is None:
+        return 0
+    if row["archived_at"] is None and row["deleted_at"] is None:
+        return 0  # open task — hot path exits before any transaction
+    with db.transaction() as conn:
+        recheck = conn.execute(
+            "SELECT archived_at, deleted_at FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+        if recheck is None or (
+            recheck["archived_at"] is None
+            and recheck["deleted_at"] is None
+        ):
+            return 0  # unarchived while we were starting — stay open
+        return settle_task_close(task_id, reason=reason, connection=conn)
 
 
 def settle_task_close(

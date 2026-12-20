@@ -672,3 +672,34 @@ class TestMigrationBackfill:
         # Re-running must not move an already-backfilled deadline.
         db.init_db(db_path)
         assert _row(USER_D, tid)["reserved_until"] == row["reserved_until"]
+
+    def test_init_db_clamps_overlong_started_deadline(
+        self, monkeypatch, tmp_path
+    ):
+        """A legacy started row whose stored deadline exceeds the
+        approved 30-minute window is pulled back to started_at + 30
+        once at init_db; re-running never moves the converged value."""
+        db_path = _env(monkeypatch, tmp_path)
+        tid = _create_task()
+        with db.get_connection() as conn:
+            conn.execute(
+                "INSERT INTO user_tasks "
+                "(user_id, task_id, status, started_at, reserved_until) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    USER_D,
+                    tid,
+                    db.USER_TASK_STATUS_STARTED,
+                    "2026-01-01 00:00:00",
+                    "2026-01-01T01:30:00+00:00",  # legacy90-minute window
+                ),
+            )
+
+        db.init_db(db_path)
+        row = _row(USER_D, tid)
+        assert row["reserved_until"] == "2026-01-01T00:30:00+00:00"
+
+        db.init_db(db_path)
+        assert _row(USER_D, tid)["reserved_until"] == (
+            "2026-01-01T00:30:00+00:00"
+        )

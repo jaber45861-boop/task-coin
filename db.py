@@ -922,7 +922,10 @@ def init_db(db_path: str | None = None) -> None:
         # Runs here (not with the tasks migrations) because user_tasks
         # only exists above.  Local import: task_capacity imports this
         # module at its top.
-        from task_capacity import DEFAULT_RESERVATION_MINUTES
+        from task_capacity import (
+            DEFAULT_RESERVATION_MINUTES,
+            RESERVATION_MINUTES_CEILING,
+        )
 
         stale_starts = conn.execute(
             "SELECT user_id, task_id, started_at FROM user_tasks "
@@ -951,6 +954,51 @@ def init_db(db_path: str | None = None) -> None:
                     USER_TASK_STATUS_STARTED,
                 ),
             )
+
+        # ── Product ceiling normalization (30 minutes, no exception
+        # setting exists): legacy task policies ABOVE the ceiling are
+        # rewritten once, and any STARTED deadline longer than the
+        # approved window is pulled back to started_at + 30 min (the
+        # same python-ISO shape the backfill writes).  Both passes are
+        # idempotent no-ops once converged — re-running init_db never
+        # moves a compliant value.
+        conn.execute(
+            "UPDATE tasks SET reservation_minutes = ? "
+            "WHERE reservation_minutes IS NOT NULL "
+            "AND reservation_minutes > ?",
+            (RESERVATION_MINUTES_CEILING, RESERVATION_MINUTES_CEILING),
+        )
+        overlong = conn.execute(
+            "SELECT user_id, task_id, started_at, reserved_until "
+            "FROM user_tasks WHERE status = ? "
+            "AND started_at IS NOT NULL "
+            "AND reserved_until IS NOT NULL",
+            (USER_TASK_STATUS_STARTED,),
+        ).fetchall()
+        for stale in overlong:
+            try:
+                started = datetime.fromisoformat(str(stale["started_at"]))
+                if started.tzinfo is None:
+                    started = started.replace(tzinfo=timezone.utc)
+                stored = datetime.fromisoformat(str(stale["reserved_until"]))
+                if stored.tzinfo is None:
+                    stored = stored.replace(tzinfo=timezone.utc)
+            except (TypeError, ValueError):
+                continue  # unreadable rows: readers fail safe, no rewrite
+            cap = started + timedelta(
+                minutes=RESERVATION_MINUTES_CEILING
+            )
+            if stored > cap:
+                conn.execute(
+                    "UPDATE user_tasks SET reserved_until = ? "
+                    "WHERE user_id = ? AND task_id = ? AND status = ?",
+                    (
+                        cap.isoformat(),
+                        stale["user_id"],
+                        stale["task_id"],
+                        USER_TASK_STATUS_STARTED,
+                    ),
+                )
 
         # ── Task funding record (roadmap 4: advertiser funding) ────
         # One row per funded task — the immutable per-task funding

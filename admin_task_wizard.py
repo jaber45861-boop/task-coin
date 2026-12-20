@@ -243,7 +243,7 @@ MSG_MAX_EXECUTIONS_PROMPT = (
 MSG_RESERVATION_PROMPT = (
     "⏳ مدة حجز التنفيذ (بالدقائق):\n"
     "المتاح للمنفّف لإكمال المهمة وإرسال الإثبات "
-    "(حتى أسبوع كامل = 10080 دقيقة)."
+    "المهلة المعتمدة 30 دقيقة ولا يجوز تجاوزها."
 )
 MSG_EDIT_PROMPT = "✏️ اختر ما تريد تعديله:"
 
@@ -573,7 +573,7 @@ def build_preview_text(draft: TaskDraft) -> str:
     lines.append(
         "⏳ مدة الحجز: "
         + (f"{minutes} دقيقة" if minutes is not None
-           else "غير محددة (بلا انتهاء)")
+           else "غير محددة (يُطبَّق30 دقيقة المعتمدة)")
     )
     return "\n".join(lines)
 
