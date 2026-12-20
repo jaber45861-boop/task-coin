@@ -337,6 +337,46 @@ class TestRuntimeEscaping:
 
 
 class TestRepeatIntervalsUI:
+    def test_execution_plan_field_sits_next_to_reward_and_repeat(
+        self,
+    ):
+        """The «إجمالي عدد التنفيذات» input lives between the reward
+        field and the repeat policy, with its hash glyph and hint."""
+        source = _src()
+        reward_at = source.index('data-testid="taskreq-reward"')
+        field_at = source.index(
+            'data-testid="taskreq-max-executions-field"'
+        )
+        input_at = source.index('data-testid="taskreq-max-executions"')
+        repeat_at = source.index('data-testid="taskreq-repeat-policy"')
+        assert reward_at < field_at < input_at < repeat_at
+        assert "إجمالي عدد التنفيذات" in source
+        # hash glyph (lucide-style strokes), static markup only
+        assert 'class="taskreq-label-icon"' in source
+        assert 'x1="4" x2="20" y1="9" y2="9"' in source
+        assert 'data-testid="taskreq-max-executions-hint"' in source
+        assert 'inputmode="numeric"' in source
+
+    def test_execution_plan_payload_is_validated_and_optional(self):
+        """Empty = omitted (legacy unlimited); a filled value must be
+        a positive integer within the server ceiling before send."""
+        body = _fn_body("_submit")
+        assert "_field('taskreq-max-executions')" in body
+        assert "payload.max_executions = Number(maxExecRaw)" in body
+        assert "/^[1-9][0-9]{0,6}$/" in body
+        assert "Number(maxExecRaw) > 1000000" in body
+        assert "_formError('إجمالي عدد التنفيذات يجب أن يكون" in body
+        # the key is only added inside the non-empty branch
+        assert "if (maxExecRaw !== '')" in body
+
+    def test_execution_plan_field_is_cleared_and_prefilled(self):
+        source = _src()
+        clear_body = _fn_body("_clearForm")
+        assert "_setField('taskreq-max-executions', '')" in clear_body
+        edit_body = _fn_body("_applyEditMode")
+        assert "request.max_executions" in edit_body
+        assert "String(request.max_executions)" in edit_body
+
     def test_interval_is_sent_only_when_repeatable(self):
         """repeatable sends a strict integer after a client-side
         allow-list check; one_time never carries repeat_hours."""

@@ -961,3 +961,57 @@ class TestChannelPublishOnApproval:
             ).fetchone()["n"]
         assert claims == 0
         assert tasks == 0
+
+
+    def test_request_approval_funds_the_plan_and_caps_total_starts(
+        self, env, monkeypatch
+    ):
+        """End-to-end through the REQUEST surface: the advertiser's
+        max_executions=2 becomes the funded pool (unit × 2 + the
+        current commission) and the global start gate never lets a
+        third execution in."""
+        from test_miniapp_auth import _TEST_BOT_TOKEN
+        from test_task_channel_post import _auth as _mini_auth
+        from test_task_channel_post import _client as _mini_client
+
+        # initData HMAC validation on /api/tasks/* needs the token
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", _TEST_BOT_TOKEN)
+        wallet.credit_units(OWNER, SEED)
+        request = _create(max_executions=2)
+        transport = self._wire_channel(monkeypatch)
+
+        query, _ = _press(f"treq:approve:{request.request_id}")
+        assert _answered(query) == admin.MSG_APPROVED
+        stored = store.get_request(request.request_id)
+        tid = stored.published_task_id
+        assert tid is not None
+
+        # funding: pool = unit × plan, commission on that pool
+        funding = task_funding.get_funding(tid)
+        expected_pool = REWARD_UNITS * 2
+        expected_commission = task_creation.commission_units_for(
+            expected_pool, 3000
+        )
+        assert funding["reward_units"] == expected_pool
+        assert funding["total_units"] == (
+            expected_pool + expected_commission
+        )
+        assert _wallet_units() == SEED - funding["total_units"]
+        # the plan itself travelled with the published task
+        assert db.get_task(tid)["max_executions"] == 2
+
+        # the cap: two starts succeed, the third is refused
+        c = _mini_client()
+        for uid in (9611, 9612):
+            db.register_user(uid, f"w{uid}", f"W{uid}")
+            r = c.post(f"/api/tasks/{tid}/start", headers=_mini_auth(uid))
+            assert r.status_code == 200, r.get_data(as_text=True)
+        db.register_user(9613, "w9613", "W9613")
+        r = c.post(
+            f"/api/tasks/{tid}/start", headers=_mini_auth(9613)
+        )
+        assert r.status_code == 409
+        import task_capacity
+        assert task_capacity.claimed_capacity(tid) == 2
+        # only one post ever went out
+        assert len(transport.sent) == 1
