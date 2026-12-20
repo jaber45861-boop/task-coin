@@ -65,6 +65,7 @@ from flask import Blueprint, jsonify, request
 
 import asset_units
 import db
+import deposit_notifications
 import deposit_proof_storage
 import deposit_proof_store
 import deposit_store
@@ -394,6 +395,11 @@ def create_deposit():
         )
         return _server_error()
 
+    # Post-commit, best-effort admin alert (never inside the store's
+    # transaction, never raises, never re-sends for the same row):
+    # the 🔔 notice the operator asked for, after the row exists.
+    deposit_notifications.notify_submission(created)
+
     return jsonify(
         {
             "ok": True,
@@ -572,6 +578,12 @@ def submit_deposit_proof():
         "Deposit proof uploaded: request=%s user=%s proof=%s "
         "bytes=%d",
         request_id, user_id, proof.proof_id, len(data),
+    )
+    # Post-commit, best-effort: the screenshot reaches the ADMINS
+    # private chats with the EXISTING dp: review keyboard (same
+    # mechanism as /deposits — no new decision path).
+    deposit_notifications.notify_proof_submitted(
+        proof, deposit_request, data
     )
     return jsonify(
         {
