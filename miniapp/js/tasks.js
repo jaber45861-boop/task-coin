@@ -198,6 +198,7 @@ const Tasks = (() => {
                 <h2>المهام</h2>
             </div>
             <div class="page-content">
+                <div class="adsun-slot" data-testid="adsun-slot"></div>
                 <div class="tasks-state tasks-loading" data-testid="tasks-loading">جارٍ تحميل المهام…</div>
                 <div class="tasks-state tasks-empty" data-testid="tasks-empty" hidden>لا توجد مهام متاحة حالياً</div>
                 <div class="tasks-state tasks-error" data-testid="tasks-error" hidden>
@@ -218,6 +219,14 @@ const Tasks = (() => {
         }
 
         pageEl = page;
+        // Standalone Adsun card («شاهد إعلان واربح»): mounted into
+        // its own slot so the normal task list, its states and its
+        // rendering stay untouched.  Guarded so the Tasks page keeps
+        // working even if the module is absent.
+        if (typeof Adsun !== 'undefined' && Adsun
+                && typeof Adsun.mount === 'function') {
+            Adsun.mount(page.querySelector('[data-testid="adsun-slot"]'));
+        }
         load();
         return page;
     }
