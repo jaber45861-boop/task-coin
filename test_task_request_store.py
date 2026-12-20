@@ -525,8 +525,11 @@ class TestRepeatIntervals:
 class TestExecutionLimits:
     @pytest.mark.parametrize("executions, minutes", [
         (100, 30),
-        (1, 10),
-        (1_000_000, 7 * 24 * 60),
+        (1, 30),
+        (1_000_000, 30),
+        (5, 10),       # floor of the execution window
+        (5, 1440),     # ceiling: 24 hours
+        (5, 45),       # an arbitrary advertiser choice
     ])
     def test_all_four_together_accepted(self, env, executions, minutes):
         request = _create(
@@ -551,7 +554,8 @@ class TestExecutionLimits:
             _create(repeat_policy="repeatable", repeat_hours=6,
                     max_executions=bad)
 
-    @pytest.mark.parametrize("bad", [0, -10, "abc", 2.5, True])
+    @pytest.mark.parametrize(
+        "bad", [0, -10, "abc", 2.5, True, 9, 1441])
     def test_reservation_minutes_rejected(self, env, bad):
         with pytest.raises(TaskRequestError, match="reservation_minutes"):
             _create(repeat_policy="repeatable", repeat_hours=6,
@@ -563,6 +567,11 @@ class TestExecutionLimits:
                     max_executions=10 ** 7)
 
     def test_reservation_ceiling_rejected(self, env):
-        with pytest.raises(TaskRequestError):
+        with pytest.raises(TaskRequestError, match="1440"):
             _create(repeat_policy="repeatable", repeat_hours=6,
                     reservation_minutes=7 * 24 * 60 + 1)
+
+    def test_reservation_below_floor_rejected(self, env):
+        with pytest.raises(TaskRequestError, match="10"):
+            _create(repeat_policy="repeatable", repeat_hours=6,
+                    reservation_minutes=9)

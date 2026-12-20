@@ -754,4 +754,10 @@ def spec_from_request(request: TaskRequest, approver_id: int):
         reward=whole_usdt_reward(reward_units),
         reward_units=reward_units,
         approver_id=approver_id,
+        # The advertiser's execution policy travels with the approved
+        # payload — without it the published task would silently lose
+        # its TOTAL plan (and the funded pool/commission base would
+        # collapse to a single execution).
+        max_executions=request.max_executions,
+        reservation_minutes=request.reservation_minutes,
     )

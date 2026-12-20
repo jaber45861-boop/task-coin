@@ -802,8 +802,11 @@ class TestExecutionLimits:
 
     @pytest.mark.parametrize("executions, minutes", [
         (100, 30),
-        (1, 10),
-        (1_000_000, 7 * 24 * 60),
+        (1, 30),
+        (1_000_000, 30),
+        (5, 10),       # floor of the execution window
+        (5, 1440),     # ceiling: 24 hours
+        (5, 45),       # an arbitrary advertiser choice
     ])
     def test_all_four_together_accepted(self, client, executions, minutes):
         response = self._post(
@@ -829,7 +832,8 @@ class TestExecutionLimits:
             max_executions=bad,
         ).status_code == 400
 
-    @pytest.mark.parametrize("bad", [0, -10, "abc", 2.5, True])
+    @pytest.mark.parametrize(
+        "bad", [0, -10, "abc", 2.5, True, 9, 1441])
     def test_reservation_minutes_rejected(self, client, bad):
         assert self._post(
             client, repeat_policy="repeatable", repeat_hours=6,
@@ -847,6 +851,25 @@ class TestExecutionLimits:
             client, repeat_policy="repeatable", repeat_hours=6,
             reservation_minutes=7 * 24 * 60 + 1,
         ).status_code == 400
+
+    def test_reservation_below_floor_rejected(self, client):
+        assert self._post(
+            client, repeat_policy="repeatable", repeat_hours=6,
+            reservation_minutes=9,
+        ).status_code == 400
+
+    def test_reservation_boundaries_accepted(self, client):
+        for minutes in (10, 1440):
+            response = self._post(
+                client, repeat_policy="repeatable", repeat_hours=6,
+                reservation_minutes=minutes,
+            )
+            assert response.status_code == 200, (
+                response.get_data(as_text=True)
+            )
+            assert response.get_json()["request"][
+                "reservation_minutes"
+            ] == minutes
 
     def test_limit_error_messages_are_localized_arabic(self, client):
         response = self._post(

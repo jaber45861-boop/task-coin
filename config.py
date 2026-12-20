@@ -16,10 +16,59 @@ Usage:
 
 import logging
 import os
+import re
 from typing import Dict
 from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
+
+# ── Bot identity ─────────────────────────────────────────────────────
+# The real bot username from project settings (TELEGRAM_BOT_USERNAME)
+# — used to build the personal invite link https://t.me/<bot>?start=<id>,
+# the same deep-link format the /start handler parses.  There is NO
+# default value: an unset or malformed setting answers "" and the link
+# endpoint fails closed instead of pointing at a made-up bot name.
+# Read at call time so tests and deploys can configure it without
+# re-importing this module.
+
+
+def get_bot_username() -> str:
+    """Return the configured Telegram bot username, or ``""``.
+
+    Tolerates a leading ``@`` (operators often paste ``@name``),
+    validates the Telegram username shape (5-32 letters, digits or
+    underscore) and NEVER falls back to a hardcoded default.
+    """
+    raw = os.environ.get("TELEGRAM_BOT_USERNAME", "").strip()
+    if raw.startswith("@"):
+        raw = raw[1:]
+    if re.fullmatch(r"[A-Za-z0-9_]{5,32}", raw):
+        return raw
+    return ""
+
+
+# ── Official task-publish channel (PR #12) ──────────────────────────
+# The channel that receives automatic task posts after FINAL
+# approval (task_channel_post).  The operator confirmed the project
+# channel is ``@Market_Task_bot``.  ``TASKCOIN_OFFICIAL_CHANNEL``
+# overrides it per environment; setting it to an empty string
+# disables publishing entirely.  Read at call time (like
+# get_bot_username) so tests and deploys can change it without
+# re-importing this module.
+DEFAULT_OFFICIAL_CHANNEL = "@Market_Task_bot"
+
+
+def get_official_channel() -> str:
+    """Official destination for automatic task posts (may be '').
+
+    Env wins when it is PRESENT (even empty = publishing off);
+    otherwise the confirmed project channel applies.
+    """
+    raw = os.environ.get("TASKCOIN_OFFICIAL_CHANNEL")
+    if raw is not None:
+        return raw.strip()
+    return DEFAULT_OFFICIAL_CHANNEL
+
 
 # ── Admin Configuration ──────────────────────────────────────────────
 # List of Telegram user IDs that have admin privileges.

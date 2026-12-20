@@ -9,6 +9,7 @@ import sqlite3
 import os
 import logging
 import threading
+from datetime import datetime, timedelta, timezone
 from typing import Iterator, Optional
 from contextlib import contextmanager
 
@@ -25,6 +26,14 @@ logger = logging.getLogger(__name__)
 USER_TASK_STATUS_AVAILABLE = "available"
 USER_TASK_STATUS_STARTED = "started"
 USER_TASK_STATUS_COMPLETED = "completed"
+# Timeout record (invite/time-box fix): an execution whose reservation
+# deadline passed with no proof.  The row is kept — started_at and
+# reserved_until stay for audit — and the cycle may start again.
+# Deliberately NOT part of ALLOWED_USER_TASK_STATUSES (that set is the
+# legacy update_user_task_status validator, asserted verbatim by the
+# schema tests); every production transition uses the guarded raw-SQL
+# compare-and-set paths, exactly like started/completed do.
+USER_TASK_STATUS_EXPIRED = "expired"
 
 # Task repeat policy (MT-TASK-04).  "one_time" tasks are terminal for a
 # user; "repeatable" tasks may start a new cycle after repeat_hours.
@@ -730,6 +739,20 @@ def init_db(db_path: str | None = None) -> None:
         except sqlite3.OperationalError:
             pass  # column already exists
 
+        # ── Official-channel publication claims (PR #12) ───────────
+        # Additive: one row per posted task; PRIMARY KEY task_id is
+        # the exactly-once guard (INSERT OR IGNORE claims BEFORE the
+        # send), message_id fills in after a successful post.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS task_channel_posts (
+                task_id INTEGER PRIMARY KEY,
+                message_id INTEGER,
+                state TEXT NOT NULL DEFAULT 'active',
+                claimed_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
         # ── Execution capacity columns (MT-TASK-28) ────────────────
         # Additive and NULLable: a pre-existing row keeps NULL for
         # both, i.e. unlimited executions and a start that never
@@ -762,6 +785,19 @@ def init_db(db_path: str | None = None) -> None:
             "WHERE reservation_minutes IS NOT NULL "
             "AND reservation_minutes <= 0"
         )
+
+        # ── Safe delete (owner delete keeps financial history) ──────
+        # Additive column: a task with execution/funding/ledger rows is
+        # hidden (deleted_at + archived_at) instead of physically
+        # removed, so audit rows and pending reviews survive the delete.
+        try:
+            conn.execute(
+                "ALTER TABLE tasks ADD COLUMN deleted_at TIMESTAMP"
+            )
+        except sqlite3.OperationalError:
+            pass  # column already exists
+
+
 
         # ── Authoritative atomic task reward (MT-ADMIN-13) ─────────
         # Additive migration: ``reward_units`` stores the reward in
@@ -884,13 +920,102 @@ def init_db(db_path: str | None = None) -> None:
         except sqlite3.OperationalError:
             pass  # column already exists
 
-        # MT-TASK-28: per-start reservation deadline (NULL = a legacy
-        # start never expires).  Additive and idempotent; existing rows
-        # keep NULL — nothing is rewritten.
+        # MT-TASK-28: per-start reservation deadline.  Additive and
+        # idempotent; a fresh column leaves existing rows NULL, which
+        # the timeout backfill below then resolves for STARTED cycles.
         if not _has_column(conn, "user_tasks", "reserved_until"):
             conn.execute(
                 "ALTER TABLE user_tasks ADD COLUMN reserved_until TIMESTAMP"
             )
+
+        # ── Execution-window migration (variable timeout, advertiser
+        # choice in [10, 1440] minutes, default 30).  Runs here (not
+        # with the tasks migrations) because user_tasks only exists
+        # above.  Local import: task_capacity imports this module at
+        # its top.  Two idempotent passes, in order:
+        #   1) clamp every legacy OUT-OF-RANGE task policy into the
+        #      current bounds (NULL = unset stays NULL; an in-range
+        #      value never moves — no production meaning is invented);
+        #   2) backfill every STARTED cycle with NO deadline to
+        #      started_at + ITS OWN task's effective window (the same
+        #      python-ISO shape reservation_deadline() writes, so the
+        #      sweep's string comparison matches).
+        # An EXISTING STARTED deadline is never rewritten here: the
+        # moment it was anchored at start is committed, so neither a
+        # service restart (re-running init_db) nor a later change to
+        # the task's policy may extend or shorten it.  Only missing
+        # (NULL) attempt deadlines are filled, and only out-of-range
+        # TASK policies are normalized — never the attempts they
+        # belong to.  Re-running init_db is therefore a no-op for
+        # every row that already has a deadline.
+        from task_capacity import (
+            DEFAULT_RESERVATION_MINUTES,
+            RESERVATION_MINUTES_MIN,
+            RESERVATION_MINUTES_MAX,
+        )
+
+        def _effective_minutes(policy: object) -> int:
+            """Unset/garbage → the 30 default; else clamp into
+            [10, 1440] — the SAME rule reservation_deadline() uses."""
+            if isinstance(policy, bool) or not isinstance(policy, int):
+                return DEFAULT_RESERVATION_MINUTES
+            return max(
+                RESERVATION_MINUTES_MIN,
+                min(RESERVATION_MINUTES_MAX, policy),
+            )
+
+        # Pass 1 — clamp legacy policies into the current bounds.
+        conn.execute(
+            "UPDATE tasks SET reservation_minutes = CASE "
+            "WHEN reservation_minutes < ? THEN ? "
+            "WHEN reservation_minutes > ? THEN ? END "
+            "WHERE reservation_minutes IS NOT NULL "
+            "AND (reservation_minutes < ? OR reservation_minutes > ?)",
+            (
+                RESERVATION_MINUTES_MIN, RESERVATION_MINUTES_MIN,
+                RESERVATION_MINUTES_MAX, RESERVATION_MINUTES_MAX,
+                RESERVATION_MINUTES_MIN, RESERVATION_MINUTES_MAX,
+            ),
+        )
+
+        # Pass 2 — backfill missing STARTED deadlines per task.
+        stale_starts = conn.execute(
+            "SELECT ut.user_id, ut.task_id, ut.started_at, "
+            "       t.reservation_minutes AS policy "
+            "FROM user_tasks ut LEFT JOIN tasks t ON t.id = ut.task_id "
+            "WHERE ut.status = ? AND ut.reserved_until IS NULL",
+            (USER_TASK_STATUS_STARTED,),
+        ).fetchall()
+        for stale in stale_starts:
+            started_text = stale["started_at"]
+            try:
+                started = datetime.fromisoformat(str(started_text))
+                if started.tzinfo is None:
+                    started = started.replace(tzinfo=timezone.utc)
+            except (TypeError, ValueError):
+                started = datetime.now(timezone.utc)
+            deadline = (
+                started
+                + timedelta(minutes=_effective_minutes(stale["policy"]))
+            ).isoformat()
+            conn.execute(
+                "UPDATE user_tasks SET reserved_until = ? "
+                "WHERE user_id = ? AND task_id = ? AND status = ? "
+                "AND reserved_until IS NULL",
+                (
+                    deadline,
+                    stale["user_id"],
+                    stale["task_id"],
+                    USER_TASK_STATUS_STARTED,
+                ),
+            )
+
+        # Deliberately NO pass 3: an existing STARTED deadline is
+        # immutable.  Re-anchoring it to started_at + the CURRENT task
+        # policy would silently extend or shorten a started attempt on
+        # every service restart or every policy change.  Only rows
+        # still missing a deadline (pass 2) and out-of-range TASK
+        # policies (pass 1) are normalized.
 
         # ── Task funding record (roadmap 4: advertiser funding) ────
         # One row per funded task — the immutable per-task funding
@@ -2016,18 +2141,19 @@ def _validate_execution_limit(value: object, field: str) -> int | None:
     """Validate an OPTIONAL MT-TASK-28 execution limit.
 
     Mirrors ``task_capacity.validate_max_executions`` /
-    ``validate_reservation_minutes`` exactly, but lives here because
-    ``task_capacity`` imports ``db`` — importing it back would create
-    a circular import.  Both sides must agree, so the rules are kept
-    identical:
+    ``validate_reservation_minutes`` base rules, but lives here
+    because ``task_capacity`` imports ``db`` — importing it back
+    would create a circular import:
 
     - None            → None ("not configured" = legacy behaviour)
     - a positive int  → returned unchanged
     - anything else   → ValueError (0, negatives, bools, floats, text)
 
-    The ceiling is NOT checked here: it is an application-layer policy
-    (``task_capacity``) and the database layer only guarantees the
-    value is a sane positive integer.
+    The product BOUNDS (max_executions ceiling; reservation_minutes
+    in [10, 1440]) are NOT checked here: they are an
+    application-layer policy (``task_capacity``) and the database
+    layer only guarantees the value is a sane positive integer —
+    init_db() additionally clamps legacy reservation rows into range.
     """
     if value is None:
         return None
@@ -2165,8 +2291,8 @@ def get_task(task_id: int, db_path: str | None = None) -> dict | None:
         row = conn.execute(
             "SELECT id, title, description, type, reward, reward_units, "
             "commission_units, active, paused, task_data, repeat_policy, "
-            "repeat_hours, created_at, archived_at, max_executions, "
-            "reservation_minutes "
+            "repeat_hours, created_at, archived_at, deleted_at, "
+            "max_executions, reservation_minutes "
             "FROM tasks WHERE id = ?",
             (task_id,)
         ).fetchone()
@@ -2186,9 +2312,13 @@ def get_task(task_id: int, db_path: str | None = None) -> dict | None:
                 "repeat_hours": row["repeat_hours"],
                 "created_at": row["created_at"],
                 "archived_at": row["archived_at"],
+                # Safe-delete marker: the row stays for audit (pending
+                # reviews keep working) but owner/catalog views hide it.
+                "deleted_at": row["deleted_at"],
                 # MT-TASK-28: the OPTIONAL execution limits.  None means
-                # "not configured" = unlimited executions / a start that
-                # never expires = the exact legacy behaviour.
+                # "not configured" = unlimited executions; an unset
+                # reservation_minutes gets the 30-minute default at
+                # start time (task_capacity.DEFAULT_RESERVATION_MINUTES).
                 "max_executions": row["max_executions"],
                 "reservation_minutes": row["reservation_minutes"],
             }
@@ -2493,14 +2623,18 @@ def unarchive_task(task_id: int,
     """
     with get_connection(db_path) as conn:
         row = conn.execute(
-            "SELECT archived_at FROM tasks WHERE id = ?", (task_id,)
+            "SELECT archived_at, deleted_at FROM tasks WHERE id = ?",
+            (task_id,),
         ).fetchone()
         if row is None:
             return False
         if row["archived_at"] is None:
             return False  # already unarchived — idempotent no-op
+        if row["deleted_at"] is not None:
+            return False  # a deleted task never returns to the catalog
         conn.execute(
-            "UPDATE tasks SET archived_at = NULL WHERE id = ?", (task_id,)
+            "UPDATE tasks SET archived_at = NULL WHERE id = ?",
+            (task_id,),
         )
         return True
 

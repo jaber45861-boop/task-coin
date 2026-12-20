@@ -27,6 +27,7 @@
  */
 const Profile = (() => {
     const ACCOUNT_URL = '/api/me';
+    const REFERRAL_URL = '/api/referral';
     const INIT_DATA_HEADER = 'X-Telegram-Init-Data';
 
     /**
@@ -99,12 +100,26 @@ const Profile = (() => {
                         <span class="profile-field-value" data-testid="profile-id">—</span>
                     </div>
                 </section>
+                <section class="profile-section" data-testid="profile-referral">
+                    <h3 class="referral-title" data-testid="referral-title">دعوة الأصدقاء</h3>
+                    <p class="referral-caption">شارك رابطك الخاص مع أصدقائك ليسجّلو عبره</p>
+                    <input type="text" readonly class="referral-link" data-testid="referral-link" value="" placeholder="—">
+                    <div class="referral-buttons">
+                        <button type="button" class="referral-btn referral-copy" data-testid="referral-copy">نسخ الرابط</button>
+                        <button type="button" class="referral-btn referral-share" data-testid="referral-share">مشاركة عبر تيليجرام</button>
+                    </div>
+                    <div class="profile-field referral-count">
+                        <span class="profile-field-label">المسجّلون عبر رابطك</span>
+                        <span class="profile-field-value" data-testid="referral-count">—</span>
+                    </div>
+                </section>
                 <button type="button" class="review-entry" data-goto="review" data-testid="review-entry" hidden>مراجعة الإثباتات</button>
             </div>
         `;
 
         _fillIdentity(page);
         _loadAccount(page);
+        _loadReferral(page);
 
         // Wallet shortcuts under the account card: each opens the
         // Wallet page through the existing router FIRST, then runs
@@ -118,6 +133,10 @@ const Profile = (() => {
             Navigation.navigateTo('wallet');
             Wallet.openAction('withdraw');
         });
+
+        // Invite link: copy + Telegram share (presentation only —
+        // the link value itself always arrives from GET /api/referral).
+        _wireReferral(page);
 
         return page;
     }
@@ -314,6 +333,105 @@ const Profile = (() => {
             _count(stats.completedTasks));
         _setText(page, 'profile-progress',
             _count(stats.inProgressTasks));
+    }
+
+    /* ── Friend invitation (GET /api/referral) ──────────────── */
+
+    /**
+     * Fill the invite section.  The link and the count come ONLY
+     * from the verified-server response — this page never builds
+     * the link itself (no bot name, no user id in the client) —
+     * and every failure keeps the neutral placeholders, exactly
+     * like the account figures above.
+     */
+    async function _loadReferral(page) {
+        let data = null;
+        let ok = false;
+        try {
+            const response = await fetch(REFERRAL_URL, { headers: _headers() });
+            data = await _parse(response);
+            ok = response.ok && !!data && data.ok === true;
+        } catch (error) {
+            ok = false;
+        }
+        if (!ok) {
+            return;
+        }
+        const linkInput = page.querySelector('[data-testid="referral-link"]');
+        if (linkInput && typeof data.link === 'string' && data.link) {
+            linkInput.value = data.link;
+        }
+        _setText(page, 'referral-count', _count(data.invitedCount));
+    }
+
+    /**
+     * Copy + Telegram-share wiring for the invite section.
+     *
+     * Copy: navigator.clipboard first, select/execCommand fallback
+     * for older webviews — success feedback only after the browser
+     * confirmed the copy.
+     *
+     * Share: the official t.me/share/url sheet, opened through the
+     * Telegram WebApp bridge when present (the same path the mobile
+     * and desktop Telegram clients handle natively) and window.open
+     * in plain browsers.
+     */
+    function _wireReferral(page) {
+        const linkInput = page.querySelector('[data-testid="referral-link"]');
+        const copyBtn = page.querySelector('[data-testid="referral-copy"]');
+        const shareBtn = page.querySelector('[data-testid="referral-share"]');
+        if (!linkInput || !copyBtn || !shareBtn) {
+            return;
+        }
+
+        copyBtn.addEventListener('click', async () => {
+            _haptic();
+            const link = linkInput.value;
+            if (!link) {
+                return;
+            }
+            let copied = false;
+            try {
+                if (navigator.clipboard && navigator.clipboard.writeText) {
+                    await navigator.clipboard.writeText(link);
+                    copied = true;
+                }
+            } catch (error) {
+                copied = false;
+            }
+            if (!copied) {
+                try {
+                    linkInput.focus();
+                    linkInput.select();
+                    copied = document.execCommand('copy');
+                } catch (error) {
+                    copied = false;
+                }
+            }
+            if (copied) {
+                const original = copyBtn.textContent;
+                copyBtn.textContent = 'تم النسخ ✓';
+                setTimeout(() => {
+                    copyBtn.textContent = original;
+                }, 1500);
+            }
+        });
+
+        shareBtn.addEventListener('click', () => {
+            _haptic();
+            const link = linkInput.value;
+            if (!link) {
+                return;
+            }
+            const shareUrl = 'https://t.me/share/url?url='
+                + encodeURIComponent(link);
+            const webApp = window.Telegram && window.Telegram.WebApp;
+            if (webApp && typeof webApp.openTelegramLink === 'function') {
+                webApp.openTelegramLink(shareUrl);
+            } else {
+                window.open(shareUrl, '_blank');
+            }
+        });
     }
 
     return { render };

@@ -291,6 +291,95 @@ def commission_units_for(reward_units: int, commission_bp: int) -> int:
     return (reward_units * commission_bp + scale - 1) // scale
 
 
+def cost_breakdown(
+    reward_units: int, max_executions: int | None, commission_bp: int
+) -> dict:
+    """The exact pre-creation money picture — integer units only.
+
+    Answers, before anything is written or charged:
+
+    * ``unit_units``            — the per-execution reward (atomic);
+    * ``executions``            — the advertiser's TOTAL plan, or
+                                  None when unset ("unlimited");
+    * ``total_reward_units``    — unit × N, or None when unlimited;
+    * ``commission_units``      — the platform fee the creation will
+                                  snapshot: the same bp-ceiling
+                                  mechanism applied to the funded base
+                                  (the plan when N is set, the single
+                                  unit otherwise);
+    * ``charged_units``         — exactly what funding reserves from
+                                  the wallet = funded base + commission;
+    * ``commission_bp``         — the rate used (for display).
+
+    Exact Python int math throughout — never a float, never round().
+
+    Raises:
+        ValueError: non-int / negative reward or an invalid plan.
+    """
+    if (
+        isinstance(reward_units, bool)
+        or not isinstance(reward_units, int)
+        or reward_units < 0
+    ):
+        raise ValueError("reward_units must be a non-negative int")
+    if max_executions is not None and (
+        isinstance(max_executions, bool)
+        or not isinstance(max_executions, int)
+        or max_executions <= 0
+    ):
+        raise ValueError("max_executions must be a positive int or None")
+    pool = task_funding.pool_units_for(reward_units, max_executions)
+    commission = commission_units_for(pool, commission_bp)
+    return {
+        "unit_units": reward_units,
+        "executions": max_executions,
+        "total_reward_units": (
+            pool if max_executions is not None else None
+        ),
+        "commission_units": commission,
+        "charged_units": pool + commission,
+        "commission_bp": commission_bp,
+    }
+
+
+def cost_breakdown_lines(breakdown: dict) -> list[str]:
+    """Arabic display lines for :func:`cost_breakdown` (ints only).
+
+    Used by BOTH pre-creation surfaces (the wizard preview and the
+    admin's request-review detail) so the advertiser and the reviewer
+    see the identical money picture before anything is published.
+    """
+    bp = breakdown["commission_bp"]
+    pct = (
+        f"{bp // 100}%" if bp % 100 == 0
+        else f"{bp // 100}.{bp % 100:02d}%"
+    )
+    lines = [
+        "🧮 سعر التنفيذ الواحد: "
+        f"{reward_units_to_text(breakdown['unit_units'])} USDT",
+    ]
+    if breakdown["executions"] is None:
+        lines.append("🎯 إجمالي عدد التنفيذات: غير محدود (لم يُحدد)")
+        lines.append("💸 إجمالي المكافآت: غير محدود")
+    else:
+        lines.append(
+            f"🎯 إجمالي عدد التنفيذات: {breakdown['executions']}"
+        )
+        lines.append(
+            "💸 إجمالي المكافآت: "
+            f"{reward_units_to_text(breakdown['total_reward_units'])} USDT"
+        )
+    lines.append(
+        f"🏦 عمولة المنصة ({pct}): "
+        f"{reward_units_to_text(breakdown['commission_units'])} USDT"
+    )
+    lines.append(
+        "🔒 إجمالي المبلغ المحجوز: "
+        f"{reward_units_to_text(breakdown['charged_units'])} USDT"
+    )
+    return lines
+
+
 @dataclass(frozen=True)
 class TaskSpec:
     """Fully-resolved task definition — server-side, validated here.
@@ -465,9 +554,11 @@ def create_task_from_spec(
     ``funding_advertiser_id`` (the AUTHENTICATED creator: the wizard's
     ownership-checked actor or the /addtask sender — never draft
     payload or callback data), the task is funded atomically with its
-    INSERT: ``task_funding.fund_task`` charges ``reward_units +
-    commission_units`` (the just-persisted immutable snapshot) from
-    that advertiser's wallet — reserve → ledger hold → settle →
+    INSERT: ``task_funding.fund_task`` charges the reward POOL
+    (per-execution ``reward_units`` × the advertiser's total
+    ``max_executions`` plan — a single unit when the plan is unset)
+    plus ``commission_units`` (the just-persisted immutable snapshot,
+    computed on that same base) from that advertiser's wallet — reserve → ledger hold → settle →
     ledger settlement → ``task_funding`` record — on the SAME
     connection.  Either everything commits (task exists, advertiser
     charged exactly once, ledger rows committed) or nothing does: an
@@ -515,7 +606,16 @@ def create_task_from_spec(
         # Legacy TaskSpec(reward=...) without explicit units: the same
         # exact whole-USDT derivation db.create_task applies (int math).
         effective_units = spec.reward * wallet.USDT_SCALE
-    commission_units = commission_units_for(effective_units, commission_bp)
+    # The commission — the SAME bp ceiling mechanism — is computed on
+    # the EXACT base funding will charge: the whole execution plan
+    # (unit × max_executions) when the advertiser set one, the single
+    # unit otherwise.  Exact int math, never a float; the value
+    # snapshotted into tasks.commission_units is what fund_task
+    # charges, never a recomputation.
+    funded_pool_units = task_funding.pool_units_for(
+        effective_units, spec.max_executions
+    )
+    commission_units = commission_units_for(funded_pool_units, commission_bp)
 
     if conn is None and funding_advertiser_id is not None:
         # Funding without a caller transaction: the INSERT and the

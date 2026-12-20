@@ -58,7 +58,11 @@ from telegram import InlineKeyboardMarkup
 
 import config
 import db
+import task_channel_post
+import task_creation
+import task_funding
 import task_request_admin as admin
+from test_task_channel_post import FakeTransport
 import task_request_store as store
 import wallet
 
@@ -95,6 +99,10 @@ def env(monkeypatch, tmp_path):
     db.init_db(db_path)
     db.register_user(OWNER, "owner", "Owner")
     monkeypatch.setattr(config, "ADMINS", [ADMIN_A, ADMIN_B])
+    # PR #12: keep official-channel publishing OFF for this whole
+    # suite unless a test opts in (config default must not turn
+    # approvals into transport attempts).
+    monkeypatch.setenv("TASKCOIN_OFFICIAL_CHANNEL", "")
     yield db_path
 
 
@@ -714,3 +722,242 @@ class TestRegistration:
         source = open(bot_mod.__file__, encoding="utf-8").read()
         assert source.count('"taskrequests"') == 1
         assert source.count("^treq:") == 1
+
+# ════════════════════════════════════════════════════════════════════
+# J. Price review cycle (PR #12 — price × plan + commission)
+# ════════════════════════════════════════════════════════════════════
+
+
+class TestPriceReviewCycle:
+    def test_review_detail_shows_the_money_picture(self, env):
+        """The admin sees the SAME breakdown the advertiser sees —
+        unit price, total plan, commission, exact reservation —
+        before approving anything."""
+        request = _create(max_executions=10)
+        query, _ = _press(f"treq:view:{request.request_id}")
+        detail = _edited(query)
+        assert "سعر التنفيذ الواحد" in detail
+        assert "إجمالي عدد التنفيذات: 10" in detail
+        assert "إجمالي المكافآت" in detail
+        assert "عمولة المنصة" in detail
+        assert "إجمالي المبلغ المحجوز" in detail
+
+    def test_return_edit_price_resubmit_approve_charges_new_plan(
+        self, env
+    ):
+        """Full price-review loop: return for a too-low price → the
+        advertiser edits the price and resubmits → approval publishes
+        at the NEW price and reserves exactly unit × plan + commission
+        (never the whole balance, charged exactly once)."""
+        request = _create(max_executions=10)
+        wallet.credit_units(OWNER, SEED)
+
+        # 1. the admin returns it: the price is too low
+        context = _ctx()
+        _press(f"treq:return:{request.request_id}", context=context)
+        reply = _send_text("السعر منخفض جدًا — ارفعه", context)
+        assert reply.await_count == 1
+        stored = store.get_request(request.request_id)
+        assert stored.status == store.STATUS_CHANGES_REQUESTED
+        assert stored.decision_reason == "السعر منخفض جدًا — ارفعه"
+        # nothing published, nothing charged
+        assert _row_count("SELECT COUNT(*) AS n FROM tasks") == 0
+        assert _wallet_units() == SEED
+
+        # 2. the advertiser edits the price upward and resubmits
+        new_payload = dict(VALID_PAYLOAD)
+        new_payload["max_executions"] = 10
+        new_payload["reward"] = "5"  # was0.5 → now 5 USDT
+        resubmitted = store.resubmit_request(
+            request.request_id, OWNER, new_payload
+        )
+        assert resubmitted.status == store.STATUS_PENDING
+        assert resubmitted.decision_reason is None
+
+        # 3. approval publishes at the NEW price and reserves
+        #    5 × 10 + 30 % = 65 USDT out of the 100 USDT balance
+        query, _ = _press(f"treq:approve:{request.request_id}")
+        assert _answered(query) == admin.MSG_APPROVED
+        stored = store.get_request(request.request_id)
+        assert stored.status == store.STATUS_APPROVED
+        task = db.get_task(stored.published_task_id)
+
+        new_units = 5 * wallet.USDT_SCALE
+        expected_pool = new_units * 10
+        expected_commission = task_creation.commission_units_for(
+            expected_pool, 3000
+        )
+        assert task["reward_units"] == new_units  # per-execution price
+        assert task["commission_units"] == expected_commission
+
+        funding = task_funding.get_funding(task["id"])
+        assert funding["reward_units"] == expected_pool
+        assert funding["total_units"] == (
+            expected_pool + expected_commission
+        )
+        # exactly the plan cost left the wallet — 35 USDT stays
+        assert _wallet_units() == SEED - (
+            expected_pool + expected_commission
+        )
+        assert _wallet_units() == SEED - 65 * wallet.USDT_SCALE
+
+        # a replayed approve charges nothing more
+        query, _ = _press(f"treq:approve:{request.request_id}")
+        assert _answered(query) == admin.MSG_APPROVED_ALREADY
+        assert _wallet_units() == SEED - 65 * wallet.USDT_SCALE
+        assert _row_count("SELECT COUNT(*) AS n FROM tasks") == 1
+
+    def test_price_detail_rejects_no_new_minimum(self, env):
+        """No invented price floor: the cheapest valid price passes
+        validation and reaches the review queue untouched."""
+        request = _create(reward="0.00000001")  # 1 atomic unit
+        assert request.reward_units == 1
+        query, _ = _press(f"treq:view:{request.request_id}")
+        assert "سعر التنفيذ الواحد" in _edited(query)
+
+class TestChannelPublishOnApproval:
+    """PR #12 — the official channel receives the task ONLY after the
+    final approval, exactly once (fake transport, no network)."""
+
+    def _wire_channel(self, monkeypatch):
+        transport = FakeTransport()
+        monkeypatch.setenv("TASKCOIN_OFFICIAL_CHANNEL", "@market_tasks")
+        monkeypatch.setenv("TELEGRAM_BOT_USERNAME", "Market_Task_bot")
+        monkeypatch.setattr(
+            task_channel_post, "_default_send", lambda: transport.send
+        )
+        monkeypatch.setattr(
+            task_channel_post, "_default_edit", lambda: transport.edit
+        )
+        return transport
+
+    def test_final_approval_publishes_exactly_once(
+        self, env, monkeypatch
+    ):
+        wallet.credit_units(OWNER, SEED)
+        request = _create(max_executions=10)
+        transport = self._wire_channel(monkeypatch)
+
+        query, _ = _press(f"treq:approve:{request.request_id}")
+        assert _answered(query) == admin.MSG_APPROVED
+        assert len(transport.sent) == 1
+        post = transport.sent[0]
+        assert post["chat"] == "@market_tasks"
+        button = post["markup"].inline_keyboard[0][0]
+        assert "startapp?startapp=task" in button.url
+
+        # replayed approval → still exactly one post
+        query, _ = _press(f"treq:approve:{request.request_id}")
+        assert _answered(query) == admin.MSG_APPROVED_ALREADY
+        assert len(transport.sent) == 1
+
+    def test_returned_request_is_never_published(
+        self, env, monkeypatch
+    ):
+        request = _create()
+        transport = self._wire_channel(monkeypatch)
+
+        context = _ctx()
+        _press(f"treq:return:{request.request_id}", context=context)
+        _send_text("راجع السعر", context)
+        # nothing was posted, no claim was even taken
+        assert transport.sent == []
+
+    def test_failed_post_does_not_break_the_approval(
+        self, env, monkeypatch
+    ):
+        """Publishing is best-effort: a channel outage must not undo
+        or fail an approval that already committed."""
+        wallet.credit_units(OWNER, SEED)
+        request = _create(max_executions=5)
+        transport = self._wire_channel(monkeypatch)
+        transport.fail_sends = 1
+
+        query, _ = _press(f"treq:approve:{request.request_id}")
+        assert _answered(query) == admin.MSG_APPROVED
+        stored = store.get_request(request.request_id)
+        # the approval transaction is untouched by the Telegram failure
+        assert stored.status == store.STATUS_APPROVED
+        assert stored.published_task_id is not None
+        assert transport.sent == []
+        # ambiguous delivery → the claim is HELD (never double-posted)
+        row = task_channel_post.get_post(stored.published_task_id)
+        assert row is not None
+        assert row["message_id"] is None
+        assert row["state"] == "uncertain"
+
+
+    def test_publish_runs_only_after_funding_and_approval_commit(
+        self, env, monkeypatch
+    ):
+        """Requirement: the initial post happens AFTER the admin
+        approval committed AND the funding charge landed — never at
+        request submission.  The transport snapshots the financial
+        state at the exact moment Telegram is called."""
+        wallet.credit_units(OWNER, SEED)
+        request = _create(max_executions=10)
+        transport = self._wire_channel(monkeypatch)
+
+        # nothing published while the request sits pending
+        assert transport.sent == []
+
+        observed: dict = {}
+        original_send = transport.send
+
+        async def spy(chat_id, text, reply_markup=None):
+            stored = store.get_request(request.request_id)
+            observed["status"] = stored.status
+            tid = stored.published_task_id
+            observed["task_id"] = tid
+            observed["funding"] = task_funding.get_funding(tid)
+            observed["wallet"] = _wallet_units()
+            observed["tasks"] = db.get_task(tid)
+            return await original_send(
+                chat_id, text, reply_markup=reply_markup
+            )
+
+        transport.send = spy
+        query, _ = _press(f"treq:approve:{request.request_id}")
+        assert _answered(query) == admin.MSG_APPROVED
+
+        # at send time everything was already committed:
+        assert observed["status"] == store.STATUS_APPROVED
+        tid = observed["task_id"]
+        assert tid is not None
+        funding = observed["funding"]
+        expected_pool = REWARD_UNITS * 10
+        expected_commission = task_creation.commission_units_for(
+            expected_pool, 3000
+        )
+        assert funding["reward_units"] == expected_pool
+        assert funding["total_units"] == (
+            expected_pool + expected_commission
+        )
+        # wallet already charged the exact plan cost
+        assert observed["wallet"] == SEED - funding["total_units"]
+        # and the task row exists with its execution plan
+        assert observed["tasks"]["max_executions"] == 10
+        assert len(transport.sent) == 1
+
+    def test_funding_refusal_publishes_nothing(self, env, monkeypatch):
+        """A funding failure rolls the approval back: request stays
+        pending, zero tasks, zero channel claims, zero sends."""
+        transport = self._wire_channel(monkeypatch)
+        request = _create(max_executions=10)  # owner has no balance
+
+        query, _ = _press(f"treq:approve:{request.request_id}")
+        assert "رصيد" in _answered(query)
+
+        stored = store.get_request(request.request_id)
+        assert stored.status == store.STATUS_PENDING
+        assert stored.published_task_id is None
+        assert transport.sent == []
+        with db.get_connection() as conn:
+            claims = conn.execute(
+                "SELECT COUNT(*) AS n FROM task_channel_posts"
+            ).fetchone()["n"]
+            tasks = conn.execute(
+                "SELECT COUNT(*) AS n FROM tasks"
+            ).fetchone()["n"]
+        assert claims == 0
+        assert tasks == 0

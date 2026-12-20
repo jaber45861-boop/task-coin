@@ -695,6 +695,67 @@ body[data-page="profile"] .app-content {
     white-space: nowrap;
 }
 
+/* ── Friend invitation (profile.js) ─────────────────────────────
+   Invite link + copy / Telegram-share buttons + invited count.
+   Same tokens as the rest of the Account page — presentation
+   only; the link value itself always arrives from GET /api/referral. */
+.referral-title {
+    font-size: 15px;
+    font-weight: 700;
+    color: var(--home-text);
+    margin: 2px 2px 6px;
+}
+
+.referral-caption {
+    font-size: 12px;
+    color: var(--home-text-secondary);
+    margin: 0 2px 8px;
+}
+
+.referral-link {
+    width: 100%;
+    box-sizing: border-box;
+    direction: ltr;
+    text-align: left;
+    padding: 10px 12px;
+    border: 1px solid var(--border-color);
+    border-radius: 10px;
+    background-color: var(--home-card-inner-bg);
+    color: var(--home-text);
+    font-size: 13px;
+    outline: none;
+}
+
+.referral-buttons {
+    display: flex;
+    gap: 8px;
+    margin-top: 8px;
+}
+
+.referral-btn {
+    flex: 1;
+    min-width: 0;
+    padding: 10px 8px;
+    border: 1px solid var(--border-color);
+    border-radius: 10px;
+    background-color: var(--home-card-inner-bg);
+    color: var(--gold-color);
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+}
+
+.referral-copy {
+    background-color: var(--gold-color);
+    border-color: var(--gold-color);
+    color: #14100a;
+}
+
+.referral-count {
+    margin-top: 8px;
+}
+
 /* ── Account wallet shortcuts (profile.js) ──────────────────────
    The «الإيداع» / «سحب» buttons under the account card keep the
    page's black & gold identity (dark surface + shared Gold #C9A227
@@ -2624,6 +2685,13 @@ textarea {
 .proof-input:focus-visible,
 select:focus-visible,
 textarea:focus-visible {
+    outline: 2px solid var(--gold-color);
+    outline-offset: 2px;
+}
+
+
+/* Deep-linked task card (startapp?startapp=task<id> / ?task=<id>) */
+.task-card-deep-link {
     outline: 2px solid var(--gold-color);
     outline-offset: 2px;
 }
