@@ -44,6 +44,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 import db
+from task_capacity import is_reservation_expired
 from task_submission_store import SubmissionRecord, TaskSubmissionStore
 
 logger = logging.getLogger(__name__)
@@ -137,6 +138,17 @@ class TaskAttemptPolicy:
         )
 
         if current_status == db.USER_TASK_STATUS_STARTED:
+            # ── 5b. Reservation deadline — the 30-minute execution
+            # window is evaluated on EVERY submit, even when the
+            # sweeper has not run yet, so a proof can never claim a
+            # reward after its window closed.  Read-only: server clock
+            # against the persisted deadline, never client input.
+            if is_reservation_expired(user_task, task):
+                return AttemptResult(
+                    allowed=False,
+                    reason="reservation expired before proof submission",
+                    attempt_count=attempt_count,
+                )
             return AttemptResult(allowed=True, attempt_count=attempt_count)
 
         # All other states are rejected

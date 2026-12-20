@@ -33,7 +33,9 @@ A reservation ends in exactly one of three ways:
    slot and the reservation is no longer the limiting factor
    (``decision`` decides, never the clock);
 2. the reservation EXPIRES before a proof → the slot is released and
-   the cycle returns to ``available`` so someone else may take it;
+   the cycle ends as ``expired`` — a TIMEOUT record that keeps
+   ``started_at`` / ``reserved_until`` for audit, so someone else may
+   take the slot and the original user may start a fresh cycle;
 3. the approver decides → approved counts forever, rejected frees the
    slot for another attempt subject to the attempt policy.
 
@@ -44,8 +46,9 @@ convenience that applies the same rule; the rule itself holds even if
 the sweeper never runs, because every reader evaluates the deadline.
 
 Nothing in this module touches a wallet, a ledger or a reward.  It
-only reads task state and moves a cycle between ``started`` and
-``available``.
+only reads task state and moves a cycle between ``started``,
+``available`` and the timeout record ``expired`` (the budget-side
+settlement of a closed task lives in ``task_settlement``).
 """
 
 from __future__ import annotations
@@ -57,12 +60,20 @@ import db
 
 logger = logging.getLogger(__name__)
 
-# ── Legacy-compatibility policy (MT-TASK-28) ────────────────────────
-# NULL means "not configured" and preserves legacy behaviour exactly:
-#   max_executions NULL      → unlimited executions
-#   reservation_minutes NULL → a start never expires
-# No default number is ever invented for a legacy row.
+# ── Reservation policy (MT-TASK-28 + timeout fix) ────────────────────
+# NULL means "not configured":
+#   max_executions NULL      → unlimited executions (unchanged)
+#   reservation_minutes NULL → DEFAULT_RESERVATION_MINUTES applies
+#
+# The product rule for an unfinished execution is a fixed 30-minute
+# window from the start press: no proof in time → the cycle ends, the
+# slot is released and the claim on the task budget evaporates.  An
+# EXPLICIT per-task reservation_minutes is still honoured (the
+# published wizard step keeps working); only the unset case gains the
+# 30-minute default instead of "never expires", which is exactly what
+# used to freeze execution slots forever.
 
+DEFAULT_RESERVATION_MINUTES = 30
 MAX_EXECUTIONS_CEILING = 1_000_000
 RESERVATION_MINUTES_CEILING = 7 * 24 * 60  # one week
 
@@ -141,9 +152,13 @@ def _parse_instant(value: object) -> datetime | None:
 def reservation_deadline(task: dict, started_at: object = None) -> str | None:
     """The stored ``reserved_until`` text for a start, or None.
 
-    Derived ONLY from the task's server-side policy and the persisted
-    start instant; a legacy task (``reservation_minutes`` NULL) always
-    returns None, i.e. "never expires".
+    Derived from the task's server-side policy and the persisted start
+    instant.  An explicit positive ``reservation_minutes`` is honoured
+    as-is; an unset/invalid policy (None, 0, negative, bool, garbage)
+    falls back to ``DEFAULT_RESERVATION_MINUTES`` (30) — an unfinished
+    execution always gets a bounded window.  None is returned only when
+    ``started_at`` cannot be parsed at all (nothing to anchor a
+    deadline to), never as "never expires".
     """
     minutes = task.get("reservation_minutes")
     if (
@@ -151,7 +166,7 @@ def reservation_deadline(task: dict, started_at: object = None) -> str | None:
         or not isinstance(minutes, int)
         or minutes <= 0
     ):
-        return None
+        minutes = DEFAULT_RESERVATION_MINUTES
     started = _parse_instant(started_at)
     if started is None:
         started = datetime.now(timezone.utc)
@@ -278,49 +293,116 @@ class ReservationExpiredError(Exception):
 def release_expired_reservation(
     user_id: int, task_id: int, now: datetime | None = None
 ) -> bool:
-    """Return one expired, unfinished start to the available pool.
+    """End one expired, unfinished start with a TIMEOUT record.
 
     Released only when the cycle is still ``started``, its deadline
     has passed, AND no proof was ever submitted for it — a submitted
     proof keeps its slot until the reviewer decides.  The comparison
     and the write are one guarded statement, so a concurrent
     submission cannot be undone by an expiry sweep.
+
+    The row is NOT deleted or reset: ``status`` becomes
+    ``USER_TASK_STATUS_EXPIRED`` while ``started_at`` and
+    ``reserved_until`` stay intact, so the execution record still
+    shows when the cycle started and when its deadline passed
+    (requirement: keep the record with a timeout status).
+
+    A cycle carrying a LIVE proof of its own (awaiting review, or an
+    auto-verification still in flight) is never released — the
+    reviewer's decision, not the clock, owns it.  Decided proofs of
+    earlier attempts do not count: their cycle may end and be retried.
     """
     now = now or datetime.now(timezone.utc)
     with db.transaction() as conn:
         cursor = conn.execute(
-            "UPDATE user_tasks SET status = ?, "
-            "started_at = NULL, reserved_until = NULL "
+            "UPDATE user_tasks SET status = ? "
             "WHERE user_id = ? AND task_id = ? AND status = ? "
             "AND reserved_until IS NOT NULL AND reserved_until <= ? "
             "AND NOT EXISTS ("
-            "    SELECT 1 FROM task_submissions "
-            "    WHERE user_id = ? AND task_id = ?"
+            "    SELECT 1 FROM task_submissions s "
+            "    WHERE s.user_id = user_tasks.user_id "
+            "    AND s.task_id = user_tasks.task_id "
+            "    AND s.created_at >= user_tasks.started_at "
+            "    AND ("
+            "        s.approval_status = 'pending' "
+            "        OR (s.approval_status IS NULL AND s.status = 'submitted')"
+            "    )"
             ")",
             (
-                db.USER_TASK_STATUS_AVAILABLE,
+                db.USER_TASK_STATUS_EXPIRED,
                 user_id,
                 task_id,
                 db.USER_TASK_STATUS_STARTED,
                 _utcnow_text(now),
-                user_id,
-                task_id,
             ),
         )
         return cursor.rowcount == 1
 
 
+def release_task_reservations(
+    task_id: int, connection
+) -> int:
+    """End EVERY unfinished start of *task_id* on the caller's
+    connection — used when the advertiser closes the task (archive or
+    delete).
+
+    Unlike the deadline sweep this ignores the clock: closing the
+    task settles all no-proof reservations immediately, because their
+    claim on the budget must be freed for the refund.  A cycle that
+    carries a LIVE proof of its own (awaiting review or mid-
+    verification) is left ``started`` — it waits for the reviewer and
+    its obligation is protected; decided proofs of earlier attempts
+    do not block the release.  Guarded single statement on the
+    caller's transaction (BEGIN IMMEDIATE), so a concurrent
+    submission either lands first (row skipped) or arrives after (the
+    attempt policy rejects it) — never both.  Returns the number of
+    released cycles.
+    """
+    cursor = connection.execute(
+        "UPDATE user_tasks SET status = ? "
+        "WHERE task_id = ? AND status = ? "
+        "AND NOT EXISTS ("
+        "    SELECT 1 FROM task_submissions s "
+        "    WHERE s.user_id = user_tasks.user_id "
+        "    AND s.task_id = user_tasks.task_id "
+        "    AND s.created_at >= user_tasks.started_at "
+        "    AND ("
+        "        s.approval_status = 'pending' "
+        "        OR (s.approval_status IS NULL AND s.status = 'submitted')"
+        "    )"
+        ")",
+        (
+            db.USER_TASK_STATUS_EXPIRED,
+            task_id,
+            db.USER_TASK_STATUS_STARTED,
+        ),
+    )
+    return cursor.rowcount
+
+
 def find_expired_reservations(limit: int = 100) -> list[tuple[int, int]]:
-    """(user_id, task_id) pairs whose reservation has lapsed unused."""
+    """(user_id, task_id) pairs whose reservation has lapsed unused.
+
+    A cycle whose CURRENT attempt already carries a live proof
+    (awaiting review or mid-verification) is skipped: that cycle is
+    owned by the reviewer, not by the clock.  Decided proofs of
+    earlier attempts do not count — their lapsed cycle releases
+    normally.
+    """
     with db.transaction() as conn:
         rows = conn.execute(
             "SELECT user_id, task_id FROM user_tasks "
             "WHERE status = ? AND reserved_until IS NOT NULL "
             "AND reserved_until <= ? "
             "AND NOT EXISTS ("
-            "    SELECT 1 FROM task_submissions "
-            "    WHERE task_submissions.user_id = user_tasks.user_id "
-            "    AND task_submissions.task_id = user_tasks.task_id"
+            "    SELECT 1 FROM task_submissions s "
+            "    WHERE s.user_id = user_tasks.user_id "
+            "    AND s.task_id = user_tasks.task_id "
+            "    AND s.created_at >= user_tasks.started_at "
+            "    AND ("
+            "        s.approval_status = 'pending' "
+            "        OR (s.approval_status IS NULL AND s.status = 'submitted')"
+            "    )"
             ") ORDER BY reserved_until LIMIT ?",
             (db.USER_TASK_STATUS_STARTED, _utcnow_text(), limit),
         ).fetchall()

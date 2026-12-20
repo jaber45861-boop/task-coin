@@ -1888,6 +1888,22 @@ def main() -> None:
     db.load_channels()
     _refresh_required_ids()
 
+    # Settle execution reservations whose 30-minute deadline passed
+    # while the service was down: the deadline rule itself is also
+    # evaluated lazily on every read/submit, but the startup sweep
+    # brings the persisted state (status 'expired' timeout records +
+    # freed capacity) current as soon as the service returns.
+    import task_capacity
+    try:
+        swept = task_capacity.sweep_expired_reservations()
+        if swept:
+            logger.info(
+                "Startup reservation sweep released %d expired start(s)",
+                swept,
+            )
+    except Exception:
+        logger.exception("Startup reservation sweep failed")
+
     # Refresh the market quote in the background. A provider failure is
     # fail-closed by rate_store.get_current_quote once the last quote ages
     # past its 15-minute TTL; it never silently extends quote freshness.

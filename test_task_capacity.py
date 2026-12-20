@@ -5,12 +5,13 @@ Task Execution Limits & Reservation Expiry (MT-TASK-28)
 Advertiser-set execution capacity, repeat policy and per-start
 reservation windows.
 
-Legacy compatibility is the central invariant: a task whose
-``max_executions`` is NULL is unlimited and one whose
-``reservation_minutes`` is NULL never expires — both the exact
-behaviour before these columns existed.  Every test here runs against
-a temporary SQLite file and never touches a production wallet, ledger
-or reward.
+Legacy compatibility: a task whose ``max_executions`` is NULL stays
+unlimited — the exact behaviour before these columns existed.  An
+unset ``reservation_minutes`` now gets the fixed 30-minute execution
+window (the timeout fix: no proof in time → the cycle ends as the
+``expired`` timeout record, slot released, record kept).  Every test
+here runs against a temporary SQLite file and never touches a
+production wallet, ledger or reward.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ import sqlite3
 import tempfile
 import threading
 import unittest
+from datetime import datetime, timezone
 
 import db
 from manual_task import ManualProofService
@@ -248,7 +250,7 @@ class TestCapacityEnforcement(CapacityTestBase):
 class TestReservationExpiry(CapacityTestBase):
     """Expiry frees a slot; a submitted proof keeps it."""
 
-    def test_expired_cycle_returns_to_available(self):
+    def test_expired_cycle_keeps_timeout_record(self):
         tid = _task(max_executions=1, reservation_minutes=30)
         gate = TaskStartGate()
         _user(1)
@@ -261,8 +263,13 @@ class TestReservationExpiry(CapacityTestBase):
         self._force_expiry(tid, [1])
         self.assertTrue(release_expired_reservation(1, tid))
         row = db.get_user_task(1, tid)
-        self.assertEqual(row["status"], db.USER_TASK_STATUS_AVAILABLE)
-        self.assertIsNone(row["reserved_until"])
+        # The execution record is KEPT with a timeout status — neither
+        # deleted nor reset — so the audit trail shows the cycle, its
+        # start instant and its passed deadline.
+        self.assertEqual(row["status"], db.USER_TASK_STATUS_EXPIRED)
+        self.assertIsNotNone(row["started_at"])
+        self.assertIsNotNone(row["reserved_until"])
+        # ...while the capacity slot is back in the pool.
         self.assertEqual(claimed_capacity(tid), 0)
 
     def test_released_slot_can_be_retaken(self):
@@ -286,16 +293,23 @@ class TestReservationExpiry(CapacityTestBase):
         self.assertFalse(is_reservation_expired(row, db.get_task(tid)))
         self.assertFalse(release_expired_reservation(1, tid))
 
-    def test_legacy_task_reservation_never_expires(self):
-        tid = _task()  # reservation_minutes NULL
+    def test_legacy_task_gets_default_30_minute_reservation(self):
+        tid = _task()  # reservation_minutes NULL → the fixed default
         gate = TaskStartGate()
         _user(1)
         gate.start(1, tid)
         row = db.get_user_task(1, tid)
-        self.assertIsNone(row["reserved_until"])
+        # The unset policy no longer means "never expires": every
+        # start gets the 30-minute execution window.
+        self.assertIsNotNone(row["reserved_until"])
+        deadline = datetime.fromisoformat(row["reserved_until"])
+        remaining = (
+            deadline - datetime.now(timezone.utc)
+        ).total_seconds()
+        self.assertGreater(remaining, 29 * 60)
+        self.assertLessEqual(remaining, 30 * 60)
         self.assertFalse(is_reservation_expired(row, db.get_task(tid)))
-        self.assertEqual(db.task_claimed(tid) if hasattr(db, "task_claimed")
-                         else claimed_capacity(tid), 1)
+        self.assertEqual(claimed_capacity(tid), 1)
 
     def test_unreadable_deadline_is_never_expired(self):
         task = {"reservation_minutes": 30}
@@ -310,9 +324,14 @@ class TestReservationExpiry(CapacityTestBase):
             reservation_deadline(task, "2026-01-01T00:00:00+00:00"),
             "2026-01-01T01:00:00+00:00",
         )
-        self.assertIsNone(reservation_deadline(
-            {"reservation_minutes": None}, "2026-01-01T00:00:00+00:00"
-        ))
+        # Unset policy → the fixed 30-minute execution window, never
+        # "never expires" (the freeze this fix removes).
+        self.assertEqual(
+            reservation_deadline(
+                {"reservation_minutes": None}, "2026-01-01T00:00:00+00:00"
+            ),
+            "2026-01-01T00:30:00+00:00",
+        )
 
     def test_sweep_releases_every_lapsed_reservation(self):
         tid = _task(max_executions=10, reservation_minutes=30)
@@ -432,10 +451,10 @@ class TestLegacyCompatibility(CapacityTestBase):
             gate.start(uid, tid)
         self.assertEqual(claimed_capacity(tid), 5)  # unlimited
 
-        # no reservation was ever recorded
+        # every start carries the 30-minute default deadline, and
+        # inside that window expiry cannot touch the cycle
         row = db.get_user_task(1, tid)
-        self.assertIsNone(row["reserved_until"])
-        # expiry cannot touch it
+        self.assertIsNotNone(row["reserved_until"])
         self.assertFalse(release_expired_reservation(1, tid))
         self.assertEqual(
             db.get_user_task(1, tid)["status"], db.USER_TASK_STATUS_STARTED
@@ -500,12 +519,14 @@ class TestNoFinancialEffect(CapacityTestBase):
         wallets = self._raw("SELECT COUNT(*) FROM wallets")
         ledger = self._raw("SELECT COUNT(*) FROM ledger")
         submissions = self._raw("SELECT COUNT(*) FROM task_submissions")
-        # the cycle is merely back to available — no money, no verdict
+        # the cycle merely ends as the timeout record — no money, no
+        # verdict, no submission was invented
         self.assertEqual(wallets[0][0], 0)
         self.assertEqual(ledger[0][0], 0)
         self.assertEqual(submissions[0][0], 0)
         self.assertEqual(
-            db.get_user_task(1, tid)["status"], db.USER_TASK_STATUS_AVAILABLE
+            db.get_user_task(1, tid)["status"],
+            db.USER_TASK_STATUS_EXPIRED,
         )
 
     def test_capacity_limit_is_not_a_financial_verdict(self):
@@ -704,7 +725,8 @@ class TestCompletionClearsReservation(CapacityTestBase):
         completion = CompletionGate()
         _user(1)
         gate.start(1, tid)
-        self.assertIsNone(db.get_user_task(1, tid)["reserved_until"])
+        # the default 30-minute deadline exists while in flight...
+        self.assertIsNotNone(db.get_user_task(1, tid)["reserved_until"])
 
         completion.complete(
             1, tid,
@@ -712,6 +734,7 @@ class TestCompletionClearsReservation(CapacityTestBase):
         )
         row = db.get_user_task(1, tid)
         self.assertEqual(row["status"], db.USER_TASK_STATUS_COMPLETED)
+        # ...and completion clears it, exactly as on a configured task.
         self.assertIsNone(row["reserved_until"])
 
     def test_repeatable_cycle_after_completion_gets_fresh_reservation(self):

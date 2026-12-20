@@ -148,8 +148,8 @@ class TaskStartGate:
                         f"Task {task_id} has reached its execution limit"
                     )
             # The reservation deadline of the cycle this start opens,
-            # derived from the task's own policy and the server clock.
-            # None for a legacy task = the start never expires.
+            # derived from the task's own policy (unset → the fixed
+            # 30-minute default) and the server clock.
             reserved_until = reservation_deadline(task)
 
             # 6. Check current user_task state (inside the transaction,
@@ -217,7 +217,8 @@ class TaskStartGate:
                         f"Task {task_id} already completed for user {user_id}"
                     )
 
-                # Already started → if the reservation expired, release it
+                # Already started → if the reservation expired, record a
+                # TIMEOUT (status 'expired', timestamps kept for audit)
                 # and let the user start again; otherwise reject.
                 if current_status == db.USER_TASK_STATUS_STARTED:
                     current_reserved_until = user_task.get("reserved_until")
@@ -225,15 +226,33 @@ class TaskStartGate:
                         current_reserved_until is not None
                         and current_reserved_until <= _utcnow_text()
                     ):
-                        # Release the lapsed reservation (guarded compare-and-set
-                        # so a concurrent completion/submission cannot be undone).
+                        # End the lapsed reservation (guarded compare-and-set
+                        # so a concurrent completion/submission cannot be
+                        # undone).  The row becomes the timeout record:
+                        # status = expired, started_at / reserved_until
+                        # stay exactly as they were.  A LIVE proof on
+                        # THIS cycle (awaiting review / mid-verification)
+                        # owns the row instead — no release, the attempt
+                        # policy will explain (requirement: timeout and
+                        # proof must never fight).
                         cursor = conn.execute(
                             "UPDATE user_tasks "
-                            "SET status = ?, started_at = NULL, reserved_until = NULL "
+                            "SET status = ? "
                             "WHERE user_id = ? AND task_id = ? AND status = ? "
-                            "AND reserved_until IS NOT NULL AND reserved_until <= ?",
+                            "AND reserved_until IS NOT NULL AND reserved_until <= ? "
+                            "AND NOT EXISTS ("
+                            "    SELECT 1 FROM task_submissions s "
+                            "    WHERE s.user_id = user_tasks.user_id "
+                            "    AND s.task_id = user_tasks.task_id "
+                            "    AND s.created_at >= user_tasks.started_at "
+                            "    AND ("
+                            "        s.approval_status = 'pending' "
+                            "        OR (s.approval_status IS NULL "
+                            "            AND s.status = 'submitted')"
+                            "    )"
+                            ")",
                             (
-                                db.USER_TASK_STATUS_AVAILABLE,
+                                db.USER_TASK_STATUS_EXPIRED,
                                 user_id,
                                 task_id,
                                 db.USER_TASK_STATUS_STARTED,
@@ -241,8 +260,8 @@ class TaskStartGate:
                             ),
                         )
                         if cursor.rowcount == 1:
-                            # Released — fall through to available → started below
-                            current_status = db.USER_TASK_STATUS_AVAILABLE
+                            # Released — fall through to the fresh start below
+                            current_status = db.USER_TASK_STATUS_EXPIRED
                         else:
                             # Lost a race — re-read and report with existing
                             # error vocabulary.
@@ -264,18 +283,22 @@ class TaskStartGate:
                             f"for user {user_id}"
                         )
 
-                # available → started (guarded compare-and-set below)
+                # available/expired → started (guarded compare-and-set
+                # below; an expired timeout record is restartable, a fresh
+                # available cycle likewise).
                 cursor = conn.execute(
                     "UPDATE user_tasks "
                     "SET status = ?, started_at = CURRENT_TIMESTAMP, "
                     "    reserved_until = ? "
-                    "WHERE user_id = ? AND task_id = ? AND status = ?",
+                    "WHERE user_id = ? AND task_id = ? "
+                    "AND status IN (?, ?)",
                     (
                         db.USER_TASK_STATUS_STARTED,
                         reserved_until,
                         user_id,
                         task_id,
                         db.USER_TASK_STATUS_AVAILABLE,
+                        db.USER_TASK_STATUS_EXPIRED,
                     ),
                 )
                 if cursor.rowcount != 1:

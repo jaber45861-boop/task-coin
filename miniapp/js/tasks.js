@@ -54,11 +54,15 @@ const Tasks = (() => {
         task_deleted_ok: 'تم إلغاء المهمة بنجاح'
     };
 
-    // Exactly the three statuses the backend supports.
+    // Statuses the backend supports. 'expired' is the timeout record:
+    // the 30-minute window closed with no proof — the cycle is over
+    // but restartable, so it renders with its own label and the same
+    // start button as an available task.
     const STATUS_LABELS = {
         available: 'متاحة',
         started: 'بدأت',
-        completed: 'مكتملة'
+        completed: 'مكتملة',
+        expired: 'انتهت المهلة'
     };
 
     const TYPE_LABELS = {
@@ -431,7 +435,10 @@ const Tasks = (() => {
             return;
         }
 
-        if (task.status === 'available') {
+        // An 'expired' timeout record is restartable: the window closed
+        // with no proof, the slot went back to the pool — show the same
+        // start button as a fresh available cycle.
+        if (task.status === 'available' || task.status === 'expired') {
             const startBtn = document.createElement('button');
             startBtn.type = 'button';
             startBtn.className = 'task-action-btn';
