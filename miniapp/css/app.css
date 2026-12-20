@@ -2161,6 +2161,19 @@ a.review-proof {
     color: var(--text-secondary);
 }
 
+/* Inline label glyph (hash/layers family) for the execution-plan
+   field — sits inline with the label text, inherits its color. */
+.taskreq-label-icon {
+    display: inline-flex;
+    vertical-align: -2px;
+    margin-inline-end: 4px;
+    opacity: 0.75;
+}
+
+.taskreq-label-icon svg {
+    display: block;
+}
+
 /* MT-TASK-28: helper line under an execution-policy field. */
 .taskreq-hint {
     display: block;
