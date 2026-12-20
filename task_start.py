@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 import db
 from task_attempt import TaskAttemptPolicy
@@ -147,11 +148,26 @@ class TaskStartGate:
                     raise StartGateError(
                         f"Task {task_id} has reached its execution limit"
                     )
-            # The reservation deadline of the cycle this start opens:
-            # server clock + the task's OWN execution window (its
-            # chosen reservation_minutes in 10…1440 minutes, unset →
-            # the 30-minute default).
-            reserved_until = reservation_deadline(task)
+            # One instant for the whole cycle: the SAME value is persisted as
+            # started_at and anchors reserved_until, so the deadline is
+            # exactly the task's chosen window (10…1440 minutes, unset →
+            # the 30-minute default) from the attempt start — never a
+            # separately sampled clock, and never CURRENT_TIMESTAMP's
+            # second-precision text next to an ISO deadline.
+            started_at = _utcnow_text()
+            try:
+                started_dt = datetime.fromisoformat(started_at)
+            except ValueError:
+                started_dt = datetime.now(timezone.utc)
+            # Second precision: matches CURRENT_TIMESTAMP / the
+            # submission created_at the live-proof guard compares
+            # against, so a proof saved in the same second still counts
+            # as belonging to this attempt.
+            started_dt = started_dt.replace(microsecond=0)
+            if started_dt.tzinfo is None:
+                started_dt = started_dt.replace(tzinfo=timezone.utc)
+            started_at = started_dt.isoformat()
+            reserved_until = reservation_deadline(task, started_at)
 
             # 6. Check current user_task state (inside the transaction,
             #    so no other writer can change it before the transition)
@@ -177,13 +193,14 @@ class TaskStartGate:
                         cursor = conn.execute(
                             "UPDATE user_tasks "
                             "SET status = ?, "
-                            "    started_at = CURRENT_TIMESTAMP, "
+                            "    started_at = ?, "
                             "    completed_at = NULL, "
                             "    reserved_until = ? "
                             "WHERE user_id = ? AND task_id = ? "
                             "AND status = ?",
                             (
                                 db.USER_TASK_STATUS_STARTED,
+                                started_at,
                                 reserved_until,
                                 user_id,
                                 task_id,
@@ -225,7 +242,7 @@ class TaskStartGate:
                     current_reserved_until = user_task.get("reserved_until")
                     if (
                         current_reserved_until is not None
-                        and current_reserved_until <= _utcnow_text()
+                        and current_reserved_until <= started_at
                     ):
                         # End the lapsed reservation (guarded compare-and-set
                         # so a concurrent completion/submission cannot be
@@ -245,7 +262,7 @@ class TaskStartGate:
                             "    SELECT 1 FROM task_submissions s "
                             "    WHERE s.user_id = user_tasks.user_id "
                             "    AND s.task_id = user_tasks.task_id "
-                            "    AND s.created_at >= user_tasks.started_at "
+                            "    AND julianday(s.created_at) >= julianday(user_tasks.started_at) "
                             "    AND ("
                             "        s.approval_status = 'pending' "
                             "        OR (s.approval_status IS NULL "
@@ -257,7 +274,7 @@ class TaskStartGate:
                                 user_id,
                                 task_id,
                                 db.USER_TASK_STATUS_STARTED,
-                                _utcnow_text(),
+                                started_at,
                             ),
                         )
                         if cursor.rowcount == 1:
@@ -289,12 +306,13 @@ class TaskStartGate:
                 # available cycle likewise).
                 cursor = conn.execute(
                     "UPDATE user_tasks "
-                    "SET status = ?, started_at = CURRENT_TIMESTAMP, "
+                    "SET status = ?, started_at = ?, "
                     "    reserved_until = ? "
                     "WHERE user_id = ? AND task_id = ? "
                     "AND status IN (?, ?)",
                     (
                         db.USER_TASK_STATUS_STARTED,
+                        started_at,
                         reserved_until,
                         user_id,
                         task_id,
@@ -323,11 +341,12 @@ class TaskStartGate:
                 conn.execute(
                     "INSERT INTO user_tasks "
                     "(user_id, task_id, status, started_at, reserved_until) "
-                    "VALUES (?, ?, ?, CURRENT_TIMESTAMP, ?)",
+                    "VALUES (?, ?, ?, ?, ?)",
                     (
                         user_id,
                         task_id,
                         db.USER_TASK_STATUS_STARTED,
+                        started_at,
                         reserved_until,
                     ),
                 )

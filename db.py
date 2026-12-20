@@ -918,19 +918,22 @@ def init_db(db_path: str | None = None) -> None:
         # choice in [10, 1440] minutes, default 30).  Runs here (not
         # with the tasks migrations) because user_tasks only exists
         # above.  Local import: task_capacity imports this module at
-        # its top.  Three idempotent passes, in order:
+        # its top.  Two idempotent passes, in order:
         #   1) clamp every legacy OUT-OF-RANGE task policy into the
         #      current bounds (NULL = unset stays NULL; an in-range
         #      value never moves — no production meaning is invented);
-        #   2) backfill every STARTED cycle with no deadline to
+        #   2) backfill every STARTED cycle with NO deadline to
         #      started_at + ITS OWN task's effective window (the same
         #      python-ISO shape reservation_deadline() writes, so the
-        #      sweep's string comparison matches);
-        #   3) re-anchor any STARTED deadline that disagrees with
-        #      started_at + the effective window (legacy garbage or a
-        #      pre-migration fixed-window rewrite).  Each pass is a
-        #      no-op once converged — re-running init_db never moves a
-        #      converged value, and only INVALID stored values change.
+        #      sweep's string comparison matches).
+        # An EXISTING STARTED deadline is never rewritten here: the
+        # moment it was anchored at start is committed, so neither a
+        # service restart (re-running init_db) nor a later change to
+        # the task's policy may extend or shorten it.  Only missing
+        # (NULL) attempt deadlines are filled, and only out-of-range
+        # TASK policies are normalized — never the attempts they
+        # belong to.  Re-running init_db is therefore a no-op for
+        # every row that already has a deadline.
         from task_capacity import (
             DEFAULT_RESERVATION_MINUTES,
             RESERVATION_MINUTES_MIN,
@@ -993,46 +996,12 @@ def init_db(db_path: str | None = None) -> None:
                 ),
             )
 
-        # Pass 3 — re-anchor STARTED deadlines that disagree with
-        # started_at + the task's effective window (clamped policy or
-        # the 30-minute default), in the same python-ISO shape.
-        anchored = conn.execute(
-            "SELECT ut.user_id, ut.task_id, ut.started_at, "
-            "       ut.reserved_until, t.reservation_minutes AS policy "
-            "FROM user_tasks ut LEFT JOIN tasks t ON t.id = ut.task_id "
-            "WHERE ut.status = ? AND ut.started_at IS NOT NULL",
-            (USER_TASK_STATUS_STARTED,),
-        ).fetchall()
-        for stale in anchored:
-            try:
-                started = datetime.fromisoformat(str(stale["started_at"]))
-                if started.tzinfo is None:
-                    started = started.replace(tzinfo=timezone.utc)
-            except (TypeError, ValueError):
-                continue  # no anchor → cannot compute the window
-            expected_dt = started + timedelta(
-                minutes=_effective_minutes(stale["policy"])
-            )
-            try:
-                stored = datetime.fromisoformat(
-                    str(stale["reserved_until"])
-                )
-                if stored.tzinfo is None:
-                    stored = stored.replace(tzinfo=timezone.utc)
-            except (TypeError, ValueError):
-                stored = None
-            if stored == expected_dt:
-                continue  # already the task's window — idempotent
-            conn.execute(
-                "UPDATE user_tasks SET reserved_until = ? "
-                "WHERE user_id = ? AND task_id = ? AND status = ?",
-                (
-                    expected_dt.isoformat(),
-                    stale["user_id"],
-                    stale["task_id"],
-                    USER_TASK_STATUS_STARTED,
-                ),
-            )
+        # Deliberately NO pass 3: an existing STARTED deadline is
+        # immutable.  Re-anchoring it to started_at + the CURRENT task
+        # policy would silently extend or shorten a started attempt on
+        # every service restart or every policy change.  Only rows
+        # still missing a deadline (pass 2) and out-of-range TASK
+        # policies (pass 1) are normalized.
 
         # ── Task funding record (roadmap 4: advertiser funding) ────
         # One row per funded task — the immutable per-task funding

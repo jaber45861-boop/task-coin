@@ -41,11 +41,12 @@
 2. **صلاحية SSH** (مستخدم + مفتاح) وهل هناك `sudo`؟
 3. **نظام التشغيل والإصدار** (`lsb_release -a`) — Ubuntu 22.04/24.04 مدعومان.
 4. **`TELEGRAM_BOT_TOKEN`** (من BotFather) — سيُكتب في ملف بيئة على السيرفر فقط.
-5. **Telegram numeric ID** لصاحب المشروع (مالك البوت) — يوضع في `config.ADMINS`.
-6. هل **الإيداع التلقائي BSC** مطلوب الآن؟ إن نعم: `BSC_RPC_URL`, `BSC_USDT_TOKEN_CONTRACT`, `BSC_DEPOSIT_ADDRESS`, `BSC_REQUIRED_CONFIRMATIONS`.
-7. هل **ربط YouTube** مطلوب؟ إن نعم: `YOUTUBE_CLIENT_ID`, `YOUTUBE_CLIENT_SECRET`, `YOUTUBE_REDIRECT_URI` (`https://<DOMAIN>/api/social/youtube/callback`).
-8. وجهة **النسخ الاحتياطي** (محلي فقط أم بعيد عبر `rclone`/`scp`؟) ومدة الاحتفاظ.
-9. هل المطلوب HSTS preload؟ (الافتراضي: HSTS سنة واحدة بدون preload.)
+5. **`TELEGRAM_BOT_USERNAME`** (اسم مستخدم البوت بدون `@`) — مطلوب لروابط الدعوة الشخصية؛ عند غيابه يعود `GET /api/referral` بـ503 وتبقى جهات الاتصال في الواجهة احتياطية. لا يوجد افتراضي في التطبيق.
+6. **Telegram numeric ID** لصاحب المشروع (مالك البوت) — يوضع في `config.ADMINS`.
+7. هل **الإيداع التلقائي BSC** مطلوب الآن؟ إن نعم: `BSC_RPC_URL`, `BSC_USDT_TOKEN_CONTRACT`, `BSC_DEPOSIT_ADDRESS`, `BSC_REQUIRED_CONFIRMATIONS`.
+8. هل **ربط YouTube** مطلوب؟ إن نعم: `YOUTUBE_CLIENT_ID`, `YOUTUBE_CLIENT_SECRET`, `YOUTUBE_REDIRECT_URI` (`https://<DOMAIN>/api/social/youtube/callback`).
+9. وجهة **النسخ الاحتياطي** (محلي فقط أم بعيد عبر `rclone`/`scp`؟) ومدة الاحتفاظ.
+10. هل المطلوب HSTS preload؟ (الافتراضي: HSTS سنة واحدة بدون preload.)
 
 **قاعدة:** أي سرّ تكتبه لا يُعاد طبعه في المخرجات، ولا يُوضع في Git، ولا يُرسل في رسالة. استخدم `read -s` أو محررًا بصلاحية `600`.
 
@@ -132,6 +133,7 @@ sudo -e /etc/taskcoin/taskcoin.env      # الصق المتغيرات
 ```ini
 # ── إلزامي ─────────────────────────────────────────────
 TELEGRAM_BOT_TOKEN=<BOT_TOKEN>
+TELEGRAM_BOT_USERNAME=<BOT_USERNAME>
 MINI_APP_URL=https://<DOMAIN>
 PORT=5000
 

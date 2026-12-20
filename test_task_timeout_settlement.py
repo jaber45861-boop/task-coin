@@ -50,6 +50,7 @@ from datetime import datetime, timedelta, timezone
 import task_capacity
 import db
 import serve_miniapp
+import task_start
 import wallet
 from manual_task import ManualReviewService
 from task_capacity import (
@@ -141,6 +142,17 @@ def _force_lapsed(tid: int, uids: list[int]) -> None:
                 "WHERE user_id = ? AND task_id = ?",
                 ("2000-01-01T00:00:00+00:00", uid, tid),
             )
+
+
+def _set_reservation_minutes(tid: int, minutes: int) -> None:
+    """Simulate a policy change on an existing task (the test harness
+    writes the task row directly; the migration must not re-anchor
+    attempts because of it)."""
+    with db.get_connection() as conn:
+        conn.execute(
+            "UPDATE tasks SET reservation_minutes = ? WHERE id = ?",
+            (minutes, tid),
+        )
 
 
 def _start(c, tid: int, uid: int):
@@ -657,7 +669,8 @@ class TestScenario8Restart:
 
 
 # ════════════════════════════════════════════════════════════════════
-# Migration: legacy started rows receive the 30-minute default
+# Migration: missing deadlines are backfilled; committed deadlines
+# are never re-anchored by a restart or a task-policy change
 # ════════════════════════════════════════════════════════════════════
 
 
@@ -691,15 +704,17 @@ class TestMigrationBackfill:
         db.init_db(db_path)
         assert _row(USER_D, tid)["reserved_until"] == row["reserved_until"]
 
-    def test_init_db_clamps_overlong_started_deadline(
+
+class TestMigrationAttemptDeadlineStability:
+    def test_init_db_preserves_existing_started_deadline(
         self, monkeypatch, tmp_path
     ):
         """A legacy started row whose stored deadline disagrees with
-        the task's effective window (this task sets no policy → the
-        30-minute default) is re-anchored to started_at + 30 once at
-        init_db; re-running never moves the converged value."""
+        the task's effective window is committed history: init_db
+        must NOT re-anchor it (the old behaviour rewrote it to
+        started_at + 30 and silently shortened a 90-minute attempt)."""
         db_path = _env(monkeypatch, tmp_path)
-        tid = _create_task()
+        tid = _create_task()  # no policy → 30-minute default
         with db.get_connection() as conn:
             conn.execute(
                 "INSERT INTO user_tasks "
@@ -710,18 +725,100 @@ class TestMigrationBackfill:
                     tid,
                     db.USER_TASK_STATUS_STARTED,
                     "2026-01-01 00:00:00",
-                    "2026-01-01T01:30:00+00:00",  # legacy90-minute window
+                    "2026-01-01T01:30:00+00:00",  # legacy 90-minute window
                 ),
             )
 
         db.init_db(db_path)
         row = _row(USER_D, tid)
-        assert row["reserved_until"] == "2026-01-01T00:30:00+00:00"
+        assert row["reserved_until"] == "2026-01-01T01:30:00+00:00"
 
-        db.init_db(db_path)
+        db.init_db(db_path)  # service restart
         assert _row(USER_D, tid)["reserved_until"] == (
-            "2026-01-01T00:30:00+00:00"
+            "2026-01-01T01:30:00+00:00"
         )
+
+    def test_attempt_deadline_survives_policy_change_and_init_db(
+        self, monkeypatch, tmp_path
+    ):
+        """A real 10-minute attempt keeps its committed 10-minute
+        deadline when the task policy changes to 1440 and init_db
+        runs again (a service restart)."""
+        db_path = _env(monkeypatch, tmp_path)
+        c = _client()
+        tid = _create_task(reservation_minutes=10)
+        assert _start(c, tid, USER_B).status_code == 200
+        before = _row(USER_B, tid)
+        assert before["started_at"] is not None
+        assert before["reserved_until"] is not None
+
+        _set_reservation_minutes(tid, 1440)
+        db.init_db(db_path)
+        after = _row(USER_B, tid)
+        assert after["started_at"] == before["started_at"]
+        assert after["reserved_until"] == before["reserved_until"]
+
+        started = datetime.fromisoformat(before["started_at"])
+        deadline = datetime.fromisoformat(before["reserved_until"])
+        assert deadline - started == timedelta(minutes=10)
+
+        # Restarting again must not move it either.
+        db.init_db(db_path)
+        again = _row(USER_B, tid)
+        assert again["started_at"] == before["started_at"]
+        assert again["reserved_until"] == before["reserved_until"]
+
+    def test_attempt_deadline_survives_policy_change_to_shorter_window(
+        self, monkeypatch, tmp_path
+    ):
+        """A 24-hour attempt is not shortened when the task policy
+        changes to the 10-minute minimum before init_db/restart."""
+        db_path = _env(monkeypatch, tmp_path)
+        c = _client()
+        tid = _create_task(reservation_minutes=1440)
+        assert _start(c, tid, USER_B).status_code == 200
+        before = _row(USER_B, tid)
+
+        _set_reservation_minutes(tid, 10)
+        db.init_db(db_path)
+        after = _row(USER_B, tid)
+        assert after["started_at"] == before["started_at"]
+        assert after["reserved_until"] == before["reserved_until"]
+
+        started = datetime.fromisoformat(before["started_at"])
+        deadline = datetime.fromisoformat(before["reserved_until"])
+        assert deadline - started == timedelta(minutes=1440)
+
+
+class TestStartDeadlineAccuracy:
+    def test_started_at_and_deadline_share_one_instant(
+        self, monkeypatch, tmp_path
+    ):
+        """started_at and reserved_until are derived from the SAME
+        start instant, so the difference is exactly the task's chosen
+        window at the floor/middle/ceiling (10/45/1440 minutes)."""
+        _env(monkeypatch, tmp_path)
+        c = _client()
+        fixed = "2026-06-01T12:00:00+00:00"
+        monkeypatch.setattr(
+            task_start, "_utcnow_text", lambda now=None: fixed
+        )
+
+        for minutes in (10, 45, 1440):
+            tid = _create_task(reservation_minutes=minutes)
+            assert _start(c, tid, USER_B).status_code == 200
+            row = _row(USER_B, tid)
+            assert row["started_at"] == fixed
+            expected = (
+                datetime.fromisoformat(fixed)
+                + timedelta(minutes=minutes)
+            ).isoformat()
+            assert row["reserved_until"] == expected
+            assert (
+                datetime.fromisoformat(row["reserved_until"])
+                - datetime.fromisoformat(row["started_at"])
+                == timedelta(minutes=minutes)
+            )
 
 
 # ════════════════════════════════════════════════════════════════════
