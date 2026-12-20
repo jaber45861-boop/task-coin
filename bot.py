@@ -1888,7 +1888,7 @@ def main() -> None:
     db.load_channels()
     _refresh_required_ids()
 
-    # Settle execution reservations whose 30-minute deadline passed
+    # Settle execution reservations whose deadline passed
     # while the service was down: the deadline rule itself is also
     # evaluated lazily on every read/submit, but the startup sweep
     # brings the persisted state (status 'expired' timeout records +
@@ -1913,7 +1913,7 @@ def main() -> None:
     # Keep the persisted timeout state current while the bot runs:
     # the periodic sweeper (single-copy — in-process tick lock plus a
     # cross-process flock shared with serve_miniapp) flips cycles
-    # whose fixed 30-minute window closed, with no user request.
+    # whose execution window closed, with no user request.
     task_capacity.start_sweeper()
 
     app = ApplicationBuilder().token(token).build()

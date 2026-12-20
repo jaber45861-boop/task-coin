@@ -138,8 +138,9 @@ class TaskAttemptPolicy:
         )
 
         if current_status == db.USER_TASK_STATUS_STARTED:
-            # ── 5b. Reservation deadline — the 30-minute execution
-            # window is evaluated on EVERY submit, even when the
+            # ── 5b. Reservation deadline — the task's execution
+            # window (chosen timeout; default 30 minutes) is
+            # evaluated on EVERY submit, even when the
             # sweeper has not run yet, so a proof can never claim a
             # reward after its window closed.  Read-only: server clock
             # against the persisted deadline, never client input.

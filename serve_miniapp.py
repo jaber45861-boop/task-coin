@@ -42,7 +42,7 @@ if __name__ == "__main__":
     # before serving the first request (init_db is idempotent).
     db.init_db()
 
-    # Settle execution reservations whose 30-minute deadline passed
+    # Settle execution reservations whose deadline passed
     # while the service was down (same startup sweep as bot.py — the
     # web process may be the only one running).
     import task_capacity
@@ -69,6 +69,6 @@ if __name__ == "__main__":
     # Keep the persisted timeout state current while the web server
     # runs: the periodic sweeper (single-copy — in-process tick lock
     # plus a cross-process flock shared with bot.py) flips cycles
-    # whose fixed 30-minute window closed, with no user request.
+    # whose execution window closed, with no user request.
     task_capacity.start_sweeper()
     app.run(host=host, port=port, debug=False)

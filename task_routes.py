@@ -333,9 +333,10 @@ def _pipeline_state_error(reason: str):
         return _error(
             "submission_in_progress", _MSG_SUBMISSION_IN_PROGRESS, 409
         )
-    # The 30-minute execution window: rejected by the attempt policy
-    # while still 'started' (sweeper not run yet) or after the sweep
-    # ended the cycle as the 'expired' timeout record.
+    # The execution window (chosen timeout, default 30 minutes):
+    # rejected by the attempt policy while still 'started' (sweeper
+    # not run yet) or after the sweep ended the cycle as the
+    # 'expired' timeout record.
     if "reservation expired" in lowered:
         return _error(
             "reservation_expired", _MSG_RESERVATION_EXPIRED, 409

@@ -1232,17 +1232,34 @@ class TestExecutionLimitsInWizard(WizardTestBase):
         self.assertIn("250", preview)
         self.assertIn("30 دقيقة", preview)
 
-    def test_reservation_above_ceiling_rejected_at_the_step(self) -> None:
-        """The wizard step refuses any value beyond the approved
-        30-minute window — the draft stays on the step."""
-        with self.assertRaises(ValueError) as ctx:
-            admin_task_wizard._validate_text_step(
-                admin_task_wizard.STEP_RESERVATION, "45", {}
-            )
-        self.assertIn("30", str(ctx.exception))
+    def test_reservation_out_of_bounds_rejected_at_the_step(self) -> None:
+        """The wizard step enforces [10, 1440]: below the floor and
+        past the 24-hour ceiling are refused — the draft stays on
+        the step, and the prompt states the bounds + default."""
+        for bad in ("9", "1441", "0", "abc"):
+            with self.subTest(value=bad):
+                with self.assertRaises(ValueError) as ctx:
+                    admin_task_wizard._validate_text_step(
+                        admin_task_wizard.STEP_RESERVATION, bad, {}
+                    )
+                self.assertIn("reservation_minutes", str(ctx.exception))
         self.assertIn(
             "30 دقيقة", admin_task_wizard.MSG_RESERVATION_PROMPT
         )
+
+    def test_reservation_bounds_accepted_at_the_step(self) -> None:
+        """Floor, ceiling and an arbitrary in-range choice all pass
+        the step validation (the advertiser's free choice)."""
+        for text_value, expected in (
+            ("10", 10), ("45", 45), ("1440", 1440)
+        ):
+            with self.subTest(value=text_value):
+                payload = admin_task_wizard._validate_text_step(
+                    admin_task_wizard.STEP_RESERVATION, text_value, {}
+                )
+                self.assertEqual(
+                    payload["reservation_minutes"], expected
+                )
 
     def test_unset_limits_are_shown_as_unconfigured(self) -> None:
         """A legacy draft keeps the legacy behaviour and says so —
@@ -1297,12 +1314,13 @@ class TestExecutionLimitsInWizard(WizardTestBase):
     def test_invalid_reservation_is_rejected(self) -> None:
         draft_id = self._drive()
         self._press(f"atw:{draft_id}:edit:reservation_minutes")
-        # Malformed values AND anything beyond the approved 30-minute
-        # ceiling (the edit step enforces the same bound as creation).
+        # Malformed values, below the 10-minute floor and past the
+        # 1440-minute (24-hour) ceiling — the edit step enforces the
+        # same bounds as creation; the draft stays on the step.
         for bad in (
             "0", "-1", "abc", "2.5",
-            "10", "15", "25",  # shorter than the fixed window
-            "31", "90", "10081",  # longer than the fixed window
+            "1", "9",            # shorter than the floor
+            "1441", "10081",     # longer than the ceiling
         ):
             with self.subTest(value=bad):
                 self._send(bad)
@@ -1310,6 +1328,7 @@ class TestExecutionLimitsInWizard(WizardTestBase):
                     self._step(draft_id),
                     admin_task_wizard.STEP_RESERVATION,
                 )
+        # An in-range choice (the default) is accepted and moves on.
         self._send("30")
         self.assertEqual(
             self._payload(draft_id)["reservation_minutes"], 30

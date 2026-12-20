@@ -147,9 +147,10 @@ class TaskStartGate:
                     raise StartGateError(
                         f"Task {task_id} has reached its execution limit"
                     )
-            # The reservation deadline of the cycle this start opens,
-            # derived from the task's own policy (unset → the fixed
-            # 30-minute default) and the server clock.
+            # The reservation deadline of the cycle this start opens:
+            # server clock + the task's OWN execution window (its
+            # chosen reservation_minutes in 10…1440 minutes, unset →
+            # the 30-minute default).
             reserved_until = reservation_deadline(task)
 
             # 6. Check current user_task state (inside the transaction,

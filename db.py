@@ -914,22 +914,59 @@ def init_db(db_path: str | None = None) -> None:
                 "ALTER TABLE user_tasks ADD COLUMN reserved_until TIMESTAMP"
             )
 
-        # ── Timeout backfill: every STARTED cycle that predates the
-        # 30-minute default gets a real deadline (started_at + 30 min),
-        # stored in the same python-ISO shape reservation_deadline()
-        # writes — the sweep compares these strings against
-        # _utcnow_text(), so a different format would mis-compare.
-        # Runs here (not with the tasks migrations) because user_tasks
-        # only exists above.  Local import: task_capacity imports this
-        # module at its top.
+        # ── Execution-window migration (variable timeout, advertiser
+        # choice in [10, 1440] minutes, default 30).  Runs here (not
+        # with the tasks migrations) because user_tasks only exists
+        # above.  Local import: task_capacity imports this module at
+        # its top.  Three idempotent passes, in order:
+        #   1) clamp every legacy OUT-OF-RANGE task policy into the
+        #      current bounds (NULL = unset stays NULL; an in-range
+        #      value never moves — no production meaning is invented);
+        #   2) backfill every STARTED cycle with no deadline to
+        #      started_at + ITS OWN task's effective window (the same
+        #      python-ISO shape reservation_deadline() writes, so the
+        #      sweep's string comparison matches);
+        #   3) re-anchor any STARTED deadline that disagrees with
+        #      started_at + the effective window (legacy garbage or a
+        #      pre-migration fixed-window rewrite).  Each pass is a
+        #      no-op once converged — re-running init_db never moves a
+        #      converged value, and only INVALID stored values change.
         from task_capacity import (
             DEFAULT_RESERVATION_MINUTES,
-            RESERVATION_MINUTES_CEILING,
+            RESERVATION_MINUTES_MIN,
+            RESERVATION_MINUTES_MAX,
         )
 
+        def _effective_minutes(policy: object) -> int:
+            """Unset/garbage → the 30 default; else clamp into
+            [10, 1440] — the SAME rule reservation_deadline() uses."""
+            if isinstance(policy, bool) or not isinstance(policy, int):
+                return DEFAULT_RESERVATION_MINUTES
+            return max(
+                RESERVATION_MINUTES_MIN,
+                min(RESERVATION_MINUTES_MAX, policy),
+            )
+
+        # Pass 1 — clamp legacy policies into the current bounds.
+        conn.execute(
+            "UPDATE tasks SET reservation_minutes = CASE "
+            "WHEN reservation_minutes < ? THEN ? "
+            "WHEN reservation_minutes > ? THEN ? END "
+            "WHERE reservation_minutes IS NOT NULL "
+            "AND (reservation_minutes < ? OR reservation_minutes > ?)",
+            (
+                RESERVATION_MINUTES_MIN, RESERVATION_MINUTES_MIN,
+                RESERVATION_MINUTES_MAX, RESERVATION_MINUTES_MAX,
+                RESERVATION_MINUTES_MIN, RESERVATION_MINUTES_MAX,
+            ),
+        )
+
+        # Pass 2 — backfill missing STARTED deadlines per task.
         stale_starts = conn.execute(
-            "SELECT user_id, task_id, started_at FROM user_tasks "
-            "WHERE status = ? AND reserved_until IS NULL",
+            "SELECT ut.user_id, ut.task_id, ut.started_at, "
+            "       t.reservation_minutes AS policy "
+            "FROM user_tasks ut LEFT JOIN tasks t ON t.id = ut.task_id "
+            "WHERE ut.status = ? AND ut.reserved_until IS NULL",
             (USER_TASK_STATUS_STARTED,),
         ).fetchall()
         for stale in stale_starts:
@@ -941,7 +978,8 @@ def init_db(db_path: str | None = None) -> None:
             except (TypeError, ValueError):
                 started = datetime.now(timezone.utc)
             deadline = (
-                started + timedelta(minutes=DEFAULT_RESERVATION_MINUTES)
+                started
+                + timedelta(minutes=_effective_minutes(stale["policy"]))
             ).isoformat()
             conn.execute(
                 "UPDATE user_tasks SET reserved_until = ? "
@@ -955,24 +993,14 @@ def init_db(db_path: str | None = None) -> None:
                 ),
             )
 
-        # ── Fixed-window normalization (30 minutes for EVERY attempt,
-        # no exception setting exists): any legacy task policy other
-        # than 30 is rewritten to 30 once, and every STARTED deadline
-        # is re-anchored to exactly started_at + 30 min (the same
-        # python-ISO shape the backfill writes) — a short 10/15-minute
-        # window is EXTENDED, a long one clamped, garbage re-anchored.
-        # Both passes are idempotent no-ops once converged — re-running
-        # init_db never moves a converged value.
-        conn.execute(
-            "UPDATE tasks SET reservation_minutes = ? "
-            "WHERE reservation_minutes IS NOT NULL "
-            "AND reservation_minutes != ?",
-            (RESERVATION_MINUTES_CEILING, RESERVATION_MINUTES_CEILING),
-        )
+        # Pass 3 — re-anchor STARTED deadlines that disagree with
+        # started_at + the task's effective window (clamped policy or
+        # the 30-minute default), in the same python-ISO shape.
         anchored = conn.execute(
-            "SELECT user_id, task_id, started_at, reserved_until "
-            "FROM user_tasks WHERE status = ? "
-            "AND started_at IS NOT NULL",
+            "SELECT ut.user_id, ut.task_id, ut.started_at, "
+            "       ut.reserved_until, t.reservation_minutes AS policy "
+            "FROM user_tasks ut LEFT JOIN tasks t ON t.id = ut.task_id "
+            "WHERE ut.status = ? AND ut.started_at IS NOT NULL",
             (USER_TASK_STATUS_STARTED,),
         ).fetchall()
         for stale in anchored:
@@ -981,9 +1009,9 @@ def init_db(db_path: str | None = None) -> None:
                 if started.tzinfo is None:
                     started = started.replace(tzinfo=timezone.utc)
             except (TypeError, ValueError):
-                continue  # no anchor → cannot compute the fixed window
+                continue  # no anchor → cannot compute the window
             expected_dt = started + timedelta(
-                minutes=RESERVATION_MINUTES_CEILING
+                minutes=_effective_minutes(stale["policy"])
             )
             try:
                 stored = datetime.fromisoformat(
@@ -994,7 +1022,7 @@ def init_db(db_path: str | None = None) -> None:
             except (TypeError, ValueError):
                 stored = None
             if stored == expected_dt:
-                continue  # already the fixed window — idempotent
+                continue  # already the task's window — idempotent
             conn.execute(
                 "UPDATE user_tasks SET reserved_until = ? "
                 "WHERE user_id = ? AND task_id = ? AND status = ?",
@@ -2130,18 +2158,19 @@ def _validate_execution_limit(value: object, field: str) -> int | None:
     """Validate an OPTIONAL MT-TASK-28 execution limit.
 
     Mirrors ``task_capacity.validate_max_executions`` /
-    ``validate_reservation_minutes`` exactly, but lives here because
-    ``task_capacity`` imports ``db`` — importing it back would create
-    a circular import.  Both sides must agree, so the rules are kept
-    identical:
+    ``validate_reservation_minutes`` base rules, but lives here
+    because ``task_capacity`` imports ``db`` — importing it back
+    would create a circular import:
 
     - None            → None ("not configured" = legacy behaviour)
     - a positive int  → returned unchanged
     - anything else   → ValueError (0, negatives, bools, floats, text)
 
-    The ceiling is NOT checked here: it is an application-layer policy
-    (``task_capacity``) and the database layer only guarantees the
-    value is a sane positive integer.
+    The product BOUNDS (max_executions ceiling; reservation_minutes
+    in [10, 1440]) are NOT checked here: they are an
+    application-layer policy (``task_capacity``) and the database
+    layer only guarantees the value is a sane positive integer —
+    init_db() additionally clamps legacy reservation rows into range.
     """
     if value is None:
         return None

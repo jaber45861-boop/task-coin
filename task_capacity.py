@@ -41,15 +41,26 @@ A reservation ends in exactly one of three ways:
 
 Expiry is COMPUTED from persisted server timestamps
 (``user_tasks.reserved_until``), never from client input and never
-from a background scheduler's own clock.  The window itself is FIXED
-at ``DEFAULT_RESERVATION_MINUTES`` (30) for every attempt — a task
-policy can neither shorten nor extend it.  Readers evaluate the
-deadline on every start/submit, AND an in-service periodic sweeper
-(:func:`start_sweeper`) flips lapsed cycles to the timeout record
-while the service runs — no user request required.  The sweep tick is
-single-copy: an in-process lock skips overlapping ticks and a
-``flock`` on ``<db>.reservation_sweep.lock`` skips a second process
-(bot + web on the same host).
+from a background scheduler's own clock.  The EXECUTION window is the
+advertiser's per-task ``reservation_minutes``: free choice inside
+``[RESERVATION_MINUTES_MIN, RESERVATION_MINUTES_MAX]`` (10 minutes …
+24 hours), ``DEFAULT_RESERVATION_MINUTES`` (30) when unset — so every
+attempt expires exactly ``started_at + its chosen timeout``.
+Readers evaluate the deadline on every start/submit, AND an
+in-service periodic sweeper (:func:`start_sweeper`) flips lapsed
+cycles to the timeout record while the service runs — no user request
+required.  The sweep tick is single-copy: an in-process lock skips
+overlapping ticks and a ``flock`` on ``<db>.reservation_sweep.lock``
+skips a second process (bot + web on the same host).
+
+The execution window and the proof REVIEW are deliberately separate
+clocks.  The window only bounds how long a worker may hold an
+UNFINISHED start; a proof submitted before its deadline owns the
+cycle from then on.  Review has no deadline of its own: the sweeper
+never ends a cycle that carries a live proof (pending approval or
+mid-verification) — only the reviewer's decision moves it (the
+live-proof guards in :func:`release_expired_reservation` /
+:func:`find_expired_reservations`).
 
 Nothing in this module touches a wallet, a ledger or a reward.  It
 only reads task state and moves a cycle between ``started``,
@@ -78,23 +89,23 @@ logger = logging.getLogger(__name__)
 #   max_executions NULL      → unlimited executions (unchanged)
 #   reservation_minutes NULL → DEFAULT_RESERVATION_MINUTES applies
 #
-# The product rule for an unfinished execution is a fixed 30-minute
-# window from the start press: no proof in time → the cycle ends, the
-# slot is released and the claim on the task budget evaporates.  An
-# EXPLICIT per-task reservation_minutes is still honoured (the
-# published wizard step keeps working); only the unset case gains the
-# 30-minute default instead of "never expires", which is exactly what
-# used to freeze execution slots forever.
+# The execution window is the ADVERTISER'S CHOICE per task: any whole
+# number of minutes inside [RESERVATION_MINUTES_MIN,
+# RESERVATION_MINUTES_MAX] (10 minutes … 24 hours), defaulting to
+# DEFAULT_RESERVATION_MINUTES (30) when unset.  No proof by the
+# deadline → the cycle ends as the timeout record, the slot is
+# released and the claim on the task budget evaporates; a proof
+# submitted in time is never raced by that clock (review owns it and
+# has no deadline).  Every write surface rejects out-of-bounds
+# values, and reservation_deadline() anchors started_at + the chosen
+# timeout — the deadline always follows the task's own window.
 
 DEFAULT_RESERVATION_MINUTES = 30
 MAX_EXECUTIONS_CEILING = 1_000_000
-# The product-approved execution window: a FIXED 30 minutes for every
-# attempt — not a ceiling a task may sit under.  No exception setting
-# exists today (no env/config/flag can change it): writes must carry
-# exactly this value (or stay unset), reservation_deadline() always
-# computes started_at + 30 regardless of any legacy stored policy,
-# and init_db() normalizes every legacy value to it.
-RESERVATION_MINUTES_CEILING = 30  # == DEFAULT_RESERVATION_MINUTES, by design
+# The advertiser's bounds for reservation_minutes (whole minutes):
+# minimum 10, maximum 1440 = 24 hours; the default for unset is 30.
+RESERVATION_MINUTES_MIN = 10
+RESERVATION_MINUTES_MAX = 24 * 60
 
 
 def _normalize_positive_int(value: object, field: str) -> int | None:
@@ -132,22 +143,48 @@ def validate_max_executions(value: object) -> int | None:
 
 
 def validate_reservation_minutes(value: object) -> int | None:
-    """Only unset (legacy "not configured") or the EXACT fixed window.
+    """Optional execution window: unset, or whole minutes in bounds.
 
-    The product window is 30 minutes for every attempt: 10, 15 or 45
-    are rejected at every write surface so no task can even claim a
-    different duration; the deadline computation enforces the same
-    value regardless.
+    The advertiser may choose any whole number of minutes from
+    RESERVATION_MINUTES_MIN (10) through RESERVATION_MINUTES_MAX
+    (1440 = 24 hours); anything else — 0, 9, 1441, a week — is
+    rejected at EVERY write surface (wizard step, TaskSpec /
+    task-creation, task-request store and API).  None / empty stays
+    None = "not configured": the 30-minute default applies at read
+    time (never "never expires").
     """
     normalized = _normalize_positive_int(value, "reservation_minutes")
     if normalized is None:
         return None
-    if normalized != RESERVATION_MINUTES_CEILING:
+    if normalized < RESERVATION_MINUTES_MIN:
         raise ValueError(
-            "reservation_minutes is fixed at "
-            f"{RESERVATION_MINUTES_CEILING} minutes for every attempt"
+            "reservation_minutes must be at least "
+            f"{RESERVATION_MINUTES_MIN} minutes"
+        )
+    if normalized > RESERVATION_MINUTES_MAX:
+        raise ValueError(
+            "reservation_minutes cannot exceed "
+            f"{RESERVATION_MINUTES_MAX} minutes (24 hours)"
         )
     return normalized
+
+
+def effective_reservation_minutes(task: dict | None) -> int:
+    """The execution window actually in force for *task*, in minutes.
+
+    The task's own ``reservation_minutes`` when it is a stored int,
+    else DEFAULT_RESERVATION_MINUTES (30).  A stored legacy value
+    outside [10, 1440] is clamped into range — the SAME clamp
+    init_db() persists, so the read agrees with the migration even
+    before it runs.  Never None: an unset window is the default
+    duration, not "never expires".
+    """
+    minutes = (task or {}).get("reservation_minutes")
+    if isinstance(minutes, bool) or not isinstance(minutes, int):
+        return DEFAULT_RESERVATION_MINUTES
+    return max(
+        RESERVATION_MINUTES_MIN, min(RESERVATION_MINUTES_MAX, minutes)
+    )
 
 
 def _utcnow_text(now: datetime | None = None) -> str:
@@ -175,20 +212,20 @@ def _parse_instant(value: object) -> datetime | None:
 
 
 def reservation_deadline(task: dict, started_at: object = None) -> str | None:
-    """The stored ``reserved_until`` text for a start, or None.
+    """The stored ``reserved_until`` text for a start.
 
-    The window is FIXED: every attempt gets exactly
-    ``DEFAULT_RESERVATION_MINUTES`` (30) anchored at the persisted
-    start instant — the task's legacy ``reservation_minutes`` field
-    never shortens (10/15) nor extends (45/60) it; writes only accept
-    unset-or-30 and init_db() normalizes older stored values.  None is
-    returned only when ``started_at`` cannot be parsed at all (nothing
-    to anchor a deadline to), never as "never expires".
+    The deadline is ``started_at + the task's OWN execution window``:
+    its chosen ``reservation_minutes`` (10…1440, clamped into range by
+    :func:`effective_reservation_minutes`), defaulting to 30 when the
+    task sets no policy.  An unreadable ``started_at`` anchors at the
+    server clock instead (never "never expires"); this never returns
+    None for a readable start — there is always a deadline.
     """
+    minutes = effective_reservation_minutes(task)
     started = _parse_instant(started_at)
     if started is None:
         started = datetime.now(timezone.utc)
-    instant = started + timedelta(minutes=DEFAULT_RESERVATION_MINUTES)
+    instant = started + timedelta(minutes=minutes)
     return instant.isoformat()
 
 
@@ -451,10 +488,11 @@ def sweep_expired_reservations(limit: int = 100) -> int:
 # ── In-service periodic sweeper (single-copy) ─────────────────────────
 
 # How often a RUNNING service flips lapsed cycles to the timeout
-# record with no user request involved.  The exact 30-minute rule is
-# still evaluated by every reader (start/submit) — this tick only
-# keeps the persisted state (status + freed capacity) current while
-# the service is up.  Override with RESERVATION_SWEEP_INTERVAL_SECONDS.
+# record with no user request involved.  The task's own execution
+# window (chosen timeout) is still evaluated by every reader
+# (start/submit) — this tick only keeps the persisted state (status +
+# freed capacity) current while the service is up.  Override with
+# RESERVATION_SWEEP_INTERVAL_SECONDS.
 SWEEP_INTERVAL_SECONDS = 30.0
 
 _sweeper_start_lock = threading.Lock()

@@ -2,8 +2,8 @@
 Advertiser Money Freeze Fix — Timeout / Archive / Delete Settlement
 ====================================================================
 
-The eight acceptance scenarios for the freeze fix, plus a migration
-check for the 30-minute default:
+The eight acceptance scenarios for the freeze fix, plus migration
+checks for the 30-minute default and the chosen-window bounds:
 
 1. ``test_timeout_after_30_minutes_releases_the_claim`` — no proof
    within 30 minutes → automatic timeout: the reservation returns to
@@ -33,6 +33,10 @@ check for the 30-minute default:
    lapsed cycles while the service runs with NO user request at all,
    never touches a live proof (pending / mid-verification), and its
    tick is single-copy (flock + in-process lock).
+10. ``TestChosenTimeout`` — the deadline follows the task's OWN
+   execution window (10…1440 minutes, advertiser's choice), and a
+   proof submitted in time survives its deadline through review:
+   execution timeout and review are separate clocks.
 
 Everything runs against a temporary SQLite file; no production wallet
 or ledger is ever touched.
@@ -95,8 +99,12 @@ def _auth(user_id: int = USER_A) -> dict:
     return {INIT_DATA_HEADER: _make_init_data(user_id=user_id)}
 
 
-def _create_task() -> int:
-    """Funded manual task, reward 10 USDT, default (30-minute) window."""
+def _create_task(reservation_minutes: int | None = None) -> int:
+    """Funded manual task, reward 10 USDT.
+
+    ``reservation_minutes=None`` → the task sets no policy of its
+    own (the 30-minute default applies); otherwise the advertiser's
+    chosen window inside [10, 1440]."""
     spec = TaskSpec(
         title="مهمة تسوية",
         description="وصف مختبر للتسوية",
@@ -107,6 +115,7 @@ def _create_task() -> int:
         reward=10,
         approver_id=USER_A,
         reward_units=REWARD,
+        reservation_minutes=reservation_minutes,
     )
     return create_task_from_spec(spec, funding_advertiser_id=USER_A)
 
@@ -182,7 +191,7 @@ class TestScenario1Timeout:
         assert r.status_code == 200
 
         row = _row(USER_B, tid)
-        # The window is exactly the fixed 30-minute default (task has
+        # The window is exactly the 30-minute DEFAULT (the task sets
         # no reservation policy of its own).
         remaining = _deadline_remaining(row)
         assert 29 * 60 < remaining <= 30 * 60 + 5
@@ -656,6 +665,9 @@ class TestMigrationBackfill:
     def test_init_db_backfills_legacy_started_rows_with_30_minutes(
         self, monkeypatch, tmp_path
     ):
+        """A STARTED row with no deadline gets started_at + the
+        task's effective window — here the 30-minute default (the
+        task sets no policy)."""
         db_path = _env(monkeypatch, tmp_path)
         tid = _create_task()
 
@@ -682,9 +694,10 @@ class TestMigrationBackfill:
     def test_init_db_clamps_overlong_started_deadline(
         self, monkeypatch, tmp_path
     ):
-        """A legacy started row whose stored deadline exceeds the
-        approved 30-minute window is pulled back to started_at + 30
-        once at init_db; re-running never moves the converged value."""
+        """A legacy started row whose stored deadline disagrees with
+        the task's effective window (this task sets no policy → the
+        30-minute default) is re-anchored to started_at + 30 once at
+        init_db; re-running never moves the converged value."""
         db_path = _env(monkeypatch, tmp_path)
         tid = _create_task()
         with db.get_connection() as conn:
@@ -709,6 +722,92 @@ class TestMigrationBackfill:
         assert _row(USER_D, tid)["reserved_until"] == (
             "2026-01-01T00:30:00+00:00"
         )
+
+
+# ════════════════════════════════════════════════════════════════════
+# 10. The advertiser's chosen timeout + review vs execution clocks
+# ════════════════════════════════════════════════════════════════════
+
+
+class TestChosenTimeout:
+    def test_chosen_timeout_anchors_and_expires(
+        self, monkeypatch, tmp_path
+    ):
+        """The deadline follows the task's OWN window: a 10-minute
+        task expires on its 10-minute clock, a 24-hour task is still
+        inside its window long after the default would have closed."""
+        _env(monkeypatch, tmp_path)
+        c = _client()
+
+        tid10 = _create_task(reservation_minutes=10)
+        assert _start(c, tid10, USER_B).status_code == 200
+        row = _row(USER_B, tid10)
+        remaining = _deadline_remaining(row)
+        assert 9 * 60 < remaining <= 10 * 60 + 5
+        assert is_reservation_expired(row, db.get_task(tid10)) is False
+
+        # The 10-minute window closes with no proof → timeout record,
+        # claim released, record kept.
+        _force_lapsed(tid10, [USER_B])
+        assert sweep_expired_reservations() >= 1
+        assert (
+            _row(USER_B, tid10)["status"] == db.USER_TASK_STATUS_EXPIRED
+        )
+        assert task_budget(tid10)["refundable_units"] == REWARD
+
+        # A 24-hour task anchors to ITS ceiling, not the default.
+        tid_day = _create_task(reservation_minutes=1440)
+        assert _start(c, tid_day, USER_C).status_code == 200
+        row = _row(USER_C, tid_day)
+        remaining = _deadline_remaining(row)
+        assert 1439 * 60 < remaining <= 1440 * 60 + 5
+        assert sweep_expired_reservations() == 0
+        assert (
+            _row(USER_C, tid_day)["status"] == db.USER_TASK_STATUS_STARTED
+        )
+
+    def test_review_outlives_the_execution_window(
+        self, monkeypatch, tmp_path
+    ):
+        """Execution timeout and proof review are SEPARATE clocks: a
+        proof submitted in time owns the cycle — the deadline passes
+        while review is pending and nothing ends the cycle or frees
+        the money; only the reviewer's decision moves it (paid once)."""
+        _env(monkeypatch, tmp_path)
+        c = _client()
+        tid = _create_task(reservation_minutes=10)
+
+        assert _start(c, tid, USER_C).status_code == 200
+        # The proof lands INSIDE the 10-minute window.
+        assert _submit(c, tid, USER_C).status_code == 200
+
+        # The execution deadline itself now passes...
+        _force_lapsed(tid, [USER_C])
+        row = _row(USER_C, tid)
+        assert is_reservation_expired(row, db.get_task(tid)) is True
+
+        # ...but the pending review owns the cycle: no sweep may touch
+        # it, the cycle stays started, the claim stays accounted and
+        # no part of the pool becomes refundable.
+        assert sweep_expired_reservations() == 0
+        row = _row(USER_C, tid)
+        assert row["status"] == db.USER_TASK_STATUS_STARTED
+        assert claimed_capacity(tid) >= 1
+        budget = task_budget(tid)
+        assert budget["refundable_units"] == 0
+
+        # The reviewer decides → the worker is paid EXACTLY once and
+        # the budget reconciles without any duplicate movement.
+        sid = _pending_submission(tid)
+        before = _available(USER_C)
+        ManualReviewService.decide(USER_A, tid, sid, approve=True)
+        assert _available(USER_C) - before == REWARD
+        assert (
+            _row(USER_C, tid)["status"] == db.USER_TASK_STATUS_COMPLETED
+        )
+        budget = task_budget(tid)
+        assert budget["paid_units"] == REWARD
+        assert budget["refunded_units"] == 0
 
 
 # ════════════════════════════════════════════════════════════════════
