@@ -41,6 +41,7 @@ from task_attempt import TaskAttemptPolicy
 from task_capacity import (
     claimed_capacity,
     reservation_deadline,
+    _parse_instant,
     _utcnow_text,
 )
 
@@ -240,9 +241,17 @@ class TaskStartGate:
                 # and let the user start again; otherwise reject.
                 if current_status == db.USER_TASK_STATUS_STARTED:
                     current_reserved_until = user_task.get("reserved_until")
+                    # Compare INSTANTS, not raw text: a legacy deadline
+                    # stored in another timestamp shape must not win or
+                    # lose a string ordering against this ISO start.
+                    # An unreadable deadline is never "expired" here —
+                    # the same fail-safe is_reservation_expired uses.
+                    old_deadline = _parse_instant(current_reserved_until)
+                    new_start = _parse_instant(started_at)
                     if (
-                        current_reserved_until is not None
-                        and current_reserved_until <= started_at
+                        old_deadline is not None
+                        and new_start is not None
+                        and old_deadline <= new_start
                     ):
                         # End the lapsed reservation (guarded compare-and-set
                         # so a concurrent completion/submission cannot be
@@ -257,7 +266,9 @@ class TaskStartGate:
                             "UPDATE user_tasks "
                             "SET status = ? "
                             "WHERE user_id = ? AND task_id = ? AND status = ? "
-                            "AND reserved_until IS NOT NULL AND reserved_until <= ? "
+                            "AND reserved_until IS NOT NULL "
+                            "AND julianday(reserved_until) IS NOT NULL "
+                            "AND julianday(reserved_until) <= julianday(?) "
                             "AND NOT EXISTS ("
                             "    SELECT 1 FROM task_submissions s "
                             "    WHERE s.user_id = user_tasks.user_id "

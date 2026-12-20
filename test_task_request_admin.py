@@ -876,10 +876,88 @@ class TestChannelPublishOnApproval:
         query, _ = _press(f"treq:approve:{request.request_id}")
         assert _answered(query) == admin.MSG_APPROVED
         stored = store.get_request(request.request_id)
+        # the approval transaction is untouched by the Telegram failure
         assert stored.status == store.STATUS_APPROVED
         assert stored.published_task_id is not None
         assert transport.sent == []
-        # claim released → a later retry CAN post (none here, but the
-        # row must not block one)
-        assert task_channel_post.get_post(stored.published_task_id) is None
+        # ambiguous delivery → the claim is HELD (never double-posted)
+        row = task_channel_post.get_post(stored.published_task_id)
+        assert row is not None
+        assert row["message_id"] is None
+        assert row["state"] == "uncertain"
 
+
+    def test_publish_runs_only_after_funding_and_approval_commit(
+        self, env, monkeypatch
+    ):
+        """Requirement: the initial post happens AFTER the admin
+        approval committed AND the funding charge landed — never at
+        request submission.  The transport snapshots the financial
+        state at the exact moment Telegram is called."""
+        wallet.credit_units(OWNER, SEED)
+        request = _create(max_executions=10)
+        transport = self._wire_channel(monkeypatch)
+
+        # nothing published while the request sits pending
+        assert transport.sent == []
+
+        observed: dict = {}
+        original_send = transport.send
+
+        async def spy(chat_id, text, reply_markup=None):
+            stored = store.get_request(request.request_id)
+            observed["status"] = stored.status
+            tid = stored.published_task_id
+            observed["task_id"] = tid
+            observed["funding"] = task_funding.get_funding(tid)
+            observed["wallet"] = _wallet_units()
+            observed["tasks"] = db.get_task(tid)
+            return await original_send(
+                chat_id, text, reply_markup=reply_markup
+            )
+
+        transport.send = spy
+        query, _ = _press(f"treq:approve:{request.request_id}")
+        assert _answered(query) == admin.MSG_APPROVED
+
+        # at send time everything was already committed:
+        assert observed["status"] == store.STATUS_APPROVED
+        tid = observed["task_id"]
+        assert tid is not None
+        funding = observed["funding"]
+        expected_pool = REWARD_UNITS * 10
+        expected_commission = task_creation.commission_units_for(
+            expected_pool, 3000
+        )
+        assert funding["reward_units"] == expected_pool
+        assert funding["total_units"] == (
+            expected_pool + expected_commission
+        )
+        # wallet already charged the exact plan cost
+        assert observed["wallet"] == SEED - funding["total_units"]
+        # and the task row exists with its execution plan
+        assert observed["tasks"]["max_executions"] == 10
+        assert len(transport.sent) == 1
+
+    def test_funding_refusal_publishes_nothing(self, env, monkeypatch):
+        """A funding failure rolls the approval back: request stays
+        pending, zero tasks, zero channel claims, zero sends."""
+        transport = self._wire_channel(monkeypatch)
+        request = _create(max_executions=10)  # owner has no balance
+
+        query, _ = _press(f"treq:approve:{request.request_id}")
+        assert "رصيد" in _answered(query)
+
+        stored = store.get_request(request.request_id)
+        assert stored.status == store.STATUS_PENDING
+        assert stored.published_task_id is None
+        assert transport.sent == []
+        with db.get_connection() as conn:
+            claims = conn.execute(
+                "SELECT COUNT(*) AS n FROM task_channel_posts"
+            ).fetchone()["n"]
+            tasks = conn.execute(
+                "SELECT COUNT(*) AS n FROM tasks"
+            ).fetchone()["n"]
+        assert claims == 0
+        assert tasks == 0

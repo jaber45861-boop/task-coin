@@ -32,6 +32,7 @@ by their own suites in the full run).
 from __future__ import annotations
 
 import threading
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -538,3 +539,66 @@ class TestPlanOnTheTaskApi:
         assert "max_executions" not in e
         assert "remaining_executions" not in e
         assert "approved_executions" not in e
+
+
+# ════════════════════════════════════════════════════════════════════
+# 6. Deadline comparisons must not depend on the stored text shape
+# ════════════════════════════════════════════════════════════════════
+
+
+class TestDeadlineComparisonShapes:
+    """A legacy row may store ``reserved_until`` in the space-separated
+    CURRENT_TIMESTAMP shape while the sweep compares against the ISO
+    (``T``) server clock.  Raw string ordering puts ANY same-day space
+    value before ANY same-day ISO value, which would expire a deadline
+    that is still an hour in the future.  The comparisons now go
+    through julianday()/parsed instants, so only the INSTANT decides.
+    """
+
+    def _started_with_deadline(self, env, deadline_text: str) -> int:
+        _seed(100 * USDT)
+        tid = _create(1 * USDT, max_executions=3)
+        c = _client()
+        assert _start(c, tid, WORKER_A).status_code == 200
+        with db.transaction() as conn:
+            conn.execute(
+                "UPDATE user_tasks SET reserved_until = ? "
+                "WHERE user_id = ? AND task_id = ?",
+                (deadline_text, WORKER_A, tid),
+            )
+        return tid
+
+    def test_space_format_future_deadline_is_not_expired(self, env):
+        future = (
+            datetime.now(timezone.utc) + timedelta(hours=1)
+        ).strftime("%Y-%m-%d %H:%M:%S")
+        tid = self._started_with_deadline(env, future)
+        expired = task_capacity.find_expired_reservations()
+        assert (WORKER_A, tid) not in expired
+        # the slot is still held for the worker
+        assert task_capacity.claimed_capacity(tid) == 1
+
+    def test_space_format_past_deadline_still_expires(self, env):
+        past = (
+            datetime.now(timezone.utc) - timedelta(hours=1)
+        ).strftime("%Y-%m-%d %H:%M:%S")
+        tid = self._started_with_deadline(env, past)
+        expired = task_capacity.find_expired_reservations()
+        assert (WORKER_A, tid) in expired
+
+    def test_iso_deadline_behaviour_is_unchanged(self, env):
+        # control: the shapes the code itself writes still behave
+        _seed(100 * USDT)
+        tid = _create(1 * USDT, max_executions=3)
+        c = _client()
+        assert _start(c, tid, WORKER_A).status_code == 200
+        assert (WORKER_A, tid) not in task_capacity.find_expired_reservations()
+        with db.transaction() as conn:
+            conn.execute(
+                "UPDATE user_tasks SET reserved_until = ? "
+                "WHERE user_id = ? AND task_id = ?",
+                ("2000-01-01T00:00:00+00:00", WORKER_A, tid),
+            )
+        assert (
+            WORKER_A, tid
+        ) in task_capacity.find_expired_reservations()

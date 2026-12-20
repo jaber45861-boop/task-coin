@@ -10,10 +10,23 @@ already runs on, so publishing needs no new credentials.
 Exactly-once — the additive ``task_channel_posts`` claim table
 (``task_id`` PRIMARY KEY).  ``publish_task`` claims the task BEFORE
 the send (INSERT OR IGNORE): a replayed approval, a retried
-confirmation or a service restart therefore cannot post twice.  A
-failed send releases the claim so a retry may try again; a crash
-between send and record keeps the claim (never a duplicate — the
-message id is lost and logged).
+confirmation or a service restart therefore cannot post twice.
+
+Failure taxonomy (duplicate protection first):
+
+* build failed → nothing was sent → the claim is released so a later
+  retry may post;
+* Telegram REJECTED the send (``BadRequest`` / ``ChatNotFound`` /
+  ``Forbidden`` / …) → nothing was delivered → claim released;
+* AMBIGUOUS failure (timeout / connection reset / unknown error, and
+  any crash between send and record) → the claim is KEPT with state
+  ``uncertain``: a retry can never double-post, at the cost of the
+  post possibly being missing until an operator clears the claim.
+
+``sync_post_async`` doubles as the healing path: an ACTIVE task with
+no recorded message runs the exactly-once publisher again (held
+``uncertain`` claims stay blocked), so owner actions naturally retry
+an earlier failure without ever risking a duplicate.
 
 Lifecycle — after the message exists, pause/resume/archive/delete/
 edit call ``sync_post`` which EDITS that same message: paused →
@@ -233,15 +246,55 @@ def _default_edit() -> EditFn:
 # ── public entrypoints ──────────────────────────────────────────────
 
 
+def _definitely_not_sent(exc: BaseException) -> bool:
+    """True only when Telegram REJECTED the request — nothing could
+    have been delivered, so releasing the claim for a retry is safe.
+
+    Everything else (timeouts, connection resets, unknown errors) is
+    AMBIGUOUS: the message may have gone out before the failure and
+    the claim must stay held.
+    """
+    # Matched on the exception MRO's class names so subclasses are
+    # covered too and no telegram attribute lookup can ever blow up
+    # inside this handler.  Anything NOT in this set (Timeout, Network
+    # errors, RuntimeError, …) is ambiguous and keeps the claim held.
+    definitive = {
+        "BadRequest",       # 4xx rejection — nothing was delivered
+        "Forbidden",        # bot blocked / chat unavailable
+        "InvalidToken",
+        "UserDeactivated",
+        "CantParseEntities",
+        "RetryAfter",       # flood limit — the send was refused
+        "ChatMigrated",
+    }
+    names = {cls.__name__ for cls in type(exc).__mro__}
+    return bool(names & definitive)
+
+
+def _hold_claim(task_id: int) -> None:
+    """Mark a claim whose delivery is unknown — future publish calls
+    skip it (duplicate protection) until an operator clears it."""
+    try:
+        _set_state(task_id, "uncertain")
+    except Exception:  # pragma: no cover — never break the caller
+        logger.exception(
+            "channel claim hold failed for task %d", task_id
+        )
+
+
 async def publish_task(
     task_id: int, *, send: Optional[SendFn] = None
 ) -> Optional[int]:
     """Post an APPROVED, active task to the official channel.
 
     Best-effort by contract: returns the message id, or None for
-    every non-event (not configured / already posted / inactive
-    task / send failed).  Never raises — publishing must not be able
-    to fail an approval that already committed.
+    every non-event.  Never raises — publishing must not be able to
+    fail an approval that already committed, and never touches the
+    task or funding rows (both already committed by then).
+
+    See the module docstring for the failure taxonomy: a definitive
+    rejection releases the claim (retry may post), an ambiguous one
+    keeps it held as ``uncertain`` (never double-post).
     """
     channel = configured_channel()
     if not channel:
@@ -251,26 +304,63 @@ async def publish_task(
         # never publish a paused/archived/deleted task
         return None
     if not claim(task_id):
-        return None  # already posted (or being posted) — exactly once
+        # Already posted, currently posting, or held after an
+        # ambiguous failure — the PK claim is the exactly-once guard.
+        return None
+
+    # Phase 1 — build: a failure here sent NOTHING.
     try:
         text = _build_text(task, state="active")
         markup = _reply_markup(task_id)
-        sender = send if send is not None else _default_send()
-        result = await sender(channel, text, reply_markup=markup)
-        message_id = int(getattr(result, "message_id", result))
-        record(task_id, message_id)
-        logger.info(
-            "Published task %d to %s (message %d)",
-            task_id, channel, message_id,
-        )
-        return message_id
     except Exception:
         release_claim(task_id)
         logger.exception(
-            "Channel publish FAILED for task %d — claim released for retry",
+            "Channel post build failed for task %d — claim released",
             task_id,
         )
         return None
+
+    # Phase 2 — send.
+    sender = send if send is not None else _default_send()
+    try:
+        result = await sender(channel, text, reply_markup=markup)
+    except Exception as exc:
+        if _definitely_not_sent(exc):
+            release_claim(task_id)
+            logger.warning(
+                "Channel publish rejected for task %d (%s: %s) — "
+                "claim released so a retry may post",
+                task_id, type(exc).__name__, exc,
+            )
+        else:
+            _hold_claim(task_id)
+            logger.exception(
+                "Channel publish AMBIGUOUS failure for task %d — "
+                "claim KEPT (state=uncertain): no duplicate will be "
+                "posted; clear the claim row to post manually",
+                task_id,
+            )
+        return None
+
+    # Phase 3 — record: the message EXISTS.  A failure here must KEEP
+    # the claim — releasing it would allow a second post.
+    try:
+        message_id = int(getattr(result, "message_id", result))
+        record(task_id, message_id)
+    except Exception:
+        _hold_claim(task_id)
+        logger.exception(
+            "Channel post sent for task %d but message_id could not "
+            "be recorded — claim KEPT (state=uncertain) to prevent "
+            "a duplicate",
+            task_id,
+        )
+        return None
+    logger.info(
+        "Published task %d to %s (message %d)",
+        task_id, channel, message_id,
+    )
+    return message_id
 
 
 async def sync_post_async(
@@ -279,19 +369,32 @@ async def sync_post_async(
     send: Optional[SendFn] = None,
     edit: Optional[EditFn] = None,
 ) -> bool:
-    """Edit the existing post to match the task's CURRENT state.
+    """Bring the official post in line with the task's CURRENT state.
 
-    No-op (False) when no channel is configured or the task was
-    never posted — callers in the bot process can await this safely.
+    * message exists → EDIT that same message (pause disables the
+      button, archive/delete close it, active restores the card);
+      Telegram's "message is not modified" counts as success so a
+      replayed action stays a clean no-op.
+    * no recorded message and the task is ACTIVE → HEAL through the
+      exactly-once publisher (the natural retry after an earlier
+      send failure; ``uncertain`` claims stay blocked, so this can
+      never double-post).
+    * no channel, or no post and an inactive task → no-op (False).
+
+    Never raises — safe to await from any handler.
     """
     channel = configured_channel()
     if not channel:
         return False
-    post = get_post(task_id)
-    if post is None or post["message_id"] is None:
-        return False
     task = db.get_task(task_id)
     state = _task_state(task)
+    post = get_post(task_id)
+    if post is None or post["message_id"] is None:
+        if state != "active":
+            # Nothing recorded and nothing worth publishing now.
+            return False
+        healed = await publish_task(task_id, send=send)
+        return healed is not None
     text = (
         _build_text(task, state=state)
         if task is not None
@@ -306,8 +409,15 @@ async def sync_post_async(
         )
         _set_state(task_id, state)
         return True
-    except Exception:  # pragma: no cover — best-effort by design
-        logger.exception("Channel post sync failed for task %d", task_id)
+    except Exception as exc:
+        # Bot API answers a no-op edit with 400 "message is not
+        # modified" (surfaced as BadRequest) — a replayed action that
+        # already matches is a clean success, not a failure.
+        if "message is not modified" in str(exc).lower():
+            return True
+        logger.exception(
+            "Channel post sync failed for task %d", task_id
+        )
         return False
 
 
@@ -319,8 +429,9 @@ def notify_state_change(task_id: int) -> bool:
     """
     if not configured_channel():
         return False
-    if get_post(task_id) is None:
-        return False
+    # No post-row guard here on purpose: the async path decides
+    # between EDIT / HEAL (active, never posted) / no-op itself —
+    # a missing post for an ACTIVE task is exactly the retry case.
     try:
         return asyncio.run(sync_post_async(task_id))
     except Exception:  # pragma: no cover — routes never fail on this
