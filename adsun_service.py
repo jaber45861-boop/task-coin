@@ -69,7 +69,6 @@ import hmac
 import json
 import logging
 import os
-import sqlite3
 import threading
 import time
 import urllib.error
@@ -576,18 +575,20 @@ def _ensure_user_exists(user_id: int) -> None:
         )
 
 
-def _is_event_key_conflict(exc: BaseException) -> bool:
-    """True ONLY for the ``adsun_reward_events.event_key`` UNIQUE clash.
-
-    SQLite phrases it ``UNIQUE constraint failed:
-    adsun_reward_events.event_key`` — matching the qualified column
-    name keeps CHECK / FK / ledger conflicts on the re-raise path.
-    """
-    message = str(exc).lower()
-    return (
-        "uniqu" in message
-        and "adsun_reward_events.event_key" in message
-    )
+# Replay detection is the INSERT's own conflict resolution, not an
+# exception we then have to classify: ``ON CONFLICT(event_key) DO
+# NOTHING`` is a no-op for an event_key that already exists, so the
+# cursor's affected-row count answers "new event or replay?" exactly
+# and identically on every SQLite version (no error-message parsing).
+# ``event_key`` is declared ``UNIQUE`` on ``adsun_reward_events``, which
+# is the index this conflict target resolves against.
+_INSERT_EVENT_SQL = (
+    "INSERT INTO adsun_reward_events "
+    "(event_key, user_id, block_id, reward_timestamp, "
+    " amount_units, status) "
+    "VALUES (?, ?, ?, ?, ?, 'credited') "
+    "ON CONFLICT(event_key) DO NOTHING"
+)
 
 
 def grant_reward(event: RewardEvent) -> str:
@@ -603,59 +604,58 @@ def grant_reward(event: RewardEvent) -> str:
            the ledger's own UNIQUE(reference_type, reference_id,
            entry_type) and idempotency key back the event table up).
 
-    Returns ``"credited"``, or ``"duplicate"`` ONLY when the failure
-    is provably the ``event_key`` UNIQUE clash (a replay): the whole
-    transaction rolls back and the wallet keeps exactly one credit.
-    Any OTHER constraint failure is re-raised after the same full
-    rollback — it is an error, never a "duplicate" (the route then
-    answers500 so Adsun retries instead of the reward being lost
-    behind a fake success).  A bad callback can never move a balance.
+    Returns ``"credited"``, or ``"duplicate"`` when the event key was
+    already recorded.  The replay is detected by the INSERT itself:
+    ``ON CONFLICT(event_key) DO NOTHING`` leaves the existing row
+    untouched and reports ``rowcount == 0``, so the wallet and the
+    ledger are never even attempted for a replay and nothing has to
+    be rolled back.  No SQLite error text is inspected anywhere.
+
+    Any real failure (wallet, ledger, FK/CHECK, lock …) is NOT a
+    replay: it propagates out of the ``with`` block, which rolls the
+    WHOLE transaction back — no event row, no wallet movement, no
+    ledger entry — and the route answers 500 so Adsun retries instead
+    of the reward being lost behind a fake success.  A bad callback
+    can never move a balance and a replay can never credit twice.
     """
     amount_units = reward_amount_units()  # raises if not configured
     _ensure_user_exists(event.user_id)
-    try:
-        with db.get_connection() as conn:
-            conn.execute(
-                "INSERT INTO adsun_reward_events "
-                "(event_key, user_id, block_id, reward_timestamp, "
-                " amount_units, status) "
-                "VALUES (?, ?, ?, ?, ?, 'credited')",
-                (
-                    event.event_key,
-                    event.user_id,
-                    event.block_id,
-                    event.reward_timestamp,
-                    amount_units,
-                ),
-            )
-            wallet.ensure_wallet(event.user_id, connection=conn)
-            wallet.credit_units(
-                event.user_id, amount_units, connection=conn
-            )
-            ledger.LedgerService(connection=conn).record_credit(
+    with db.get_connection() as conn:
+        cursor = conn.execute(
+            _INSERT_EVENT_SQL,
+            (
+                event.event_key,
                 event.user_id,
-                amount_units=amount_units,
-                reference_type="task",
-                reference_id=event.event_key,
-                idempotency_key=f"adsun_reward:{event.event_key}",
-                metadata={
-                    "source": "adsun",
-                    "block_id": event.block_id,
-                    "reward_timestamp": event.reward_timestamp,
-                },
-            )
-    except sqlite3.IntegrityError as exc:
-        if not _is_event_key_conflict(exc):
-            # A DIFFERENT constraint (CHECK / FK / ledger UNIQUE …):
-            # the transaction already rolled back — surface the
-            # failure, never mislabel it as "duplicate".
-            raise
-        # ONLY the event_key UNIQUE clash proves a replay — nothing
-        # was committed and the wallet keeps exactly one credit.
-        logger.info(
-            "Adsun reward replay ignored: user=%s", event.user_id
+                event.block_id,
+                event.reward_timestamp,
+                amount_units,
+            ),
         )
-        return "duplicate"
+        if cursor.rowcount == 0:
+            # Proven replay: this statement changed nothing, so the
+            # wallet and the ledger are never touched.  Ending the
+            # (otherwise empty) transaction makes that explicit.
+            conn.rollback()
+            logger.info(
+                "Adsun reward replay ignored: user=%s", event.user_id
+            )
+            return "duplicate"
+        wallet.ensure_wallet(event.user_id, connection=conn)
+        wallet.credit_units(
+            event.user_id, amount_units, connection=conn
+        )
+        ledger.LedgerService(connection=conn).record_credit(
+            event.user_id,
+            amount_units=amount_units,
+            reference_type="task",
+            reference_id=event.event_key,
+            idempotency_key=f"adsun_reward:{event.event_key}",
+            metadata={
+                "source": "adsun",
+                "block_id": event.block_id,
+                "reward_timestamp": event.reward_timestamp,
+            },
+        )
     logger.info(
         "Adsun reward credited: user=%s units=%s",
         event.user_id,

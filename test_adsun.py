@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
 import importlib
 import json
 import logging
@@ -44,6 +45,7 @@ import pytest
 
 import adsun_service
 import db
+import ledger
 import serve_miniapp
 import wallet
 
@@ -587,12 +589,170 @@ class TestGrantFailureSemantics:
         self, client, env  # noqa: F811
     ):
         """The ONLY path allowed to answer "duplicate": a proven
-        event_key UNIQUE clash (replay) — no credit the2nd time."""
+        event_key replay — no credit the2nd time."""
         first = client.get(_reward_query())
         assert first.get_json()["ok"] is True
         replay = client.get(_reward_query())
         assert replay.status_code == 200
         assert replay.get_json()["duplicate"] is True
+        assert _wallet_units() == AMOUNT_UNITS
+        assert len(_event_rows()) == 1
+        assert len(_adsun_ledger_rows()) == 1
+
+    def test_wallet_failure_rolls_back_everything(
+        self, client, env, monkeypatch  # noqa: F811
+    ):
+        """A wallet failure (not a constraint clash) is a real error:
+        the event row, the credit and the ledger entry all roll back."""
+
+        def boom(user_id, amount_units, *, connection=None):
+            raise wallet.WalletError("simulated wallet failure")
+
+        monkeypatch.setattr(adsun_service.wallet, "credit_units", boom)
+        response = client.get(_reward_query())
+        assert response.status_code == 500
+        assert response.get_json()["error"] == "credit_failed"
+        assert _wallet_units() == 0
+        assert _event_rows() == []
+        assert _adsun_ledger_rows() == []
+
+    def test_ledger_failure_rolls_back_everything(
+        self, client, env, monkeypatch  # noqa: F811
+    ):
+        """A ledger failure keeps the event row and the wallet write
+        in the same atomic transaction — all of it rolls back."""
+
+        def boom(self, *args, **kwargs):
+            raise ledger.LedgerError("simulated ledger failure")
+
+        monkeypatch.setattr(
+            ledger.LedgerService, "record_credit", boom
+        )
+        response = client.get(_reward_query())
+        assert response.status_code == 500
+        assert response.get_json()["error"] == "credit_failed"
+        assert _wallet_units() == 0
+        assert _event_rows() == []
+        assert _adsun_ledger_rows() == []
+
+    def test_replay_touches_neither_wallet_nor_ledger(
+        self, env, monkeypatch  # noqa: F811
+    ):
+        """Detected inside the INSERT: a replay never reaches the
+        wallet or the ledger at all (no exception-driven path)."""
+        calls = {"credit": 0, "ledger": 0}
+        real_credit = wallet.credit_units
+        real_record = ledger.LedgerService.record_credit
+
+        def spy_credit(user_id, amount_units, *, connection=None):
+            calls["credit"] += 1
+            return real_credit(
+                user_id, amount_units, connection=connection
+            )
+
+        def spy_record(self, *args, **kwargs):
+            calls["ledger"] += 1
+            return real_record(self, *args, **kwargs)
+
+        monkeypatch.setattr(
+            adsun_service.wallet, "credit_units", spy_credit
+        )
+        monkeypatch.setattr(
+            ledger.LedgerService, "record_credit", spy_record
+        )
+
+        event = adsun_service.parse_reward_callback(
+            {
+                "key": ADSUN_SECRET,
+                "userid": str(USER_A),
+                "block": ADSUN_BLOCK,
+                "timestamp": str(int(time.time())),
+            },
+            secret=ADSUN_SECRET,
+            expected_block=ADSUN_BLOCK,
+        )
+        assert adsun_service.grant_reward(event) == "credited"
+        assert calls == {"credit": 1, "ledger": 1}
+
+        assert adsun_service.grant_reward(event) == "duplicate"
+        # untouched by the replay
+        assert calls == {"credit": 1, "ledger": 1}
+        assert _wallet_units() == AMOUNT_UNITS
+        assert len(_event_rows()) == 1
+        assert len(_adsun_ledger_rows()) == 1
+
+    def test_replay_is_decided_by_insert_conflict_not_error_text(
+        self, env, monkeypatch  # noqa: F811
+    ):
+        """M1: the dedup decision is the ``ON CONFLICT … DO NOTHING``
+        row count — the executed SQL proves it, and no SQLite error
+        message is ever parsed."""
+        statements: list[str] = []
+        real_get_connection = db.get_connection
+
+        @contextlib.contextmanager
+        def traced_connection(*args, **kwargs):
+            with real_get_connection(*args, **kwargs) as conn:
+                conn.set_trace_callback(statements.append)
+                yield conn
+
+        monkeypatch.setattr(adsun_service.db, "get_connection", traced_connection)
+        event = adsun_service.RewardEvent(
+            user_id=USER_A,
+            block_id=ADSUN_BLOCK,
+            reward_timestamp=int(time.time()),
+            event_key=f"adsun:{ADSUN_BLOCK}:{USER_A}:12345",
+        )
+
+        assert adsun_service.grant_reward(event) == "credited"
+        assert adsun_service.grant_reward(event) == "duplicate"
+
+        inserts = [
+            sql for sql in statements
+            if "INSERT INTO adsun_reward_events" in sql
+        ]
+        assert len(inserts) == 2
+        for sql in inserts:
+            assert "ON CONFLICT(event_key) DO NOTHING" in sql
+        # the helper that parsed SQLite messages is gone for good
+        assert not hasattr(adsun_service, "_is_event_key_conflict")
+        assert _wallet_units() == AMOUNT_UNITS
+        assert len(_event_rows()) == 1
+
+    def test_concurrent_same_event_credits_exactly_once(
+        self, env  # noqa: F811
+    ):
+        """Concurrent callbacks for one event_key: exactly one credit,
+        one event row, one ledger row — the rest answer duplicate."""
+        serve_miniapp.app.config["TESTING"] = True
+        event = adsun_service.RewardEvent(
+            user_id=USER_A,
+            block_id=ADSUN_BLOCK,
+            reward_timestamp=int(time.time()),
+            event_key=f"adsun:{ADSUN_BLOCK}:{USER_A}:77777",
+        )
+        threads = 4
+        barrier = threading.Barrier(threads)
+        outcomes: list[object] = []
+        lock = threading.Lock()
+
+        def worker():
+            barrier.wait()
+            try:
+                result = adsun_service.grant_reward(event)
+            except Exception as exc:  # noqa: BLE001 — recorded below
+                result = exc
+            with lock:
+                outcomes.append(result)
+
+        pool = [threading.Thread(target=worker) for _ in range(threads)]
+        for thread in pool:
+            thread.start()
+        for thread in pool:
+            thread.join()
+
+        assert outcomes.count("credited") == 1, outcomes
+        assert outcomes.count("duplicate") == threads - 1, outcomes
         assert _wallet_units() == AMOUNT_UNITS
         assert len(_event_rows()) == 1
         assert len(_adsun_ledger_rows()) == 1
