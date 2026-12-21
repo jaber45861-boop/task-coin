@@ -685,21 +685,180 @@ class TestCooldownAtomicity:
         self, env  # noqa: F811
     ):
         barrier = threading.Barrier(2)
-        results: list[bool] = []
+        results: list[object] = []
         lock = threading.Lock()
 
         def worker():
             barrier.wait()
-            won = adsun_service.reserve_request_slot(USER_A)
+            token = adsun_service.reserve_request_slot(USER_A)
             with lock:
-                results.append(won)
+                results.append(token)
 
         threads = [threading.Thread(target=worker) for _ in range(2)]
         for thread in threads:
             thread.start()
         for thread in threads:
             thread.join()
-        assert sorted(results) == [False, True]
+        # Exactly one request wins the slot and gets a token; the
+        # other is told the window is still closed (None) — never a
+        # second token for the same window.
+        winners = [token for token in results if token is not None]
+        assert len(winners) == 1
+        assert results.count(None) == 1
+        assert isinstance(winners[0], str) and winners[0]
+
+
+# ════════════════════════════════════════════════════════════════════
+# I. Cooldown reservation tokens (stale release must not free a newer
+#    reservation)
+# ════════════════════════════════════════════════════════════════════
+
+
+class _Clock:
+    """Controllable ``adsun_service._now`` seam (no real sleeping)."""
+
+    def __init__(self, start: float) -> None:
+        self.now = float(start)
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += float(seconds)
+
+
+class TestCooldownReservationTokens:
+    """A reservation is owned by its token — nothing else can free it."""
+
+    def test_release_with_own_token_reopens_the_gap(
+        self, env  # noqa: F811
+    ):
+        """The normal path still works: the request that took the slot
+        can always give it back, and the next click is immediate."""
+        token = adsun_service.reserve_request_slot(USER_A)
+        assert token
+        assert adsun_service.request_allowed(USER_A) is False
+
+        assert adsun_service.release_request_slot(USER_A, token) is True
+        assert adsun_service.request_allowed(USER_A) is True
+        # released → a brand-new reservation is available right away
+        assert adsun_service.reserve_request_slot(USER_A)
+
+    def test_release_with_foreign_token_is_a_noop(
+        self, env  # noqa: F811
+    ):
+        """A token that is not the CURRENT reservation changes nothing."""
+        token = adsun_service.reserve_request_slot(USER_A)
+        assert adsun_service.release_request_slot(
+            USER_A, "not-my-token"
+        ) is False
+        assert adsun_service.request_allowed(USER_A) is False
+
+        assert adsun_service.release_request_slot(USER_A, "") is False
+        assert adsun_service.release_request_slot(USER_A, None) is False
+        assert adsun_service.request_allowed(USER_A) is False
+
+        # the rightful owner still releases normally afterwards
+        assert adsun_service.release_request_slot(USER_A, token) is True
+        assert adsun_service.request_allowed(USER_A) is True
+
+    def test_tokens_are_unique_per_reservation(
+        self, env, monkeypatch  # noqa: F811
+    ):
+        clock = _Clock(1_000.0)
+        monkeypatch.setattr(adsun_service, "_now", clock)
+        first = adsun_service.reserve_request_slot(USER_A)
+        clock.advance(adsun_service.REQUEST_COOLDOWN_SECONDS + 1)
+        second = adsun_service.reserve_request_slot(USER_A)
+        assert first and second
+        assert first != second
+
+    def test_expired_reservation_cannot_release_newer_slot(
+        self, env, monkeypatch  # noqa: F811
+    ):
+        """The exact reported scenario, at the service layer.
+
+        first reserves → its window expires → second reserves →
+        first fails and releases with ITS token: the second
+        reservation must survive.
+        """
+        clock = _Clock(1_000.0)
+        monkeypatch.setattr(adsun_service, "_now", clock)
+
+        first = adsun_service.reserve_request_slot(USER_A)
+        assert first is not None
+
+        clock.advance(adsun_service.REQUEST_COOLDOWN_SECONDS + 1)
+        second = adsun_service.reserve_request_slot(USER_A)
+        assert second is not None
+        assert second != first
+        assert adsun_service.request_allowed(USER_A) is False
+
+        # the stale first attempt fails AFTER the newer one reserved
+        assert adsun_service.release_request_slot(USER_A, first) is False
+        # …and the newer reservation is untouched (cooldown still on)
+        assert adsun_service.request_allowed(USER_A) is False
+        assert adsun_service.reserve_request_slot(USER_A) is None
+
+        # the newer attempt still owns — and can release — its slot
+        assert adsun_service.release_request_slot(USER_A, second) is True
+        assert adsun_service.request_allowed(USER_A) is True
+
+    def test_stale_failed_request_keeps_newer_slot_via_route(
+        self, env, monkeypatch, sender  # noqa: F811
+    ):
+        """End-to-end: the FIRST HTTP request fails after its slot
+        expired and a newer request took it — the newer request's
+        cooldown must still be enforced."""
+        serve_miniapp.app.config["TESTING"] = True
+        clock = _Clock(time.time())
+        monkeypatch.setattr(adsun_service, "_now", clock)
+        newer_client = serve_miniapp.app.test_client()
+        calls = {"n": 0}
+
+        def slow_then_fail(user_id, language):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                # the Adsun call is slow: this slot expires while waiting
+                clock.advance(adsun_service.REQUEST_COOLDOWN_SECONDS + 1)
+                # a NEWER click arrives and is served successfully
+                newer = newer_client.post(
+                    "/api/adsun/request", headers=_auth()
+                )
+                assert newer.status_code == 200
+                # then THIS (older) attempt fails
+                raise adsun_service.AdsunUnavailableError("slow timeout")
+            return adsun_service.parse_ad_payload(AD_PAYLOAD)
+
+        monkeypatch.setattr(adsun_service, "fetch_ad", slow_then_fail)
+        outer_client = serve_miniapp.app.test_client()
+        stale = outer_client.post("/api/adsun/request", headers=_auth())
+        assert stale.status_code == 503
+        assert stale.get_json()["error"] == "adsun_unavailable"
+
+        # the stale release did NOT free the newer request's slot
+        assert adsun_service.request_allowed(USER_A) is False
+        blocked = outer_client.post("/api/adsun/request", headers=_auth())
+        assert blocked.status_code == 429
+        assert blocked.get_json()["error"] == "cooldown"
+        # exactly one ad was delivered (the newer, successful request)
+        assert len(sender.calls) == 1
+        assert calls["n"] == 2
+
+    def test_failed_request_releases_its_own_slot_via_route(
+        self, env, monkeypatch, sender  # noqa: F811
+    ):
+        """A no-ad answer still frees the CURRENT slot immediately."""
+        _mock_adsun(monkeypatch, 204, None)
+        client = serve_miniapp.app.test_client()
+        serve_miniapp.app.config["TESTING"] = True
+        first = client.post("/api/adsun/request", headers=_auth())
+        assert first.get_json()["error"] == "no_ad"
+        assert adsun_service.request_allowed(USER_A) is True
+        # the immediate retry is allowed (204 consumed nothing)
+        second = client.post("/api/adsun/request", headers=_auth())
+        assert second.get_json()["error"] == "no_ad"
+        assert sender.calls == []
 
 
 # ════════════════════════════════════════════════════════════════════

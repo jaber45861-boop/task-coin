@@ -147,7 +147,12 @@ def request_ad():
     # no-ad / transport outcome RELEASES the slot so the user may
     # retry immediately; a successful fetch KEEPS it (so a failing
     # Telegram send cannot be spammed either).
-    if not adsun_service.reserve_request_slot(user_id):
+    #
+    # The reservation token is per-attempt: if this attempt's slot
+    # expires mid-call and a NEWER request takes it, the release
+    # below is a no-op and the newer reservation survives.
+    slot_token = adsun_service.reserve_request_slot(user_id)
+    if slot_token is None:
         return _error("cooldown", _MSG_COOLDOWN, 429)
 
     language = adsun_service.user_language(user_id)
@@ -155,17 +160,17 @@ def request_ad():
         ad = adsun_service.fetch_ad(user_id, language)
     except adsun_service.AdsunNoAdError:
         #204 — inventory empty: NOT an error for the user.
-        adsun_service.release_request_slot(user_id)
+        adsun_service.release_request_slot(user_id, slot_token)
         return _error("no_ad", _MSG_NO_AD, 200)
     except adsun_service.AdsunNotConfiguredError:
-        adsun_service.release_request_slot(user_id)
+        adsun_service.release_request_slot(user_id, slot_token)
         logger.error("Adsun ad request while not configured")
         return _error("not_configured", _MSG_SERVICE, 503)
     except adsun_service.AdsunUnavailableError:
-        adsun_service.release_request_slot(user_id)
+        adsun_service.release_request_slot(user_id, slot_token)
         return _error("adsun_unavailable", _MSG_SERVICE, 503)
     except adsun_service.AdsunResponseError:
-        adsun_service.release_request_slot(user_id)
+        adsun_service.release_request_slot(user_id, slot_token)
         logger.warning("Adsun ad payload rejected")
         return _error("adsun_bad_response", _MSG_SERVICE, 502)
 

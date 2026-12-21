@@ -75,6 +75,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from dataclasses import dataclass
 from typing import Callable, Mapping, Optional
 
@@ -206,6 +207,11 @@ def _now() -> float:
 
 
 _last_request_at: dict[int, float] = {}
+# The token of the reservation that currently HOLDS the user's gap.
+# A reservation is only ever released by the request that created it
+# (see ``release_request_slot``) — an older, already-expired request
+# can therefore never drop the newer request's slot.
+_request_token: dict[int, str] = {}
 # Waitress serves requests on multiple threads: the check-and-set of
 # the per-user gap must be ONE atomic step, or two concurrent clicks
 # both pass before either records the attempt (Codex P2, PR #15).
@@ -219,35 +225,58 @@ def request_allowed(user_id: int) -> bool:
         return last is None or (_now() - last) >= REQUEST_COOLDOWN_SECONDS
 
 
-def reserve_request_slot(user_id: int) -> bool:
+def reserve_request_slot(user_id: int) -> Optional[str]:
     """Atomically check-and-mark the per-user request gap.
 
-    Returns True exactly once per cooldown window.  The winner's
+    Returns the reservation token exactly once per cooldown window,
+    ``None`` while the window is still closed.  The winner's
     timestamp is recorded BEFORE the Adsun network call, so two
     concurrent requests can never both fetch and deliver an ad.
+
+    The token identifies THIS reservation: passing it back to
+    :func:`release_request_slot` releases the slot only while it is
+    still the one the caller created.
     """
     with _request_lock:
+        now = _now()
         last = _last_request_at.get(user_id)
-        if last is not None and (_now() - last) < REQUEST_COOLDOWN_SECONDS:
-            return False
-        _last_request_at[user_id] = _now()
-        return True
+        if last is not None and (now - last) < REQUEST_COOLDOWN_SECONDS:
+            return None
+        token = uuid.uuid4().hex
+        _last_request_at[user_id] = now
+        _request_token[user_id] = token
+        return token
 
 
-def release_request_slot(user_id: int) -> None:
+def release_request_slot(user_id: int, token: Optional[str]) -> bool:
     """Undo a reservation for an attempt that produced NO ad.
 
     A204 / transport failure must not consume the gap (the user may
     retry immediately), while a successful fetch KEEPS the slot so a
     failing Telegram send cannot be spammed either.
+
+    Token-scoped on purpose: the slot is released ONLY when
+    ``token`` is still the reservation that currently holds the gap.
+    If this attempt's reservation already expired and a NEWER request
+    took the slot, this call is a harmless no-op (returns ``False``)
+    — the newer reservation survives, its own cooldown stays intact,
+    and an old failure can never erase it.
     """
+    if not token:
+        return False
     with _request_lock:
+        if _request_token.get(user_id) != token:
+            return False
+        _request_token.pop(user_id, None)
         _last_request_at.pop(user_id, None)
+        return True
 
 
 def reset_request_state() -> None:
     """Drop the in-memory cooldown bookkeeping (tests / shutdown)."""
-    _last_request_at.clear()
+    with _request_lock:
+        _last_request_at.clear()
+        _request_token.clear()
 
 
 # ── Language ─────────────────────────────────────────────────────────
