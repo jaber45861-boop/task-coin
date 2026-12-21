@@ -1,0 +1,642 @@
+diff --git a/adsun_routes.py b/adsun_routes.py
+index 11c26f9..2dd7374 100644
+--- a/adsun_routes.py
++++ b/adsun_routes.py
+@@ -14,11 +14,17 @@ Two endpoints on the single production application:
+   code + Arabic message the UI maps to its four states.
+ - ``GET /api/adsun/reward`` — Adsun's server-side Reward URL.  No
+   initData (Adsun is not in the Mini App): verification is the
+-  shared ``key`` secret + block + timestamp inside
++  shared secret (query param ``key`` — Adsun's documented name —
++  with ``secret`` accepted as an alias; ``key`` has priority when
++  both are present) + block + timestamp inside
+   ``adsun_service.parse_reward_callback``, and the credit happens
+   only through ``adsun_service.grant_reward`` (atomic, deduped).
+-  Rejections answer with a code only — never the secret, never the
+-  presented key, never stack traces.
++  There is NO signature/nonce: Adsun's official docs define none —
++  the shared secret IS the authentication, and its leak would allow
++  callback forgery (rotate it in the panel).  Every callback
++  response carries ``Cache-Control: no-store``, and rejections
++  answer with a code only — never the secret, never the presented
++  key, never the query string, never stack traces.
+ 
+ The route layer holds no business rules: it authenticates, maps
+ typed service errors to safe responses, and nothing else.
+@@ -108,6 +114,17 @@ def _ok(message: str, **extra):
+     return jsonify(payload), 200
+ 
+ 
++def _callback_response(result):
++    """Reward URL responses are never cacheable (req: no-store).
++
++    Wraps EVERY callback reply — success, duplicate and every
++    rejection — so no intermediary can replay a cached decision.
++    """
++    response, status = result
++    response.headers["Cache-Control"] = "no-store"
++    return response, status
++
++
+ # ── POST /api/adsun/request ─────────────────────────────────────────
+ 
+ 
+@@ -125,29 +142,33 @@ def request_ad():
+         logger.error("Adsun ad request while not configured")
+         return _error("not_configured", _MSG_SERVICE, 503)
+ 
+-    if not adsun_service.request_allowed(user_id):
++    # Atomic check-and-reserve BEFORE the network call (Codex P2):
++    # two concurrent clicks can no longer both pass the gap.  Every
++    # no-ad / transport outcome RELEASES the slot so the user may
++    # retry immediately; a successful fetch KEEPS it (so a failing
++    # Telegram send cannot be spammed either).
++    if not adsun_service.reserve_request_slot(user_id):
+         return _error("cooldown", _MSG_COOLDOWN, 429)
+ 
+     language = adsun_service.user_language(user_id)
+     try:
+         ad = adsun_service.fetch_ad(user_id, language)
+     except adsun_service.AdsunNoAdError:
+-        #204 — inventory empty: NOT an error for the user, and no
+-        # cooldown is consumed so the next attempt is immediate.
++        #204 — inventory empty: NOT an error for the user.
++        adsun_service.release_request_slot(user_id)
+         return _error("no_ad", _MSG_NO_AD, 200)
+     except adsun_service.AdsunNotConfiguredError:
++        adsun_service.release_request_slot(user_id)
+         logger.error("Adsun ad request while not configured")
+         return _error("not_configured", _MSG_SERVICE, 503)
+     except adsun_service.AdsunUnavailableError:
++        adsun_service.release_request_slot(user_id)
+         return _error("adsun_unavailable", _MSG_SERVICE, 503)
+     except adsun_service.AdsunResponseError:
++        adsun_service.release_request_slot(user_id)
+         logger.warning("Adsun ad payload rejected")
+         return _error("adsun_bad_response", _MSG_SERVICE, 502)
+ 
+-    # The request succeeded — record the anti-abuse timestamp before
+-    # delivery so a failing send cannot be spammed either.
+-    adsun_service.remember_request(user_id)
+-
+     try:
+         adsun_service.deliver_ad(user_id, ad)
+     except adsun_service.AdsunSendError:
+@@ -164,10 +185,20 @@ def request_ad():
+ 
+ @adsun_bp.get("/api/adsun/reward")
+ def reward_callback():
+-    """Verified Reward URL: dedup + atomic wallet/ledger credit."""
++    """Verified Reward URL: dedup + atomic wallet/ledger credit.
++
++    Auth = the shared secret in the query (``key`` documented name,
++    ``secret`` alias, ``key`` wins when both are present) — there is
++    no signature/nonce because Adsun's official docs define none.
++    EVERY response carries ``Cache-Control: no-store``, and the only
++    thing ever logged is the stable rejection code — never the query
++    string, never the presented values, never the full URL.
++    """
+     if not adsun_service.is_configured_for_reward():
+         logger.error("Adsun reward callback while not configured")
+-        return _error("not_configured", _MSG_SERVICE, 503)
++        return _callback_response(
++            _error("not_configured", _MSG_SERVICE, 503)
++        )
+ 
+     try:
+         event = adsun_service.parse_reward_callback(
+@@ -179,21 +210,31 @@ def reward_callback():
+         # Log the stable code only — never the query string (it
+         # carries the secret) and never the presented values.
+         logger.info("Adsun reward rejected: %s", exc.code)
+-        return _error(exc.code, _MSG_SERVICE, exc.http_status)
++        return _callback_response(
++            _error(exc.code, _MSG_SERVICE, exc.http_status)
++        )
+ 
+     try:
+         outcome = adsun_service.grant_reward(event)
+     except adsun_service.AdsunNotConfiguredError:
+         logger.error("Adsun reward while amount is not configured")
+-        return _error("not_configured", _MSG_SERVICE, 503)
++        return _callback_response(
++            _error("not_configured", _MSG_SERVICE, 503)
++        )
+     except Exception:
+         # Rollback already happened inside grant_reward — a failed
+-        # credit changes no balance and never leaks internals.
++        # credit changes no balance and never leaks internals.  The
++        # log carries the exception (table/constraint names only —
++        # never the request query, which holds the secret).
+         logger.exception("Adsun reward credit failed")
+-        return _error("credit_failed", _MSG_SERVICE, 500)
++        return _callback_response(
++            _error("credit_failed", _MSG_SERVICE, 500)
++        )
+ 
+     if outcome == "duplicate":
+         # Safe200: Adsun should stop retrying an event we already
+         # credited — the wallet was NOT touched again.
+-        return _ok("duplicate", duplicate=True)
+-    return _ok("credited")
++        return _callback_response(
++            _ok("duplicate", duplicate=True)
++        )
++    return _callback_response(_ok("credited"))
+diff --git a/adsun_service.py b/adsun_service.py
+index 8954d01..7287aeb 100644
+--- a/adsun_service.py
++++ b/adsun_service.py
+@@ -35,6 +35,32 @@ Hard rules:
+   ``LedgerService.record_credit`` (the existing financial authority);
+ - every failure is typed and fail-soft: an unavailable ad service or
+   a failed Telegram send never crashes the caller and never credits.
++
++Authentication model of the Reward URL — shared secret, BY DESIGN
++-------------------------------------------------------------------
++Verified against the live official docs
++(https://adsun.io/documentation/publisher/reward-url): Adsun calls
++our endpoint as a PLAIN GET with an optional shared secret in the
++query string (``&key=...``).  The docs define NO request signature,
++HMAC payload or nonce — so this module deliberately implements none
++either: an invented scheme would be unverifiable by Adsun and would
++give false assurance.
++
++- the callback is accepted only when the presented secret matches
++  ``ADSUN_REWARD_SECRET`` (constant-time comparison on bytes);
++- ``key`` is Adsun's documented parameter name and has PRIORITY;
++  ``secret`` is accepted as an alias for publishers who spelled it
++  that way in the panel — when both are present ``key`` decides
++  alone, and an EMPTY value is always rejected (never skipped,
++  never silently fallback-compared);
++- CONSEQUENCE OF THIS MODEL: anyone who learns the secret can forge
++  callbacks.  Keep it only in the server environment and the panel
++  URL, rotate it from the publisher panel if it ever leaks, and
++  never log it.
++
++Logging policy: no query string, no ``key``/``secret`` values and
++no full callback URL are ever logged — only stable rejection codes
++and exception types (asserted by test_callback_never_logs...).
+ """
+ 
+ from __future__ import annotations
+@@ -44,6 +70,7 @@ import json
+ import logging
+ import os
+ import sqlite3
++import threading
+ import time
+ import urllib.error
+ import urllib.parse
+@@ -179,16 +206,43 @@ def _now() -> float:
+ 
+ 
+ _last_request_at: dict[int, float] = {}
++# Waitress serves requests on multiple threads: the check-and-set of
++# the per-user gap must be ONE atomic step, or two concurrent clicks
++# both pass before either records the attempt (Codex P2, PR #15).
++_request_lock = threading.Lock()
+ 
+ 
+ def request_allowed(user_id: int) -> bool:
+-    """Anti-abuse gap between ad requests for one user."""
+-    last = _last_request_at.get(user_id)
+-    return last is None or (_now() - last) >= REQUEST_COOLDOWN_SECONDS
++    """Read-only probe: is the user's cooldown window currently open?"""
++    with _request_lock:
++        last = _last_request_at.get(user_id)
++        return last is None or (_now() - last) >= REQUEST_COOLDOWN_SECONDS
++
+ 
++def reserve_request_slot(user_id: int) -> bool:
++    """Atomically check-and-mark the per-user request gap.
++
++    Returns True exactly once per cooldown window.  The winner's
++    timestamp is recorded BEFORE the Adsun network call, so two
++    concurrent requests can never both fetch and deliver an ad.
++    """
++    with _request_lock:
++        last = _last_request_at.get(user_id)
++        if last is not None and (_now() - last) < REQUEST_COOLDOWN_SECONDS:
++            return False
++        _last_request_at[user_id] = _now()
++        return True
+ 
+-def remember_request(user_id: int) -> None:
+-    _last_request_at[user_id] = _now()
++
++def release_request_slot(user_id: int) -> None:
++    """Undo a reservation for an attempt that produced NO ad.
++
++    A204 / transport failure must not consume the gap (the user may
++    retry immediately), while a successful fetch KEEPS the slot so a
++    failing Telegram send cannot be spammed either.
++    """
++    with _request_lock:
++        _last_request_at.pop(user_id, None)
+ 
+ 
+ def reset_request_state() -> None:
+@@ -218,11 +272,17 @@ class AdMessage:
+ 
+ 
+ def _validated_https_url(value: object, field: str) -> str:
++    """HTTPS-only for every outbound Adsun URL.
++
++    The official docs show https URLs and document no reason to
++    accept plain http — reject it (the browser/Telegram side would
++    otherwise follow an unencrypted click/reward link).
++    """
+     if not isinstance(value, str) or not value.strip():
+         raise AdsunResponseError(f"ad payload missing {field}")
+     url = value.strip()
+-    if not url.lower().startswith(("https://", "http://")):
+-        raise AdsunResponseError(f"ad payload has an unsafe {field}")
++    if not url.lower().startswith("https://"):
++        raise AdsunResponseError(f"ad payload has a non-https {field}")
+     return url
+ 
+ 
+@@ -389,6 +449,38 @@ def _arg(args: Mapping[str, object], *names: str) -> str:
+     return ""
+ 
+ 
++def _presented_secret(args: Mapping[str, object]) -> Optional[str]:
++    """The shared-secret query param the caller presented.
++
++    Priority settled against Adsun's docs (``key`` is the ONLY name
++    the official Reward URL example uses; ``secret`` stays as an
++    alias for publishers who spelled it that way in the panel):
++
++      1. ``key`` present  → it decides ALONE (even when empty — the
++         caller rejects empty values, it never falls through);
++      2. else ``secret`` present → same rules;
++      3. neither present → ``None`` (rejected).
++    """
++    for name in ("key", "secret"):
++        if name in args:
++            raw = args.get(name)
++            return "" if raw is None else str(raw).strip()
++    return None
++
++
++def _secrets_match(presented: str, expected: str) -> bool:
++    """Constant-time comparison that NEVER raises.
++
++    ``hmac.compare_digest`` on ``str`` raises TypeError for non-ASCII
++    input — a forged non-ASCII ``key`` must produce a clean403, not
++    a500.  Encoding both sides to UTF-8 bytes keeps the comparison
++    constant-time and total over every possible input.
++    """
++    return hmac.compare_digest(
++        presented.encode("utf-8"), expected.encode("utf-8")
++    )
++
++
+ def parse_reward_callback(
+     args: Mapping[str, object],
+     *,
+@@ -403,16 +495,21 @@ def parse_reward_callback(
+ 
+     Accepted params (Adsun replaces the panel placeholders and also
+     adds ``user``/``block`` automatically):
+-        ``key``     — the shared secret configured in the panel
++        ``key``     — shared secret (Adsun's documented name,
++                      PRIORITY) ; ``secret`` accepted as alias
+         ``userid``/``user``      — Telegram user id (digits)
+         ``block``/``blockId``    — our block id
+         ``timestamp``/``ts``     — Unix seconds of the reward event
+     """
+     if not secret:
+         raise RewardCallbackError("not_configured", 503)
+-    key = _arg(args, "key")
+-    if not key or not hmac.compare_digest(key, secret):
+-        # Never echo the presented key or the expected secret.
++    presented = _presented_secret(args)
++    if presented is None or not presented:
++        # Missing param or an EMPTY value — always rejected; an empty
++        # higher-priority param never falls back to the alias.
++        raise RewardCallbackError("invalid_secret", 403)
++    if not _secrets_match(presented, secret):
++        # Never echo the presented value or the expected secret.
+         raise RewardCallbackError("invalid_secret", 403)
+ 
+     raw_user = _arg(args, "userid", "user")
+@@ -450,6 +547,20 @@ def _ensure_user_exists(user_id: int) -> None:
+         )
+ 
+ 
++def _is_event_key_conflict(exc: BaseException) -> bool:
++    """True ONLY for the ``adsun_reward_events.event_key`` UNIQUE clash.
++
++    SQLite phrases it ``UNIQUE constraint failed:
++    adsun_reward_events.event_key`` — matching the qualified column
++    name keeps CHECK / FK / ledger conflicts on the re-raise path.
++    """
++    message = str(exc).lower()
++    return (
++        "uniqu" in message
++        and "adsun_reward_events.event_key" in message
++    )
++
++
+ def grant_reward(event: RewardEvent) -> str:
+     """Credit one verified event — atomic, idempotent, ledger-backed.
+ 
+@@ -463,10 +574,13 @@ def grant_reward(event: RewardEvent) -> str:
+            the ledger's own UNIQUE(reference_type, reference_id,
+            entry_type) and idempotency key back the event table up).
+ 
+-    Returns ``"credited"`` or ``"duplicate"``.  A replay hits the
+-    UNIQUE constraint, the whole transaction rolls back and the
+-    wallet keeps exactly one credit.  Any other failure rolls back
+-    too — a bad callback can never move a balance.
++    Returns ``"credited"``, or ``"duplicate"`` ONLY when the failure
++    is provably the ``event_key`` UNIQUE clash (a replay): the whole
++    transaction rolls back and the wallet keeps exactly one credit.
++    Any OTHER constraint failure is re-raised after the same full
++    rollback — it is an error, never a "duplicate" (the route then
++    answers500 so Adsun retries instead of the reward being lost
++    behind a fake success).  A bad callback can never move a balance.
+     """
+     amount_units = reward_amount_units()  # raises if not configured
+     _ensure_user_exists(event.user_id)
+@@ -501,8 +615,14 @@ def grant_reward(event: RewardEvent) -> str:
+                     "reward_timestamp": event.reward_timestamp,
+                 },
+             )
+-    except sqlite3.IntegrityError:
+-        # The event already exists (replay) — nothing was committed.
++    except sqlite3.IntegrityError as exc:
++        if not _is_event_key_conflict(exc):
++            # A DIFFERENT constraint (CHECK / FK / ledger UNIQUE …):
++            # the transaction already rolled back — surface the
++            # failure, never mislabel it as "duplicate".
++            raise
++        # ONLY the event_key UNIQUE clash proves a replay — nothing
++        # was committed and the wallet keeps exactly one credit.
+         logger.info(
+             "Adsun reward replay ignored: user=%s", event.user_id
+         )
+diff --git a/test_adsun.py b/test_adsun.py
+index ed2bc89..6e91694 100644
+--- a/test_adsun.py
++++ b/test_adsun.py
+@@ -31,7 +31,10 @@ import asyncio
+ import concurrent.futures
+ import importlib
+ import json
++import logging
+ import os
++import sqlite3
++import threading
+ import time
+ import urllib.parse
+ import urllib.request
+@@ -202,7 +205,12 @@ def _reward_query(**overrides) -> str:
+         "block": ADSUN_BLOCK,
+         "timestamp": str(int(time.time())),
+     }
++    # ``omit=("key",)`` drops a param entirely (absent ≠ empty);
++    # every other override replaces the default value.
++    omit = overrides.pop("omit", ())
+     params.update(overrides)
++    for name in omit:
++        params.pop(name, None)
+     return "/api/adsun/reward?" + urllib.parse.urlencode(params)
+ 
+ 
+@@ -467,6 +475,233 @@ class TestRewardCallback:
+         assert _wallet_units(USER_A) == 0
+ 
+ 
++# ════════════════════════════════════════════════════════════════════
++# D. Security review fixes — callback secret handling (req1 / req2)
++# ════════════════════════════════════════════════════════════════════
++
++
++class TestCallbackSecretHandling:
++
++    def test_non_ascii_key_is_403_not_500(self, client, env):  # noqa: F811
++        """A forged non-ASCII key must be a clean rejection.
++
++        hmac.compare_digest(str, str) raises TypeError on non-ASCII
++        — the comparison now runs on UTF-8 bytes, so the answer is
++       403 with ZERO financial effect, never a500.
++        """
++        response = client.get(_reward_query(key="clé-سر-\U0001f510"))
++        assert response.status_code == 403
++        assert response.get_json()["error"] == "invalid_secret"
++        assert _wallet_units() == 0
++        assert _event_rows() == []
++        assert _adsun_ledger_rows() == []
++
++    def test_missing_secret_param_rejected(self, client, env):  # noqa: F811
++        response = client.get(_reward_query(omit=("key",)))
++        assert response.status_code == 403
++        assert response.get_json()["error"] == "invalid_secret"
++        assert _wallet_units() == 0
++
++    def test_secret_alias_param_accepted(self, client, env):  # noqa: F811
++        """``secret`` works as the alias when ``key`` is absent."""
++        response = client.get(
++            _reward_query(omit=("key",), secret=ADSUN_SECRET)
++        )
++        assert response.status_code == 200
++        assert response.get_json()["ok"] is True
++        assert _wallet_units() == AMOUNT_UNITS
++        assert len(_event_rows()) == 1
++
++    def test_key_wins_over_alias_when_both_present(
++        self, client, env  # noqa: F811
++    ):
++        """Documented name decides ALONE: correct key + wrong alias
++        still credits (priority = key, no ambiguity)."""
++        response = client.get(
++            _reward_query(key=ADSUN_SECRET, secret="wrong-alias")
++        )
++        assert response.status_code == 200
++        assert _wallet_units() == AMOUNT_UNITS
++
++    def test_wrong_key_never_falls_back_to_alias(
++        self, client, env  # noqa: F811
++    ):
++        """A WRONG higher-priority param is a rejection even when the
++        alias is correct — no silent fallback, no smuggling."""
++        response = client.get(
++            _reward_query(key="wrong-key", secret=ADSUN_SECRET)
++        )
++        assert response.status_code == 403
++        assert _wallet_units() == 0
++        assert _event_rows() == []
++
++    def test_empty_key_rejected_even_with_valid_alias(
++        self, client, env  # noqa: F811
++    ):
++        """An EMPTY value is never accepted and never skipped in
++        favour of the alias."""
++        response = client.get(_reward_query(key="", secret=ADSUN_SECRET))
++        assert response.status_code == 403
++        assert _wallet_units() == 0
++
++    def test_empty_alias_rejected(self, client, env):  # noqa: F811
++        response = client.get(_reward_query(omit=("key",), secret=""))
++        assert response.status_code == 403
++        assert _wallet_units() == 0
++
++
++# ════════════════════════════════════════════════════════════════════
++# E. Security review fixes — grant error semantics (req3 / req5)
++# ════════════════════════════════════════════════════════════════════
++
++
++class TestGrantFailureSemantics:
++
++    def test_non_duplicate_integrity_error_is_not_duplicate(
++        self, client, env, monkeypatch  # noqa: F811
++    ):
++        """A constraint failure that is NOT the event_key clash must
++        surface as an error (500) after a FULL rollback — never a
++        fake "duplicate" that would silently swallow the reward."""
++
++        def boom(user_id, amount_units, *, connection=None):
++            raise sqlite3.IntegrityError(
++                "UNIQUE constraint failed: ledger.idempotency_key"
++            )
++
++        monkeypatch.setattr(adsun_service.wallet, "credit_units", boom)
++        response = client.get(_reward_query())
++        assert response.status_code == 500
++        data = response.get_json()
++        assert data["ok"] is False
++        assert data["error"] == "credit_failed"
++        assert data.get("duplicate") is not True
++        # FULL rollback on ONE connection: the event row inserted
++        # before the failure, the wallet write and the ledger entry
++        # are all gone — zero financial effect (req5 evidence).
++        assert _event_rows() == []
++        assert _adsun_ledger_rows() == []
++        assert _wallet_units() == 0
++
++    def test_event_key_clash_still_returns_duplicate(
++        self, client, env  # noqa: F811
++    ):
++        """The ONLY path allowed to answer "duplicate": a proven
++        event_key UNIQUE clash (replay) — no credit the2nd time."""
++        first = client.get(_reward_query())
++        assert first.get_json()["ok"] is True
++        replay = client.get(_reward_query())
++        assert replay.status_code == 200
++        assert replay.get_json()["duplicate"] is True
++        assert _wallet_units() == AMOUNT_UNITS
++        assert len(_event_rows()) == 1
++        assert len(_adsun_ledger_rows()) == 1
++
++
++# ════════════════════════════════════════════════════════════════════
++# F. Security review fixes — response & logging hygiene (req8)
++# ════════════════════════════════════════════════════════════════════
++
++
++class TestCallbackHygiene:
++
++    def test_every_callback_response_is_no_store(
++        self, client, env  # noqa: F811
++    ):
++        credited = client.get(_reward_query())
++        rejected = client.get(_reward_query(key="bad"))
++        assert credited.headers.get("Cache-Control") == "no-store"
++        assert rejected.headers.get("Cache-Control") == "no-store"
++
++    def test_callback_never_logs_secret_or_key(
++        self, client, env, caplog  # noqa: F811
++    ):
++        """Logs carry stable codes only — never the shared secret,
++        never a presented key, never the query string."""
++        with caplog.at_level(logging.DEBUG):
++            client.get(_reward_query(key="wrong-value-123"))
++            client.get(_reward_query(key="clé-سر"))
++            client.get(_reward_query(omit=("key",)))
++        text = caplog.text
++        assert ADSUN_SECRET not in text
++        assert "wrong-value-123" not in text
++        assert "clé-سر" not in text
++        assert "key=" not in text
++        assert "userid=" not in text
++
++
++# ════════════════════════════════════════════════════════════════════
++# G. Security review fixes — HTTPS-only outbound URLs (req10)
++# ════════════════════════════════════════════════════════════════════
++
++
++class TestHttpsOnlyAdUrls:
++
++    @pytest.mark.parametrize(
++        "field", ["click_url", "reward_url", "image_url"]
++    )
++    def test_plain_http_ad_urls_are_rejected(
++        self, client, env, monkeypatch, sender, field  # noqa: F811
++    ):
++        """No documented reason to accept plain http — the ad is
++        refused (502) and NOTHING is delivered or credited."""
++        payload = dict(AD_PAYLOAD)
++        payload[field] = "http://short.example/x"
++        _mock_adsun(monkeypatch, 200, payload)
++        response = client.post("/api/adsun/request", headers=_auth())
++        assert response.status_code == 502
++        assert response.get_json()["error"] == "adsun_bad_response"
++        assert sender.calls == []
++        assert _wallet_units() == 0
++
++
++# ════════════════════════════════════════════════════════════════════
++# H. Security review fixes — atomic cooldown (Codex P2 on PR #15)
++# ════════════════════════════════════════════════════════════════════
++
++
++class TestCooldownAtomicity:
++
++    def test_slot_reserved_before_network_call(
++        self, client, env, monkeypatch, sender  # noqa: F811
++    ):
++        """The gap must be closed BEFORE the Adsun call — two
++        concurrent clicks can never both fetch an ad."""
++        observed = {}
++
++        def spy_fetch(user_id, language):
++            observed["allowed"] = adsun_service.request_allowed(user_id)
++            return adsun_service.parse_ad_payload(AD_PAYLOAD)
++
++        monkeypatch.setattr(adsun_service, "fetch_ad", spy_fetch)
++        response = client.post("/api/adsun/request", headers=_auth())
++        assert response.status_code == 200
++        assert observed["allowed"] is False   # reserved pre-fetch
++        # a successful fetch KEEPS the slot (send-fail spam guard)
++        assert adsun_service.request_allowed(USER_A) is False
++        assert len(sender.calls) == 1
++
++    def test_concurrent_reserve_has_exactly_one_winner(
++        self, env  # noqa: F811
++    ):
++        barrier = threading.Barrier(2)
++        results: list[bool] = []
++        lock = threading.Lock()
++
++        def worker():
++            barrier.wait()
++            won = adsun_service.reserve_request_slot(USER_A)
++            with lock:
++                results.append(won)
++
++        threads = [threading.Thread(target=worker) for _ in range(2)]
++        for thread in threads:
++            thread.start()
++        for thread in threads:
++            thread.join()
++        assert sorted(results) == [False, True]
++
++
+ # ════════════════════════════════════════════════════════════════════
+ # C. Restart-proof dedup (requirement12)
+ # ════════════════════════════════════════════════════════════════════
