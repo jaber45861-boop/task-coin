@@ -14,11 +14,17 @@ Two endpoints on the single production application:
   code + Arabic message the UI maps to its four states.
 - ``GET /api/adsun/reward`` — Adsun's server-side Reward URL.  No
   initData (Adsun is not in the Mini App): verification is the
-  shared ``key`` secret + block + timestamp inside
+  shared secret (query param ``key`` — Adsun's documented name —
+  with ``secret`` accepted as an alias; ``key`` has priority when
+  both are present) + block + timestamp inside
   ``adsun_service.parse_reward_callback``, and the credit happens
   only through ``adsun_service.grant_reward`` (atomic, deduped).
-  Rejections answer with a code only — never the secret, never the
-  presented key, never stack traces.
+  There is NO signature/nonce: Adsun's official docs define none —
+  the shared secret IS the authentication, and its leak would allow
+  callback forgery (rotate it in the panel).  Every callback
+  response carries ``Cache-Control: no-store``, and rejections
+  answer with a code only — never the secret, never the presented
+  key, never the query string, never stack traces.
 
 The route layer holds no business rules: it authenticates, maps
 typed service errors to safe responses, and nothing else.
@@ -108,6 +114,17 @@ def _ok(message: str, **extra):
     return jsonify(payload), 200
 
 
+def _callback_response(result):
+    """Reward URL responses are never cacheable (req: no-store).
+
+    Wraps EVERY callback reply — success, duplicate and every
+    rejection — so no intermediary can replay a cached decision.
+    """
+    response, status = result
+    response.headers["Cache-Control"] = "no-store"
+    return response, status
+
+
 # ── POST /api/adsun/request ─────────────────────────────────────────
 
 
@@ -125,28 +142,32 @@ def request_ad():
         logger.error("Adsun ad request while not configured")
         return _error("not_configured", _MSG_SERVICE, 503)
 
-    if not adsun_service.request_allowed(user_id):
+    # Atomic check-and-reserve BEFORE the network call (Codex P2):
+    # two concurrent clicks can no longer both pass the gap.  Every
+    # no-ad / transport outcome RELEASES the slot so the user may
+    # retry immediately; a successful fetch KEEPS it (so a failing
+    # Telegram send cannot be spammed either).
+    if not adsun_service.reserve_request_slot(user_id):
         return _error("cooldown", _MSG_COOLDOWN, 429)
 
     language = adsun_service.user_language(user_id)
     try:
         ad = adsun_service.fetch_ad(user_id, language)
     except adsun_service.AdsunNoAdError:
-        #204 — inventory empty: NOT an error for the user, and no
-        # cooldown is consumed so the next attempt is immediate.
+        #204 — inventory empty: NOT an error for the user.
+        adsun_service.release_request_slot(user_id)
         return _error("no_ad", _MSG_NO_AD, 200)
     except adsun_service.AdsunNotConfiguredError:
+        adsun_service.release_request_slot(user_id)
         logger.error("Adsun ad request while not configured")
         return _error("not_configured", _MSG_SERVICE, 503)
     except adsun_service.AdsunUnavailableError:
+        adsun_service.release_request_slot(user_id)
         return _error("adsun_unavailable", _MSG_SERVICE, 503)
     except adsun_service.AdsunResponseError:
+        adsun_service.release_request_slot(user_id)
         logger.warning("Adsun ad payload rejected")
         return _error("adsun_bad_response", _MSG_SERVICE, 502)
-
-    # The request succeeded — record the anti-abuse timestamp before
-    # delivery so a failing send cannot be spammed either.
-    adsun_service.remember_request(user_id)
 
     try:
         adsun_service.deliver_ad(user_id, ad)
@@ -164,10 +185,20 @@ def request_ad():
 
 @adsun_bp.get("/api/adsun/reward")
 def reward_callback():
-    """Verified Reward URL: dedup + atomic wallet/ledger credit."""
+    """Verified Reward URL: dedup + atomic wallet/ledger credit.
+
+    Auth = the shared secret in the query (``key`` documented name,
+    ``secret`` alias, ``key`` wins when both are present) — there is
+    no signature/nonce because Adsun's official docs define none.
+    EVERY response carries ``Cache-Control: no-store``, and the only
+    thing ever logged is the stable rejection code — never the query
+    string, never the presented values, never the full URL.
+    """
     if not adsun_service.is_configured_for_reward():
         logger.error("Adsun reward callback while not configured")
-        return _error("not_configured", _MSG_SERVICE, 503)
+        return _callback_response(
+            _error("not_configured", _MSG_SERVICE, 503)
+        )
 
     try:
         event = adsun_service.parse_reward_callback(
@@ -179,21 +210,31 @@ def reward_callback():
         # Log the stable code only — never the query string (it
         # carries the secret) and never the presented values.
         logger.info("Adsun reward rejected: %s", exc.code)
-        return _error(exc.code, _MSG_SERVICE, exc.http_status)
+        return _callback_response(
+            _error(exc.code, _MSG_SERVICE, exc.http_status)
+        )
 
     try:
         outcome = adsun_service.grant_reward(event)
     except adsun_service.AdsunNotConfiguredError:
         logger.error("Adsun reward while amount is not configured")
-        return _error("not_configured", _MSG_SERVICE, 503)
+        return _callback_response(
+            _error("not_configured", _MSG_SERVICE, 503)
+        )
     except Exception:
         # Rollback already happened inside grant_reward — a failed
-        # credit changes no balance and never leaks internals.
+        # credit changes no balance and never leaks internals.  The
+        # log carries the exception (table/constraint names only —
+        # never the request query, which holds the secret).
         logger.exception("Adsun reward credit failed")
-        return _error("credit_failed", _MSG_SERVICE, 500)
+        return _callback_response(
+            _error("credit_failed", _MSG_SERVICE, 500)
+        )
 
     if outcome == "duplicate":
         # Safe200: Adsun should stop retrying an event we already
         # credited — the wallet was NOT touched again.
-        return _ok("duplicate", duplicate=True)
-    return _ok("credited")
+        return _callback_response(
+            _ok("duplicate", duplicate=True)
+        )
+    return _callback_response(_ok("credited"))

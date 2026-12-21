@@ -31,7 +31,10 @@ import asyncio
 import concurrent.futures
 import importlib
 import json
+import logging
 import os
+import sqlite3
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -202,7 +205,12 @@ def _reward_query(**overrides) -> str:
         "block": ADSUN_BLOCK,
         "timestamp": str(int(time.time())),
     }
+    # ``omit=("key",)`` drops a param entirely (absent ≠ empty);
+    # every other override replaces the default value.
+    omit = overrides.pop("omit", ())
     params.update(overrides)
+    for name in omit:
+        params.pop(name, None)
     return "/api/adsun/reward?" + urllib.parse.urlencode(params)
 
 
@@ -465,6 +473,233 @@ class TestRewardCallback:
         assert db.get_user(stranger) is not None
         assert _wallet_units(stranger) == AMOUNT_UNITS
         assert _wallet_units(USER_A) == 0
+
+
+# ════════════════════════════════════════════════════════════════════
+# D. Security review fixes — callback secret handling (req1 / req2)
+# ════════════════════════════════════════════════════════════════════
+
+
+class TestCallbackSecretHandling:
+
+    def test_non_ascii_key_is_403_not_500(self, client, env):  # noqa: F811
+        """A forged non-ASCII key must be a clean rejection.
+
+        hmac.compare_digest(str, str) raises TypeError on non-ASCII
+        — the comparison now runs on UTF-8 bytes, so the answer is
+       403 with ZERO financial effect, never a500.
+        """
+        response = client.get(_reward_query(key="clé-سر-\U0001f510"))
+        assert response.status_code == 403
+        assert response.get_json()["error"] == "invalid_secret"
+        assert _wallet_units() == 0
+        assert _event_rows() == []
+        assert _adsun_ledger_rows() == []
+
+    def test_missing_secret_param_rejected(self, client, env):  # noqa: F811
+        response = client.get(_reward_query(omit=("key",)))
+        assert response.status_code == 403
+        assert response.get_json()["error"] == "invalid_secret"
+        assert _wallet_units() == 0
+
+    def test_secret_alias_param_accepted(self, client, env):  # noqa: F811
+        """``secret`` works as the alias when ``key`` is absent."""
+        response = client.get(
+            _reward_query(omit=("key",), secret=ADSUN_SECRET)
+        )
+        assert response.status_code == 200
+        assert response.get_json()["ok"] is True
+        assert _wallet_units() == AMOUNT_UNITS
+        assert len(_event_rows()) == 1
+
+    def test_key_wins_over_alias_when_both_present(
+        self, client, env  # noqa: F811
+    ):
+        """Documented name decides ALONE: correct key + wrong alias
+        still credits (priority = key, no ambiguity)."""
+        response = client.get(
+            _reward_query(key=ADSUN_SECRET, secret="wrong-alias")
+        )
+        assert response.status_code == 200
+        assert _wallet_units() == AMOUNT_UNITS
+
+    def test_wrong_key_never_falls_back_to_alias(
+        self, client, env  # noqa: F811
+    ):
+        """A WRONG higher-priority param is a rejection even when the
+        alias is correct — no silent fallback, no smuggling."""
+        response = client.get(
+            _reward_query(key="wrong-key", secret=ADSUN_SECRET)
+        )
+        assert response.status_code == 403
+        assert _wallet_units() == 0
+        assert _event_rows() == []
+
+    def test_empty_key_rejected_even_with_valid_alias(
+        self, client, env  # noqa: F811
+    ):
+        """An EMPTY value is never accepted and never skipped in
+        favour of the alias."""
+        response = client.get(_reward_query(key="", secret=ADSUN_SECRET))
+        assert response.status_code == 403
+        assert _wallet_units() == 0
+
+    def test_empty_alias_rejected(self, client, env):  # noqa: F811
+        response = client.get(_reward_query(omit=("key",), secret=""))
+        assert response.status_code == 403
+        assert _wallet_units() == 0
+
+
+# ════════════════════════════════════════════════════════════════════
+# E. Security review fixes — grant error semantics (req3 / req5)
+# ════════════════════════════════════════════════════════════════════
+
+
+class TestGrantFailureSemantics:
+
+    def test_non_duplicate_integrity_error_is_not_duplicate(
+        self, client, env, monkeypatch  # noqa: F811
+    ):
+        """A constraint failure that is NOT the event_key clash must
+        surface as an error (500) after a FULL rollback — never a
+        fake "duplicate" that would silently swallow the reward."""
+
+        def boom(user_id, amount_units, *, connection=None):
+            raise sqlite3.IntegrityError(
+                "UNIQUE constraint failed: ledger.idempotency_key"
+            )
+
+        monkeypatch.setattr(adsun_service.wallet, "credit_units", boom)
+        response = client.get(_reward_query())
+        assert response.status_code == 500
+        data = response.get_json()
+        assert data["ok"] is False
+        assert data["error"] == "credit_failed"
+        assert data.get("duplicate") is not True
+        # FULL rollback on ONE connection: the event row inserted
+        # before the failure, the wallet write and the ledger entry
+        # are all gone — zero financial effect (req5 evidence).
+        assert _event_rows() == []
+        assert _adsun_ledger_rows() == []
+        assert _wallet_units() == 0
+
+    def test_event_key_clash_still_returns_duplicate(
+        self, client, env  # noqa: F811
+    ):
+        """The ONLY path allowed to answer "duplicate": a proven
+        event_key UNIQUE clash (replay) — no credit the2nd time."""
+        first = client.get(_reward_query())
+        assert first.get_json()["ok"] is True
+        replay = client.get(_reward_query())
+        assert replay.status_code == 200
+        assert replay.get_json()["duplicate"] is True
+        assert _wallet_units() == AMOUNT_UNITS
+        assert len(_event_rows()) == 1
+        assert len(_adsun_ledger_rows()) == 1
+
+
+# ════════════════════════════════════════════════════════════════════
+# F. Security review fixes — response & logging hygiene (req8)
+# ════════════════════════════════════════════════════════════════════
+
+
+class TestCallbackHygiene:
+
+    def test_every_callback_response_is_no_store(
+        self, client, env  # noqa: F811
+    ):
+        credited = client.get(_reward_query())
+        rejected = client.get(_reward_query(key="bad"))
+        assert credited.headers.get("Cache-Control") == "no-store"
+        assert rejected.headers.get("Cache-Control") == "no-store"
+
+    def test_callback_never_logs_secret_or_key(
+        self, client, env, caplog  # noqa: F811
+    ):
+        """Logs carry stable codes only — never the shared secret,
+        never a presented key, never the query string."""
+        with caplog.at_level(logging.DEBUG):
+            client.get(_reward_query(key="wrong-value-123"))
+            client.get(_reward_query(key="clé-سر"))
+            client.get(_reward_query(omit=("key",)))
+        text = caplog.text
+        assert ADSUN_SECRET not in text
+        assert "wrong-value-123" not in text
+        assert "clé-سر" not in text
+        assert "key=" not in text
+        assert "userid=" not in text
+
+
+# ════════════════════════════════════════════════════════════════════
+# G. Security review fixes — HTTPS-only outbound URLs (req10)
+# ════════════════════════════════════════════════════════════════════
+
+
+class TestHttpsOnlyAdUrls:
+
+    @pytest.mark.parametrize(
+        "field", ["click_url", "reward_url", "image_url"]
+    )
+    def test_plain_http_ad_urls_are_rejected(
+        self, client, env, monkeypatch, sender, field  # noqa: F811
+    ):
+        """No documented reason to accept plain http — the ad is
+        refused (502) and NOTHING is delivered or credited."""
+        payload = dict(AD_PAYLOAD)
+        payload[field] = "http://short.example/x"
+        _mock_adsun(monkeypatch, 200, payload)
+        response = client.post("/api/adsun/request", headers=_auth())
+        assert response.status_code == 502
+        assert response.get_json()["error"] == "adsun_bad_response"
+        assert sender.calls == []
+        assert _wallet_units() == 0
+
+
+# ════════════════════════════════════════════════════════════════════
+# H. Security review fixes — atomic cooldown (Codex P2 on PR #15)
+# ════════════════════════════════════════════════════════════════════
+
+
+class TestCooldownAtomicity:
+
+    def test_slot_reserved_before_network_call(
+        self, client, env, monkeypatch, sender  # noqa: F811
+    ):
+        """The gap must be closed BEFORE the Adsun call — two
+        concurrent clicks can never both fetch an ad."""
+        observed = {}
+
+        def spy_fetch(user_id, language):
+            observed["allowed"] = adsun_service.request_allowed(user_id)
+            return adsun_service.parse_ad_payload(AD_PAYLOAD)
+
+        monkeypatch.setattr(adsun_service, "fetch_ad", spy_fetch)
+        response = client.post("/api/adsun/request", headers=_auth())
+        assert response.status_code == 200
+        assert observed["allowed"] is False   # reserved pre-fetch
+        # a successful fetch KEEPS the slot (send-fail spam guard)
+        assert adsun_service.request_allowed(USER_A) is False
+        assert len(sender.calls) == 1
+
+    def test_concurrent_reserve_has_exactly_one_winner(
+        self, env  # noqa: F811
+    ):
+        barrier = threading.Barrier(2)
+        results: list[bool] = []
+        lock = threading.Lock()
+
+        def worker():
+            barrier.wait()
+            won = adsun_service.reserve_request_slot(USER_A)
+            with lock:
+                results.append(won)
+
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert sorted(results) == [False, True]
 
 
 # ════════════════════════════════════════════════════════════════════
