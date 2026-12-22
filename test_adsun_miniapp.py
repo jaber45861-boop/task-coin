@@ -388,6 +388,12 @@ def test_werkzeug_request_log_redacts_credentials(env, caplog):
         with caplog.at_level(logging.INFO, logger="werkzeug"):
             base = f"http://127.0.0.1:{server.server_port}"
             urllib.request.urlopen(base + _callback(MINI_BLOCK), timeout=10)
+            # Flask accepts an encoded parameter name; Werkzeug logs
+            # the decoded path, so the mask must still apply.
+            encoded = _callback(MINI_BLOCK, user_id=USER_B, key=None)
+            urllib.request.urlopen(
+                f"{base}{encoded}&%6Bey={SECRET}", timeout=10
+            )
             urllib.request.urlopen(
                 base + "/api/adsun/miniapp?initData="
                 + urllib.parse.quote(init_data), timeout=10,
