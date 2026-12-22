@@ -33,7 +33,8 @@ python3 -c "import secrets; print(secrets.token_urlsafe(32))"
      الإعلانات تُعرض على هذا النطاق فقط، **ولا يمكن تعديله بعد الإنشاء**.
    - **Bot ID**: الأرقام التي قبل `:` في توكن البوت (وليس التوكن نفسه)،
      ولا يمكن تعديله أيضًا.
-2. أنشئ بلوك **Reward** وضع رقمه في `ADSUN_MINIAPP_BLOCK_ID`.
+2. أنشئ بلوك **Reward** وضع رقمه في `ADSUN_MINIAPP_BLOCK_ID`. لا تظهر
+   إعلانات حقيقية حتى تنتهي مراجعة Adsun ويصبح البلوك **Active**.
 3. في **Block → Edit → Reward URL**:
 
    ```text
@@ -60,8 +61,11 @@ python3 -c "import secrets; print(secrets.token_urlsafe(32))"
 
 - اضغط «شاهد إعلان»، شاهد حتى النهاية، وانتظر «تم تأكيد المكافأة».
 - **لم يُختبر هذا مع Adsun الحقيقية:** طلبات الإطار المعزول تصل بـ
-  `Origin: null`. إذا رفضتها Adsun (خطأ `Wrong referer` أو لا يظهر أي إعلان)
-  فراجع **Block → SDK health** في اللوحة، وتواصل مع دعم Adsun.
+  `Origin: null`، وبيانات المستخدم فيها بلا `hash`. إذا ظهر «تعذر تشغيل
+  الإعلان» دائمًا فراجع **Block → SDK health** في اللوحة (مثلًا
+  `Wrong referer` أو `Bad init data`) وتواصل مع دعم Adsun.
+- للرجوع مؤقتًا إلى رسالة البوت احذف `ADSUN_MINIAPP_BLOCK_ID`. وثائق Adsun
+  لا تذكر صراحةً أن إعلانات البوت تستدعي Reward URL، فتحقق من وصول المكافأة.
 - وضع `debug` في الـ SDK لا يستدعي Reward URL أبدًا، والتطبيق لا يستخدمه.
 
 ## 5. السجلات
