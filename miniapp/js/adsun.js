@@ -264,6 +264,16 @@ const Adsun = (() => {
         };
         ad = current;
         cancel.addEventListener('click', () => _closeAd(current, 'cancelled'));
+        // The frame document loads once.  Another load means it was
+        // navigated away (the page's CSP blanks it), taking the SDK's
+        // own controls with it: give the user a way out again.
+        let loads = 0;
+        frame.addEventListener('load', () => {
+            loads += 1;
+            if (loads > 1) {
+                cancel.hidden = false;
+            }
+        });
         _arm(current, LOAD_TIMEOUT_MS);
         document.body.appendChild(overlay);
         _showStatus(MESSAGES.ad_loading, 'info');

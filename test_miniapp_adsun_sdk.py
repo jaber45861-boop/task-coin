@@ -556,6 +556,28 @@ class TestAppPage:
         assert out["calls"] == 1  # nothing to verify
         assert out["disabled"] is False
 
+    def test_navigated_away_frame_can_still_be_closed(self):
+        # "إلغاء" is hidden while the SDK controls the ad; a frame that
+        # leaves its document would otherwise be a dead black screen.
+        out = _page("""
+            const node = () => page.body.querySelector(
+                '[data-testid="adsun-cancel"]');
+            const load = () => (page.frame().listeners.load || [])
+                .forEach((fn) => fn());
+            await page.openAd();
+            load();                       // the frame document itself
+            await page.send('started');
+            const playing = node().hidden;
+            load();                       // navigated away
+            const after = node().hidden;
+            node().click();
+            await flush();
+            return {playing, after, frames: page.frames().length,
+                    status: page.status(), disabled: page.button().disabled};
+        """)
+        assert out == {"playing": True, "after": False, "frames": 0,
+                       "status": "", "disabled": False}
+
     def test_silent_frame_times_out(self):
         out = _page("""
             page.button().click();
