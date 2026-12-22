@@ -180,6 +180,30 @@ def test_other_spellings_of_an_event_are_duplicates(client):
     assert _units() == AMOUNT_UNITS and len(_events()) == 1
 
 
+@pytest.mark.parametrize("field, value, code", [
+    ("userid", "²", "invalid_user"),
+    ("userid", "9" * 19, "invalid_user"),
+    ("timestamp", "²", "invalid_timestamp"),
+    ("timestamp", "9" * 5000, "invalid_timestamp"),
+])
+def test_unusable_numbers_are_refused_not_a_server_error(
+    client, field, value, code
+):
+    params = {
+        "userid": str(USER_A),
+        "block": MINI_BLOCK,
+        "timestamp": str(int(time.time())),
+        "key": SECRET,
+        field: value,
+    }
+    response = client.get(
+        "/api/adsun/reward?" + urllib.parse.urlencode(params)
+    )
+    assert response.status_code == 400
+    assert response.get_json()["error"] == code
+    assert _units() == 0 and _events() == []
+
+
 # ── Optional daily cap ──────────────────────────────────────────────
 
 

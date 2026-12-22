@@ -63,9 +63,11 @@ python3 -c "import secrets; print(secrets.token_urlsafe(32))"
 
 - اضغط «شاهد إعلان»، شاهد حتى النهاية، وانتظر «تم تأكيد المكافأة».
 - **لم يُختبر هذا مع Adsun الحقيقية:** طلبات الإطار المعزول تصل بـ
-  `Origin: null`، وبيانات المستخدم فيها بلا `hash`. إذا ظهر «تعذر تشغيل
-  الإعلان» دائمًا فراجع **Block → SDK health** في اللوحة (مثلًا
-  `Wrong referer` أو `Bad init data`) وتواصل مع دعم Adsun.
+  `Origin: null` ودون ترويسة `Referer`، وبيانات المستخدم فيها بلا `hash`.
+  Adsun تعرض الإعلانات على نطاق المنصة فقط، فقد ترفض هذه الطلبات بـ
+  `Wrong referer`. إذا ظهر «تعذر تشغيل الإعلان» دائمًا فراجع
+  **Block → SDK health** في اللوحة (مثلًا `Wrong referer` أو
+  `Bad init data`) وتواصل مع دعم Adsun.
 - للرجوع مؤقتًا إلى رسالة البوت احذف `ADSUN_MINIAPP_BLOCK_ID`. وثائق Adsun
   لا تذكر صراحةً أن إعلانات البوت تستدعي Reward URL، فتحقق من وصول المكافأة.
 - وضع `debug` في الـ SDK لا يستدعي Reward URL أبدًا، والتطبيق لا يستخدمه.

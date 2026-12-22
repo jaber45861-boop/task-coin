@@ -589,6 +589,14 @@ def _arg(args: Mapping[str, object], *names: str) -> str:
     return ""
 
 
+def _is_whole_number(raw: str) -> bool:
+    """ASCII digits, short enough for SQLite's 64-bit integers.
+
+    ``str.isdigit`` alone accepts ``²``, which ``int()`` rejects.
+    """
+    return raw.isascii() and raw.isdigit() and len(raw) <= 18
+
+
 def _presented_secret(args: Mapping[str, object]) -> Optional[str]:
     """The shared-secret query param the caller presented.
 
@@ -664,7 +672,7 @@ def parse_reward_callback(
         logger.info("Adsun reward callback used the previous secret")
 
     raw_user = _arg(args, "userid", "user")
-    if not raw_user.isdigit() or int(raw_user) <= 0:
+    if not _is_whole_number(raw_user) or int(raw_user) <= 0:
         raise RewardCallbackError("invalid_user", 400)
     user_id = int(raw_user)
 
@@ -678,7 +686,7 @@ def parse_reward_callback(
         raise RewardCallbackError("invalid_block", 400)
 
     raw_ts = _arg(args, "timestamp", "ts")
-    if not raw_ts.isdigit():
+    if not _is_whole_number(raw_ts):
         raise RewardCallbackError("invalid_timestamp", 400)
     reward_timestamp = int(raw_ts)
     now = _now()
