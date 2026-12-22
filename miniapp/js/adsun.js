@@ -51,7 +51,8 @@ const Adsun = (() => {
         session_expired: 'انتهت صلاحية الجلسة — أغلق التطبيق وافتحه من جديد',
         verifying: 'اكتملت المشاهدة — جارٍ التحقق من المكافأة…',
         confirmed: 'تم تأكيد المكافأة وتحديث رصيدك',
-        pending: 'اكتملت المشاهدة — لم يصل تأكيد المكافأة بعد، وتُضاف إلى رصيدك عند تأكيدها فقط'
+        pending: 'اكتملت المشاهدة — لم يصل تأكيد المكافأة بعد، وتُضاف إلى رصيدك عند تأكيدها فقط',
+        daily_cap: 'بلغت الحد اليومي لمكافآت الإعلانات، حاول لاحقاً'
     };
 
     // How the frame says an ad ended → the state the card shows
@@ -171,7 +172,11 @@ const Adsun = (() => {
         _showStatus(MESSAGES.loading, 'info');
 
         const state = await _fetchState();
-        if (state.data && state.data.ok === true && state.data.enabled === true) {
+        if (state.data && state.data.capReached === true) {
+            // Watching now would earn nothing: say so before any ad.
+            _showStatus(MESSAGES.daily_cap, 'info');
+            _setBusy(false);
+        } else if (state.data && state.data.ok === true && state.data.enabled === true) {
             _openAd(state.data);
         } else if ((state.data && state.data.ok === true) || state.httpStatus === 404) {
             await _requestBotAd();

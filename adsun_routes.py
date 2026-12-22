@@ -26,10 +26,13 @@ Four endpoints on the single production application:
   only through ``adsun_service.grant_reward`` (atomic, deduped).
   There is NO signature/nonce: Adsun's official docs define none —
   the shared secret IS the authentication, and its leak would allow
-  callback forgery (rotate it in the panel).  Every callback
-  response carries ``Cache-Control: no-store``, and rejections
-  answer with a code only — never the secret, never the presented
-  key, never the query string, never stack traces.
+  callback forgery (rotate it: ``ADSUN_REWARD_SECRET_PREVIOUS`` keeps
+  the old value valid while the panel URL changes).  Calls with a bad
+  secret are throttled (``adsun_rate_limit``); calls with a valid one
+  never are.  Every callback response carries ``Cache-Control:
+  no-store``, and rejections answer with a code only — never the
+  secret, never the presented key, never the query string, never
+  stack traces.
 
 The route layer holds no business rules: it authenticates, maps
 typed service errors to safe responses, and nothing else.
@@ -43,6 +46,7 @@ import os
 from flask import Blueprint, Response, jsonify, request
 
 import adsun_frame
+import adsun_rate_limit
 import adsun_service
 import db
 import miniapp_auth
@@ -62,6 +66,7 @@ _MSG_SEND_FAILED = (
     "تعذر إرسال الإعلان — تأكد أنك فتحت محادثة البوت أولاً"
 )
 _MSG_COOLDOWN = "انتظر قليلاً قبل طلب إعلان جديد"
+_MSG_DAILY_CAP = "بلغت الحد اليومي لمكافآت الإعلانات، حاول لاحقاً"
 
 
 # ── Auth (identical HMAC contract as the tasks blueprint) ───────────
@@ -186,6 +191,10 @@ def request_ad():
         logger.error("Adsun ad request while not configured")
         return _error("not_configured", _MSG_SERVICE, 503)
 
+    if adsun_service.daily_cap_reached(user_id):
+        # Its reward would be refused: send no ad at all.
+        return _error("daily_cap", _MSG_DAILY_CAP, 429)
+
     # Atomic check-and-reserve BEFORE the network call (Codex P2):
     # two concurrent clicks can no longer both pass the gap.  Every
     # no-ad / transport outcome RELEASES the slot so the user may
@@ -254,8 +263,16 @@ def reward_callback():
             request.args,
             secret=adsun_service.reward_secret(),
             expected_block=adsun_service.reward_block_ids(),
+            previous_secret=adsun_service.previous_reward_secret(),
         )
     except adsun_service.RewardCallbackError as exc:
+        if exc.code == "invalid_secret":
+            # Only bad-secret calls are counted; a valid one never is.
+            retry_after = adsun_rate_limit.record_failure()
+            if retry_after is not None:
+                response, status = _error("rate_limited", _MSG_SERVICE, 429)
+                response.headers["Retry-After"] = str(retry_after)
+                return _callback_response((response, status))
         # Log the stable code only — never the query string (it
         # carries the secret) and never the presented values.
         logger.info("Adsun reward rejected: %s", exc.code)
@@ -279,6 +296,11 @@ def reward_callback():
         return _callback_response(
             _error("credit_failed", _MSG_SERVICE, 500)
         )
+
+    if outcome == "capped":
+        # 200 on purpose: the call was handled and nothing is owed.
+        # Adsun asks for 200, and how it treats other codes is unknown.
+        return _callback_response(_ok("capped", capped=True))
 
     if outcome == "duplicate":
         # Safe200: Adsun should stop retrying an event we already

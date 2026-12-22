@@ -635,6 +635,25 @@ class TestAppPage:
         assert out["status"].startswith("تم إرسال الإعلان")
         assert out["frames"] == 0 and out["disabled"] is False
 
+    def test_daily_cap_is_announced_before_any_ad(self):
+        out = _run("""
+            const page = appPage({
+                '/api/adsun/miniapp': () => [200, {ok: true, enabled: true,
+                    blockId: '50563', rewardCount: 5, balance: '0.25000000',
+                    capReached: true}]
+            });
+            page.button().click();
+            await flush();
+            return {calls: page.calls.length, frames: page.frames().length,
+                    status: page.status(), disabled: page.button().disabled};
+        """)
+        assert out == {
+            "calls": 1,
+            "frames": 0,
+            "status": "بلغت الحد اليومي لمكافآت الإعلانات، حاول لاحقاً",
+            "disabled": False,
+        }
+
     def test_state_failure_is_a_service_error(self):
         out = _run("""
             const page = appPage({

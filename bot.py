@@ -13,7 +13,7 @@ from telegram import (
     Update,
     WebAppInfo,
 )
-from telegram.error import TelegramError
+from telegram.error import InvalidToken, TelegramError
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -71,6 +71,9 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
+# httpx (used by python-telegram-bot) logs each request URL at INFO,
+# and Telegram Bot API URLs contain the bot token.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 ANTI_BOT = 0
@@ -1795,6 +1798,10 @@ def _run_telegram_bot(application: Application, stop_event: threading.Event) -> 
 
     try:
         loop.run_until_complete(_lifecycle())
+    except InvalidToken:
+        # PTB puts the token itself in this exception's message, so
+        # neither the message nor the traceback may be logged.
+        logger.error("Telegram rejected the bot token; the bot did not start")
     except Exception:
         logger.exception("Telegram bot background thread error")
     finally:
