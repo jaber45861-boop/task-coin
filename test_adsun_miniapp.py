@@ -249,6 +249,25 @@ class TestRewardBlocks:
         assert _state(client, USER_A)["rewardCount"] == 0
         assert _state(client, USER_B)["rewardCount"] == 1
 
+    def test_reward_reaches_the_account_summary(self, client):
+        """Wallet and Profile read GET /api/me: ad money is wallet money."""
+        def me() -> dict:
+            response = client.get("/api/me", headers=_auth())
+            assert response.status_code == 200
+            return response.get_json()
+
+        before = me()
+        assert before["stats"]["earnedUnits"] == 0
+        assert client.get(_callback(MINI_BLOCK)).status_code == 200
+        after = me()
+        assert after["wallet"]["availableUnits"] == AMOUNT_UNITS
+        # Earnings, but never a completed or in-progress task.
+        assert after["stats"] == {
+            "completedTasks": 0,
+            "inProgressTasks": 0,
+            "earnedUnits": AMOUNT_UNITS,
+        }
+
 
 # ── The sandboxed SDK document ──────────────────────────────────────
 

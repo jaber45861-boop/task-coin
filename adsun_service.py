@@ -55,7 +55,8 @@ either: an invented scheme would be unverifiable by Adsun and would
 give false assurance.
 
 - the callback is accepted only when the presented secret matches
-  ``ADSUN_REWARD_SECRET`` (constant-time comparison on bytes);
+  ``ADSUN_REWARD_SECRET`` or, while rotating,
+  ``ADSUN_REWARD_SECRET_PREVIOUS`` (constant-time comparison on bytes);
 - ``key`` is Adsun's documented parameter name and has PRIORITY;
   ``secret`` is accepted as an alias for publishers who spelled it
   that way in the panel — when both are present ``key`` decides
@@ -63,8 +64,10 @@ give false assurance.
   never silently fallback-compared);
 - CONSEQUENCE OF THIS MODEL: anyone who learns the secret can forge
   callbacks.  Keep it only in the server environment and the panel
-  URL, rotate it from the publisher panel if it ever leaks, and
-  never log it.
+  URL, rotate it if it ever leaks (set the old one as previous while
+  the panel URL changes), and never log it;
+- ``ADSUN_REWARD_DAILY_CAP`` (optional, off by default) bounds what a
+  leaked secret can mint per account.
 
 Logging policy: no query string, no ``key``/``secret`` values and
 no full callback URL are ever logged — only stable rejection codes
@@ -187,6 +190,33 @@ def reward_secret() -> str:
     return _env("ADSUN_REWARD_SECRET")
 
 
+def previous_reward_secret() -> str:
+    """The outgoing secret during a rotation — NEVER logged.
+
+    Optional: accepted next to the current one until it is removed.
+    It never enables the Reward URL on its own.
+    """
+    return _env("ADSUN_REWARD_SECRET_PREVIOUS")
+
+
+def reward_daily_cap() -> Optional[int]:
+    """Optional per-user cap on rewards credited in any 24 hours.
+
+    ``ADSUN_REWARD_DAILY_CAP`` unset means no cap (the default).  A
+    value that is not a positive whole number also means no cap — a
+    typo never blocks rewards — and is logged as an error.
+    """
+    raw = _env("ADSUN_REWARD_DAILY_CAP")
+    if not raw:
+        return None
+    if raw.isascii() and raw.isdigit() and int(raw) > 0:
+        return int(raw)
+    logger.error(
+        "ADSUN_REWARD_DAILY_CAP is not a positive whole number; no cap"
+    )
+    return None
+
+
 def reward_amount_units() -> int:
     """Configured reward per completed watch, in exact USDT units.
 
@@ -248,11 +278,36 @@ def miniapp_state(user_id: int) -> dict:
             "WHERE user_id = ? AND block_id = ?",
             (int(user_id), miniapp_block_id()),
         ).fetchone()
-    return {
+    state = {
         "blockId": miniapp_block_id(),
         "rewardCount": int(row[0]),
         "balance": format(wallet.balance_of(int(user_id)), "f"),
     }
+    if daily_cap_reached(user_id):
+        state["capReached"] = True
+    return state
+
+
+# ── Optional daily cap ───────────────────────────────────────────────
+
+_RECENT_REWARDS_SQL = (
+    "SELECT COUNT(*) FROM adsun_reward_events "
+    "WHERE user_id = ? AND created_at > datetime('now', '-1 day')"
+)
+
+
+def _recent_reward_count(conn, user_id: int) -> int:
+    """Rewards credited to the user in the last 24 hours."""
+    return int(conn.execute(_RECENT_REWARDS_SQL, (user_id,)).fetchone()[0])
+
+
+def daily_cap_reached(user_id: int) -> bool:
+    """True when the user's next reward would be refused."""
+    cap = reward_daily_cap()
+    if cap is None:
+        return False
+    with db.get_connection() as conn:
+        return _recent_reward_count(conn, int(user_id)) >= cap
 
 
 # ── Clock (single seam so tests can control time) ────────────────────
@@ -571,6 +626,7 @@ def parse_reward_callback(
     *,
     secret: str,
     expected_block: str | tuple[str, ...],
+    previous_secret: str = "",
 ) -> RewardEvent:
     """Validate the Reward URL query — the official plain-GET contract.
 
@@ -581,7 +637,9 @@ def parse_reward_callback(
     Accepted params (Adsun replaces the panel placeholders and also
     adds ``user``/``block`` automatically):
         ``key``     — shared secret (Adsun's documented name,
-                      PRIORITY) ; ``secret`` accepted as alias
+                      PRIORITY) ; ``secret`` accepted as alias.
+                      It must equal ``secret`` or, during a rotation,
+                      ``previous_secret``
         ``userid``/``user``      — Telegram user id (digits)
         ``block``/``blockId``    — one of our block ids
                                    (``expected_block``)
@@ -594,9 +652,16 @@ def parse_reward_callback(
         # Missing param or an EMPTY value — always rejected; an empty
         # higher-priority param never falls back to the alias.
         raise RewardCallbackError("invalid_secret", 403)
-    if not _secrets_match(presented, secret):
+    current_ok = _secrets_match(presented, secret)
+    previous_ok = bool(previous_secret) and _secrets_match(
+        presented, previous_secret
+    )
+    if not (current_ok or previous_ok):
         # Never echo the presented value or the expected secret.
         raise RewardCallbackError("invalid_secret", 403)
+    if not current_ok:
+        # Tells the operator when the old secret is still in use.
+        logger.info("Adsun reward callback used the previous secret")
 
     raw_user = _arg(args, "userid", "user")
     if not raw_user.isdigit() or int(raw_user) <= 0:
@@ -667,8 +732,9 @@ def grant_reward(event: RewardEvent) -> str:
            the ledger's own UNIQUE(reference_type, reference_id,
            entry_type) and idempotency key back the event table up).
 
-    Returns ``"credited"``, or ``"duplicate"`` when the event key was
-    already recorded.  The replay is detected by the INSERT itself:
+    Returns ``"credited"``, ``"duplicate"`` when the event key was
+    already recorded, or ``"capped"`` (nothing written) when the
+    optional daily cap is full.  The replay is detected by the INSERT itself:
     ``ON CONFLICT(event_key) DO NOTHING`` leaves the existing row
     untouched and reports ``rowcount == 0``, so the wallet and the
     ledger are never even attempted for a replay and nothing has to
@@ -682,6 +748,7 @@ def grant_reward(event: RewardEvent) -> str:
     can never move a balance and a replay can never credit twice.
     """
     amount_units = reward_amount_units()  # raises if not configured
+    cap = reward_daily_cap()
     _ensure_user_exists(event.user_id)
     with db.get_connection() as conn:
         cursor = conn.execute(
@@ -703,6 +770,15 @@ def grant_reward(event: RewardEvent) -> str:
                 "Adsun reward replay ignored: user=%s", event.user_id
             )
             return "duplicate"
+        # Checked after the insert, which holds SQLite's write lock:
+        # concurrent callbacks cannot both slip under the cap.  The
+        # count includes this event.
+        if cap is not None and _recent_reward_count(conn, event.user_id) > cap:
+            conn.rollback()
+            logger.warning(
+                "Adsun daily cap reached: user=%s", event.user_id
+            )
+            return "capped"
         wallet.ensure_wallet(event.user_id, connection=conn)
         wallet.credit_units(
             event.user_id, amount_units, connection=conn
