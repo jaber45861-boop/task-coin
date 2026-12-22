@@ -162,6 +162,13 @@ MINIAPP_AUTH_MAX_AGE=86400
 
 # ── اختياري: سعر الصرف ────────────────────────────────
 # COINGECKO_API_KEY=<...>
+
+# ── اختياري: إعلانات Adsun (انظر docs/operations/adsun.md) ──
+# ADSUN_REWARD_SECRET=<RANDOM_SECRET>
+# ADSUN_REWARD_AMOUNT=<0.05>
+# ADSUN_MINIAPP_BLOCK_ID=<...>
+# ADSUN_BOT_BLOCK_ID=<...>
+# ADSUN_API_TOKEN=<...>
 ```
 
 توليد مفتاح Fernet إن لزم:
@@ -273,6 +280,17 @@ server {
 
     # HSTS فقط بعد نجاح الشهادة (لا preload افتراضيًا)
     add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+
+    # رابط مكافآت Adsun يحمل السر في الـ query — لا يُكتب في access.log
+    location = /api/adsun/reward {
+        access_log off;
+        proxy_pass         http://127.0.0.1:5000;
+        proxy_http_version 1.1;
+        proxy_set_header   Host              $host;
+        proxy_set_header   X-Real-IP         $remote_addr;
+        proxy_set_header   X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header   X-Forwarded-Proto $scheme;
+    }
 
     location / {
         proxy_pass         http://127.0.0.1:5000;

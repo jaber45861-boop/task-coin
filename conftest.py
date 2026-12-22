@@ -49,6 +49,20 @@ def task_request_rate_limit_isolated():
 
 
 @pytest.fixture(autouse=True)
+def adsun_failed_callback_window_isolated():
+    """Start (and end) every test with an empty bad-secret window.
+
+    ``adsun_rate_limit`` is in-process state, so wrong-secret calls in
+    one test must never throttle the next (the module is stdlib-only).
+    """
+    from adsun_rate_limit import reset
+
+    reset()
+    yield
+    reset()
+
+
+@pytest.fixture(autouse=True)
 def official_channel_disabled_by_default(monkeypatch):
     """Official-channel publishing stays OFF for every test.
 
