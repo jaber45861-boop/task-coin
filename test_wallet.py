@@ -741,6 +741,12 @@ class TestScopePolicy(WalletTestBase):
         gold accents with the client's own button colour — and now only
         syncs the light/dark flag plus the client chrome colour
         (presentation only, no wallet behaviour).
+        The Adsun Mini App SDK ad adds its surface in
+        ``miniapp/js/adsun.js`` (the existing ad card now runs the ad
+        in a sandboxed frame) and the ``.adsun-*`` styles in
+        ``miniapp/css/app.css`` — it only displays the balance the
+        server reports after its own verification; no wallet
+        behaviour.
         Every other Mini App file must stay byte-identical.
         """
         repo_root = os.path.dirname(os.path.abspath(__file__))
@@ -768,6 +774,7 @@ class TestScopePolicy(WalletTestBase):
             "miniapp/js/wallet-data.js",  # real balance from GET /api/me (approved fix)
             "miniapp/js/wallet.js",     # «رصيدك الحالي» card fills on balance arrival
             "miniapp/js/telegram.js",   # brand theme: keep the fixed palette
+            "miniapp/js/adsun.js",      # rewarded ad card (sandboxed SDK frame)
         }
         changed = {
             # porcelain line: 2 status chars + 1 space + path — parse

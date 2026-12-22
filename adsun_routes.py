@@ -1,9 +1,14 @@
 """
-Adsun Mini App routes (ad request + Reward URL callback)
-========================================================
+Adsun Mini App routes (ads + Reward URL callback)
+=================================================
 
-Two endpoints on the single production application:
+Four endpoints on the single production application:
 
+- ``GET /api/adsun/miniapp`` — initData-authenticated, read-only: is
+  the in-app (SDK) ad enabled, its block id, and the caller's recorded
+  Mini App reward count + balance.
+- ``GET /api/adsun/frame`` — the sandboxed document that runs the
+  official Adsun SDK (see ``adsun_frame``); carries no user data.
 - ``POST /api/adsun/request`` — the "شاهد إعلان" button.  Identity
   comes ONLY from the verified Telegram initData header (the same
   ``miniapp_auth.validate_init_data`` HMAC every other blueprint
@@ -35,8 +40,9 @@ from __future__ import annotations
 import logging
 import os
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, Response, jsonify, request
 
+import adsun_frame
 import adsun_service
 import db
 import miniapp_auth
@@ -125,6 +131,44 @@ def _callback_response(result):
     return response, status
 
 
+# ── GET /api/adsun/miniapp — in-app ad state (read-only) ────────────
+
+
+@adsun_bp.get("/api/adsun/miniapp")
+def miniapp_state():
+    """In-app ad switch + the server's view of the caller's rewards."""
+    user = _authenticate()
+    if user is None:
+        return _error("unauthenticated", _MSG_UNAUTHENTICATED, 401)
+    if not adsun_service.is_configured_for_miniapp():
+        return jsonify({"ok": True, "enabled": False}), 200
+    user_id = _ensure_user(user)
+    try:
+        state = adsun_service.miniapp_state(user_id)
+    except Exception:
+        logger.exception("Adsun Mini App state failed: user=%s", user_id)
+        return _error("server_error", _MSG_SERVICE, 500)
+    return jsonify({"ok": True, "enabled": True, **state}), 200
+
+
+# ── GET /api/adsun/frame — the isolated SDK document ────────────────
+
+
+@adsun_bp.get("/api/adsun/frame")
+def miniapp_frame():
+    """Serve the SDK host document with its own sandboxing CSP.
+
+    No authentication: the document holds no data.  The app page hands
+    it the launch data (without ``hash``) through ``postMessage``.
+    """
+    if not adsun_service.is_configured_for_miniapp():
+        return _error("not_configured", _MSG_SERVICE, 404)
+    response = Response(adsun_frame.DOCUMENT, mimetype="text/html")
+    response.headers["Content-Security-Policy"] = adsun_frame.CSP
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 # ── POST /api/adsun/request ─────────────────────────────────────────
 
 
@@ -209,7 +253,7 @@ def reward_callback():
         event = adsun_service.parse_reward_callback(
             request.args,
             secret=adsun_service.reward_secret(),
-            expected_block=adsun_service.bot_block_id(),
+            expected_block=adsun_service.reward_block_ids(),
         )
     except adsun_service.RewardCallbackError as exc:
         # Log the stable code only — never the query string (it

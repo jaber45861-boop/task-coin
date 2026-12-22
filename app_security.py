@@ -1,7 +1,7 @@
 """HTTP defence-in-depth for the Mini App Flask applications.
 
-Two things every response of the Mini App (the static shell *and* the
-JSON API) must carry, applied in one place so a future blueprint cannot
+Protections every response of the Mini App (the static shell *and* the
+JSON API) gets, applied in one place so a future blueprint cannot
 forget them:
 
 1. **Security response headers** — a strict Content-Security-Policy
@@ -10,6 +10,9 @@ forget them:
 2. **A bounded request body** (``MAX_CONTENT_LENGTH``) — the proof upload
    endpoints read multipart files into memory, and without a cap a single
    large request can exhaust the worker pool.
+3. **No query-string credentials in the request log** — the Werkzeug
+   server logs full request lines, and the Adsun Reward URL carries its
+   shared secret in the query (``serve_miniapp.py`` uses that server).
 
 Deliberate omissions, with reasons:
 
@@ -26,6 +29,7 @@ Deliberate omissions, with reasons:
 from __future__ import annotations
 
 import logging
+import re
 
 from flask import Flask, jsonify, request
 
@@ -39,7 +43,7 @@ MAX_CONTENT_LENGTH = 8 * 1024 * 1024
 #: Origins allowed to embed the Mini App.  Telegram Web hosts it in an
 #: iframe; the native clients use a WebView where ``frame-ancestors``
 #: does not apply.
-_FRAME_ANCESTORS = (
+FRAME_ANCESTORS = (
     "https://web.telegram.org",
     "https://telegram.org",
     "https://*.telegram.org",
@@ -61,7 +65,7 @@ CSP_POLICY = "; ".join(
         "object-src 'none'",
         "base-uri 'self'",
         "form-action 'self'",
-        "frame-ancestors " + " ".join(_FRAME_ANCESTORS),
+        "frame-ancestors " + " ".join(FRAME_ANCESTORS),
     )
 )
 
@@ -75,6 +79,30 @@ SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
 )
 
 _API_PREFIX = "/api/"
+
+#: Query parameters that are credentials: the Adsun reward secret
+#: (``key``/``secret``) and the ``initData`` query fallback.
+_SECRET_QUERY = re.compile(
+    r"([?&](?:key|secret|initData)=)[^&\s\"\x1b]+", re.IGNORECASE
+)
+
+
+class _RedactQuerySecrets(logging.Filter):
+    """Mask credential query values before a request line is logged."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            record.args = tuple(
+                _SECRET_QUERY.sub(r"\1[redacted]", arg)
+                if isinstance(arg, str) else arg
+                for arg in record.args
+            )
+        if isinstance(record.msg, str):
+            record.msg = _SECRET_QUERY.sub(r"\1[redacted]", record.msg)
+        return True
+
+
+_REDACT_QUERY_SECRETS = _RedactQuerySecrets()
 
 
 def _is_api_path(path: str) -> bool:
@@ -94,6 +122,9 @@ def install_security_headers(app: Flask) -> Flask:
     # defines ``MAX_CONTENT_LENGTH`` (as ``None`` = unbounded).
     if app.config.get("MAX_CONTENT_LENGTH") is None:
         app.config["MAX_CONTENT_LENGTH"] = MAX_CONTENT_LENGTH
+
+    # addFilter ignores a filter that is already attached.
+    logging.getLogger("werkzeug").addFilter(_REDACT_QUERY_SECRETS)
 
     @app.after_request
     def _security_headers(response):  # noqa: ANN001 - Flask hook signature

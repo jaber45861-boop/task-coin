@@ -3,9 +3,15 @@ Adsun rewarded-ad integration (fetch + verified reward callback)
 ================================================================
 
 Publisher-side integration for the "شاهد إعلان واربح" card, following
-the official Adsun docs (https://adsun.io/documentation):
+the official Adsun docs (https://adsun.io/documentation).  Two ad
+paths share ONE reward path:
 
-- **Ad request** — ``GET https://api.adsun.io/advbot`` with
+- **Mini App SDK** — when ``ADSUN_MINIAPP_BLOCK_ID`` is configured the
+  official SDK runs in the sandboxed frame from ``adsun_frame`` (never
+  in the app page).  The browser only learns that block id; this
+  module answers :func:`miniapp_state` so the card can tell when the
+  SERVER has recorded the reward.
+- **Ad request** (bot delivery) — ``GET https://api.adsun.io/advbot`` with
   ``tgid`` (the AUTHENTICATED Telegram user id — never client input),
   ``blockid`` (number only), ``language`` (the user's persisted
   language) and ``token`` (``ADSUN_API_TOKEN``).  ``200`` = an ad
@@ -28,8 +34,10 @@ Hard rules:
 
 - no secret (token / reward secret) is ever echoed in a response,
   an exception message or a log line;
-- the frontend never sees any Adsun configuration — only this
-  server calls Adsun;
+- the only Adsun setting the browser ever receives is the Mini App
+  block id (public by design — the SDK needs it); the publisher
+  token, the reward secret and the amount stay server-side;
+- only the Reward URL callback credits money — no browser event can;
 - nothing here touches deposits, withdrawals or any other money
   path; the credit reuses ``wallet.credit_units`` +
   ``LedgerService.record_credit`` (the existing financial authority);
@@ -153,6 +161,27 @@ def bot_block_id() -> str:
     return ""
 
 
+def miniapp_block_id() -> str:
+    """Adsun Reward block used by the Mini App SDK (digits only).
+
+    Separate from :func:`bot_block_id`; unset or malformed means the
+    in-app ad is off and the card keeps the bot delivery path.
+    """
+    value = _env("ADSUN_MINIAPP_BLOCK_ID")
+    if value and value.isdigit():
+        return value
+    return ""
+
+
+def reward_block_ids() -> tuple[str, ...]:
+    """Every block id the Reward URL accepts (bot and/or Mini App)."""
+    return tuple(
+        dict.fromkeys(
+            block for block in (bot_block_id(), miniapp_block_id()) if block
+        )
+    )
+
+
 def reward_secret() -> str:
     """Shared ``key`` secret for the Reward URL — NEVER logged."""
     return _env("ADSUN_REWARD_SECRET")
@@ -189,13 +218,41 @@ def is_configured_for_ads() -> bool:
 
 def is_configured_for_reward() -> bool:
     """True when callbacks can be verified AND credited."""
-    if not (reward_secret() and bot_block_id()):
+    if not (reward_secret() and reward_block_ids()):
         return False
     try:
         reward_amount_units()
     except AdsunNotConfiguredError:
         return False
     return True
+
+
+def is_configured_for_miniapp() -> bool:
+    """True when an in-app ad may be offered: a block AND a way to reward."""
+    return bool(miniapp_block_id()) and is_configured_for_reward()
+
+
+# ── Mini App state (read-only) ──────────────────────────────────────
+
+
+def miniapp_state(user_id: int) -> dict:
+    """What the in-app card needs to confirm a reward — reads only.
+
+    ``rewardCount`` counts the Mini App rewards the SERVER has recorded
+    for this user; the card shows success only once it grows.
+    ``balance`` is the current available USDT balance.
+    """
+    with db.get_connection() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM adsun_reward_events "
+            "WHERE user_id = ? AND block_id = ?",
+            (int(user_id), miniapp_block_id()),
+        ).fetchone()
+    return {
+        "blockId": miniapp_block_id(),
+        "rewardCount": int(row[0]),
+        "balance": format(wallet.balance_of(int(user_id)), "f"),
+    }
 
 
 # ── Clock (single seam so tests can control time) ────────────────────
@@ -513,7 +570,7 @@ def parse_reward_callback(
     args: Mapping[str, object],
     *,
     secret: str,
-    expected_block: str,
+    expected_block: str | tuple[str, ...],
 ) -> RewardEvent:
     """Validate the Reward URL query — the official plain-GET contract.
 
@@ -526,7 +583,8 @@ def parse_reward_callback(
         ``key``     — shared secret (Adsun's documented name,
                       PRIORITY) ; ``secret`` accepted as alias
         ``userid``/``user``      — Telegram user id (digits)
-        ``block``/``blockId``    — our block id
+        ``block``/``blockId``    — one of our block ids
+                                   (``expected_block``)
         ``timestamp``/``ts``     — Unix seconds of the reward event
     """
     if not secret:
@@ -545,8 +603,13 @@ def parse_reward_callback(
         raise RewardCallbackError("invalid_user", 400)
     user_id = int(raw_user)
 
+    accepted = (
+        (str(expected_block),)
+        if isinstance(expected_block, str)
+        else tuple(expected_block)
+    )
     raw_block = _arg(args, "block", "blockId")
-    if not raw_block or raw_block != str(expected_block):
+    if not raw_block or raw_block not in accepted:
         raise RewardCallbackError("invalid_block", 400)
 
     raw_ts = _arg(args, "timestamp", "ts")
@@ -561,9 +624,9 @@ def parse_reward_callback(
 
     return RewardEvent(
         user_id=user_id,
-        block_id=str(expected_block),
+        block_id=raw_block,
         reward_timestamp=reward_timestamp,
-        event_key=f"adsun:{expected_block}:{user_id}:{reward_timestamp}",
+        event_key=f"adsun:{raw_block}:{user_id}:{reward_timestamp}",
     )
 
 

@@ -1407,6 +1407,52 @@ body[data-page="profile"] .app-content {
     color: var(--success-color);
 }
 
+.tasks-notice-info {
+    background-color: rgba(245, 196, 81, 0.08);
+    border: 1px solid rgba(245, 196, 81, 0.35);
+    color: var(--accent-color);
+}
+
+/* ── In-app ad (sandboxed frame) ─────────────────────────────── */
+.adsun-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 1000;
+    background-color: #000;
+}
+
+.adsun-frame {
+    display: block;
+    width: 100%;
+    height: 100%;
+    border: 0;
+}
+
+.adsun-cover {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background-color: var(--bg-color);
+    color: var(--text-color);
+    font-size: 14px;
+}
+
+.adsun-cancel {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: calc(24px + var(--safe-area-bottom));
+    width: max-content;
+    margin: 0 auto;
+}
+
+.adsun-cover[hidden],
+.adsun-cancel[hidden] {
+    display: none;
+}
+
 /* ── Task list & cards ───────────────────────────────────────── */
 .tasks-list {
     display: flex;
