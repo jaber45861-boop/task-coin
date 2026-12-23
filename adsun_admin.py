@@ -178,8 +178,8 @@ def _delivery_text() -> str:
     return "غير مهيأة على الخادم ⚠️"
 
 
-def _interstitial_text() -> str:
-    block = adsun_service.interstitial_block_id()
+def _placement_text(placement: str) -> str:
+    block = adsun_service.placement_block_id(placement)
     if not block:
         return "غير مهيأ"
     return f"{block} (Interstitial — بلا مكافأة)"
@@ -205,7 +205,8 @@ def panel_text() -> str:
         f"{_current_text(ps.ADSUN_DAILY_REWARD_LIMIT)}",
         "",
         f"طريقة العرض: {_delivery_text()}",
-        f"إعلان الدخول: {_interstitial_text()}",
+        f"إعلان الدخول: {_placement_text('miniapp_entry')}",
+        f"إعلان السحب: {_placement_text('withdrawal_click')}",
         f"استقبال المكافآت من Adsun: {_callback_text()}",
     ]
     if adsun_service.miniapp_block_is_interstitial():

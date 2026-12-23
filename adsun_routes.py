@@ -7,9 +7,10 @@ Five endpoints on the single production application:
 - ``GET /api/adsun/miniapp`` — initData-authenticated, read-only: is
   the in-app (SDK) ad enabled, its block id, and the caller's recorded
   Mini App reward count + balance.
-- ``GET /api/adsun/interstitial`` — initData-authenticated, read-only:
-  the Interstitial the Mini App shows when it opens.  Independent of
-  every rewarded path; nothing is recorded or paid.
+- ``GET /api/adsun/interstitial[/<placement>]`` — initData-
+  authenticated, read-only: the Interstitial block of one placement
+  (``miniapp_entry``, the default, or ``withdrawal_click``).
+  Independent of every rewarded path; nothing is recorded or paid.
 - ``GET /api/adsun/frame`` — the sandboxed document that runs the
   official Adsun SDK (see ``adsun_frame``); carries no user data.
 - ``POST /api/adsun/request`` — the "شاهد إعلان" button.  Identity
@@ -170,20 +171,27 @@ def miniapp_state():
     return jsonify({"ok": True, "enabled": True, **state, **switches}), 200
 
 
-# ── GET /api/adsun/interstitial — the entry ad (read-only) ──────────
+# ── GET /api/adsun/interstitial[/<placement>] — read-only ───────────
 
 
 @adsun_bp.get("/api/adsun/interstitial")
-def interstitial_state():
-    """The Interstitial block to show when the Mini App opens, if any."""
+@adsun_bp.get("/api/adsun/interstitial/<placement>")
+def interstitial_state(placement: str = "miniapp_entry"):
+    """The Interstitial block a placement should show now, if any.
+
+    Without a name it is the entry ad's (``miniapp_entry``).  Each
+    placement is configured on its own; nothing here writes anything.
+    """
     if _authenticate() is None:
         return _error("unauthenticated", _MSG_UNAUTHENTICATED, 401)
-    if not adsun_service.is_configured_for_interstitial():
+    if placement not in adsun_service.PLACEMENT_BLOCK_SETTINGS:
+        return _error("unknown_placement", _MSG_SERVICE, 404)
+    if not adsun_service.is_configured_for_placement(placement):
         return jsonify({"ok": True, "enabled": False}), 200
     return jsonify({
         "ok": True,
         "enabled": True,
-        "blockId": adsun_service.interstitial_block_id(),
+        "blockId": adsun_service.placement_block_id(placement),
     }), 200
 
 

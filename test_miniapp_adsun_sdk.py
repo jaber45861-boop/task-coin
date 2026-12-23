@@ -13,6 +13,9 @@ entry interstitial's tests, ``test_miniapp_entry_ad``, share it):
   ``hash``, and nothing from the frame credits money: success is shown
   only after the server reports the new reward
 
+The interstitial placements' tests (``test_miniapp_withdrawal_ad``)
+share this fake browser too.
+
 Run:
     python -m pytest test_miniapp_adsun_sdk.py -q
 """
@@ -30,6 +33,7 @@ import pytest
 from test_miniapp_auth import _make_init_data
 
 ADSUN_JS = Path("miniapp/js/adsun.js")
+PLACEMENTS_JS = Path("miniapp/js/ad-placements.js")
 ENTRY_JS = Path("miniapp/js/entry-ad.js")
 APP_JS = Path("miniapp/js/app.js")
 FRAME_JS = Path("adsun_frame.js")
@@ -124,6 +128,11 @@ class El {
             el.setAttribute('data-testid', m[2]);
             el.textContent = m[3].trim();
             el.hidden = /\shidden[\s>]/.test(m[0]);
+            for (const [, name, value] of
+                    m[0].matchAll(/\s(class|data-[\w-]+)="([^"]*)"/g)) {
+                if (name === 'class') el.className = value;
+                else el.dataset[name.slice(5)] = value;
+            }
             this.appendChild(el);
         }
     }
@@ -139,6 +148,16 @@ class El {
     querySelector(selector) {
         const testid = selector.match(/^\[data-testid="([^"]+)"\]$/)[1];
         return this.all(testid)[0] || null;
+    }
+    querySelectorAll(selector) {           // `.class` only
+        const name = selector.match(/^\.([\w-]+)$/)[1];
+        const found = [];
+        const walk = (node) => node.children.forEach((child) => {
+            if (child.className.split(/\s+/).includes(name)) found.push(child);
+            walk(child);
+        });
+        walk(this);
+        return found;
     }
 }
 
@@ -190,6 +209,8 @@ function appPage(routes) {
         open: (u) => opened.push(['window.open', u])
     };
     vm.runInContext(input.adsunJs + '\n;globalThis.__Adsun = Adsun;', ctx);
+    vm.runInContext(input.placementsJs
+        + '\n;globalThis.__AdPlacements = AdPlacements;', ctx);
     vm.runInContext(input.entryJs + '\n;globalThis.__EntryAd = EntryAd;', ctx);
     const slot = body.appendChild(new El('div'));
     ctx.__Adsun.mount(slot);
@@ -335,7 +356,8 @@ scenario(appPage, sdkFrame, advance, flush, input, vm).then(
 """
 
 
-def _run(scenario: str) -> dict:
+def _run(scenario: str, **sources: Path) -> dict:
+    """Run *scenario*; extra *sources* files arrive as ``input.<name>``."""
     if shutil.which("node") is None:
         pytest.skip("node is not available")
     without_hash = "&".join(
@@ -345,12 +367,15 @@ def _run(scenario: str) -> dict:
         ["node", "-e", _HARNESS],
         input=json.dumps({
             "adsunJs": ADSUN_JS.read_text(encoding="utf-8"),
+            "placementsJs": PLACEMENTS_JS.read_text(encoding="utf-8"),
             "entryJs": ENTRY_JS.read_text(encoding="utf-8"),
             "appJs": APP_JS.read_text(encoding="utf-8"),
             "frameJs": FRAME_JS.read_text(encoding="utf-8"),
             "initData": INIT_DATA,
             "frameInitData": without_hash,
             "scenario": scenario,
+            **{name: path.read_text(encoding="utf-8")
+               for name, path in sources.items()},
         }),
         capture_output=True,
         text=True,

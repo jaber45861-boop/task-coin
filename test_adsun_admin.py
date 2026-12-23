@@ -233,6 +233,20 @@ class TestSection:
         assert "طريقة العرض: رسالة من البوت" in text
         assert adsun_admin.MISPLACED_BLOCK_NOTE in text
 
+    def test_panel_shows_the_withdrawal_placement_on_its_own_line(
+        self, env, monkeypatch
+    ):
+        monkeypatch.delenv("ADSUN_WITHDRAWAL_INTERSTITIAL_BLOCK_ID",
+                           raising=False)
+        text, _ = _view(_press(_Context(), "adsun"))
+        assert "إعلان السحب: غير مهيأ" in text
+
+        monkeypatch.setenv("ADSUN_WITHDRAWAL_INTERSTITIAL_BLOCK_ID",
+                           "int-51000")
+        text, _ = _view(_press(_Context(), "adsun"))
+        assert "إعلان السحب: int-51000 (Interstitial — بلا مكافأة)" in text
+        assert "إعلان الدخول: غير مهيأ" in text
+
     def test_back_returns_to_the_control_center(self, env):
         context = _Context()
         _press(context, "adsun:edit:amount")

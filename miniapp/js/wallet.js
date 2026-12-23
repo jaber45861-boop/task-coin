@@ -151,6 +151,10 @@ const Wallet = (() => {
      *   • 'deposit'  → DepositUI.open()  — the deposit panel
      *     (deposit.js); the backend owns every deposit rule.
      *
+     * «السحب» first runs the `withdrawal_click` ad placement
+     * (ad-placements.js), on every press; the form opens once that
+     * attempt is over, whatever its outcome.
+     *
      * UI-only: no fetch, no amount parsing, no money handling, no
      * duplicated rules.  Returns true when an action was dispatched,
      * false for an unknown action (or a missing module).
@@ -158,7 +162,14 @@ const Wallet = (() => {
     function openAction(action) {
         if (action === 'withdraw'
                 && typeof WithdrawalUI !== 'undefined') {
-            WithdrawalUI.open();
+            const openForm = () => WithdrawalUI.open();
+            // The ad is never a condition: without the manager the
+            // form opens straight away.
+            if (typeof AdPlacements !== 'undefined') {
+                AdPlacements.run('withdrawal_click', openForm);
+            } else {
+                openForm();
+            }
             return true;
         }
         if (action === 'deposit'

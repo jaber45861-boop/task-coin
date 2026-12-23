@@ -751,6 +751,10 @@ class TestScopePolicy(WalletTestBase):
         ``miniapp/js/entry-ad.js`` (plus its script tag and the
         ``.entry-ad*`` styles) — it blocks the app while the ad runs
         and never touches money.
+        The Ad Placement Manager, ``miniapp/js/ad-placements.js``,
+        runs every interstitial (entry and «السحب», whose button in
+        ``wallet.js`` now opens the form after it) and never touches
+        money either.
         Every other Mini App file must stay byte-identical.
         """
         repo_root = os.path.dirname(os.path.abspath(__file__))
@@ -780,6 +784,7 @@ class TestScopePolicy(WalletTestBase):
             "miniapp/js/telegram.js",   # brand theme: keep the fixed palette
             "miniapp/js/adsun.js",      # rewarded ad card (sandboxed SDK frame)
             "miniapp/js/entry-ad.js",   # entry interstitial (never pays)
+            "miniapp/js/ad-placements.js",  # interstitial placements (never pay)
         }
         changed = {
             # porcelain line: 2 status chars + 1 space + path — parse

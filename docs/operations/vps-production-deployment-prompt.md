@@ -171,6 +171,8 @@ MINIAPP_AUTH_MAX_AGE=86400
 # ADSUN_API_TOKEN=<...>
 # إعلان تلقائي عند دخول التطبيق، بلا مكافأة (القسم 9):
 # ADSUN_INTERSTITIAL_BLOCK_ID=int-50577
+# إعلان عند الضغط على «السحب»، بلا مكافأة (القسم 10):
+# ADSUN_WITHDRAWAL_INTERSTITIAL_BLOCK_ID=int-50577
 # اختياري: مكافأة داخل التطبيق ببلوك Reward (أرقام فقط):
 # ADSUN_MINIAPP_BLOCK_ID=<...>
 ```
