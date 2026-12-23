@@ -1,0 +1,409 @@
+"""
+Adsun Mini App SDK — server side
+================================
+
+The in-app (SDK) ad shares the existing Reward URL: these tests pin
+that the Mini App block is accepted next to the bot block, that only a
+verified server-to-server callback ever credits (once, with ledger),
+that the SDK document is sandboxed away from the app page, and that the
+bot delivery path keeps using its own block.
+
+Run:
+    python -m pytest test_adsun_miniapp.py -q
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import concurrent.futures
+import hashlib
+import json
+import logging
+import threading
+import time
+import urllib.parse
+import urllib.request
+
+import pytest
+from werkzeug.serving import make_server
+
+import adsun_frame
+import adsun_service
+import app_security
+import db
+import serve_miniapp
+import wallet
+
+from test_miniapp_auth import _TEST_BOT_TOKEN, _make_init_data
+
+# Test-only values — never production secrets.
+INIT_DATA_HEADER = "X-Telegram-Init-Data"
+USER_A = 5501
+USER_B = 5502
+BOT_BLOCK = "50001"
+MINI_BLOCK = "50563"
+TOKEN = "pub-token-test-value"
+SECRET = "reward-secret-test-value"
+AMOUNT_UNITS = 5_000_000  # 0.05 USDT
+
+
+@pytest.fixture
+def env(monkeypatch, tmp_path):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", _TEST_BOT_TOKEN)
+    monkeypatch.setenv("ADSUN_API_TOKEN", TOKEN)
+    monkeypatch.setenv("ADSUN_BOT_BLOCK_ID", BOT_BLOCK)
+    monkeypatch.setenv("ADSUN_MINIAPP_BLOCK_ID", MINI_BLOCK)
+    monkeypatch.setenv("ADSUN_REWARD_SECRET", SECRET)
+    monkeypatch.setenv("ADSUN_REWARD_AMOUNT", "0.05")
+    db_path = str(tmp_path / "adsun_miniapp.db")
+    monkeypatch.setattr(db, "DB_PATH", db_path)
+    db.init_db(db_path)
+    db.register_user(USER_A, "alice", "Alice")
+    adsun_service.reset_request_state()
+    yield db_path
+    adsun_service.reset_request_state()
+
+
+@pytest.fixture
+def client(env):
+    serve_miniapp.app.config["TESTING"] = True
+    return serve_miniapp.app.test_client()
+
+
+def _auth(user_id: int = USER_A, **kwargs) -> dict:
+    return {INIT_DATA_HEADER: _make_init_data(user_id=user_id, **kwargs)}
+
+
+def _callback(block: str, *, user_id: int = USER_A, ts: int | None = None,
+              key: str | None = SECRET) -> str:
+    params = {
+        "userid": str(user_id),
+        "block": block,
+        "timestamp": str(int(time.time()) if ts is None else ts),
+    }
+    if key is not None:
+        params["key"] = key
+    return "/api/adsun/reward?" + urllib.parse.urlencode(params)
+
+
+def _state(client, user_id: int = USER_A) -> dict:
+    response = client.get("/api/adsun/miniapp", headers=_auth(user_id))
+    assert response.status_code == 200
+    return response.get_json()
+
+
+def _rows(sql: str) -> list:
+    with db.get_connection() as conn:
+        return [dict(row) for row in conn.execute(sql).fetchall()]
+
+
+def _events() -> list:
+    return _rows("SELECT * FROM adsun_reward_events ORDER BY id")
+
+
+def _ledger() -> list:
+    return _rows("SELECT * FROM ledger ORDER BY id")
+
+
+def _units(user_id: int = USER_A) -> int:
+    return wallet.wallet_units(user_id).available_units
+
+
+# ── In-app state endpoint ───────────────────────────────────────────
+
+
+class TestMiniAppState:
+
+    def test_requires_verified_init_data(self, client):
+        expired = _auth(auth_date=int(time.time()) - 2 * 86_400)
+        hashless = _auth(include_hash=False)
+        for headers in ({}, {INIT_DATA_HEADER: "forged"}, expired, hashless):
+            response = client.get("/api/adsun/miniapp", headers=headers)
+            assert response.status_code == 401
+            assert response.get_json()["error"] == "unauthenticated"
+
+    def test_enabled_state_exposes_only_public_settings(self, client):
+        response = client.get("/api/adsun/miniapp", headers=_auth())
+        assert response.get_json() == {
+            "ok": True,
+            "enabled": True,
+            "blockId": MINI_BLOCK,
+            "rewardCount": 0,
+            "balance": "0.00000000",
+        }
+        assert response.headers["Cache-Control"] == "no-store"
+        body = response.get_data(as_text=True)
+        assert SECRET not in body and TOKEN not in body
+
+    @pytest.mark.parametrize("name, value", [
+        ("ADSUN_MINIAPP_BLOCK_ID", None),
+        ("ADSUN_MINIAPP_BLOCK_ID", "int-50563"),
+        ("ADSUN_REWARD_SECRET", None),
+        ("ADSUN_REWARD_AMOUNT", None),
+    ])
+    def test_disabled_without_block_or_reward_path(
+        self, client, monkeypatch, name, value
+    ):
+        if value is None:
+            monkeypatch.delenv(name)
+        else:
+            monkeypatch.setenv(name, value)
+        assert _state(client) == {"ok": True, "enabled": False}
+
+    def test_reading_state_never_changes_money(self, client):
+        client.get(
+            "/api/adsun/miniapp?rewardCount=9&balance=100", headers=_auth()
+        )
+        assert client.post("/api/adsun/miniapp", headers=_auth()
+                           ).status_code == 405
+        assert _units() == 0 and _events() == [] and _ledger() == []
+
+
+# ── Reward URL with both blocks ─────────────────────────────────────
+
+
+class TestRewardBlocks:
+
+    def test_miniapp_block_credits_once_with_ledger(self, client):
+        ts = int(time.time())
+        response = client.get(_callback(MINI_BLOCK, ts=ts))
+        assert response.status_code == 200
+        assert response.get_json()["ok"] is True
+
+        key = f"adsun:{MINI_BLOCK}:{USER_A}:{ts}"
+        assert _units() == AMOUNT_UNITS
+        [event] = _events()
+        assert (event["event_key"], event["block_id"]) == (key, MINI_BLOCK)
+        [entry] = _ledger()
+        assert entry["entry_type"] == "credit"
+        assert entry["amount_units"] == AMOUNT_UNITS
+        assert entry["reference_id"] == key
+        state = _state(client)
+        assert state["rewardCount"] == 1
+        assert state["balance"] == "0.05000000"
+
+    def test_bot_block_still_credits(self, client):
+        assert client.get(_callback(BOT_BLOCK)).status_code == 200
+        assert _units() == AMOUNT_UNITS
+        assert _events()[0]["block_id"] == BOT_BLOCK
+        # Bot rewards are not in-app views, but the balance is real.
+        state = _state(client)
+        assert state["rewardCount"] == 0
+        assert state["balance"] == "0.05000000"
+
+    @pytest.mark.parametrize("block", ["99999", "50513", "505630", ""])
+    def test_wrong_block_is_rejected(self, client, block):
+        response = client.get(_callback(block))
+        assert response.status_code == 400
+        assert response.get_json()["error"] == "invalid_block"
+        assert _units() == 0 and _events() == [] and _ledger() == []
+
+    def test_miniapp_block_alone_is_enough(self, client, monkeypatch):
+        monkeypatch.delenv("ADSUN_BOT_BLOCK_ID")
+        assert client.get(_callback(MINI_BLOCK)).status_code == 200
+        assert client.get(_callback(BOT_BLOCK)).status_code == 400
+        assert _units() == AMOUNT_UNITS
+
+    def test_unconfigured_miniapp_block_is_rejected(
+        self, client, monkeypatch
+    ):
+        monkeypatch.delenv("ADSUN_MINIAPP_BLOCK_ID")
+        response = client.get(_callback(MINI_BLOCK))
+        assert response.status_code == 400
+        assert response.get_json()["error"] == "invalid_block"
+        assert _units() == 0
+
+    def test_unauthenticated_callback_is_rejected(self, client):
+        for url in (_callback(MINI_BLOCK, key=None),
+                    _callback(MINI_BLOCK, key="guess")):
+            # Even a signed-in Mini App user cannot credit themselves.
+            response = client.get(url, headers=_auth())
+            assert response.status_code == 403
+        assert client.post(_callback(MINI_BLOCK)).status_code == 405
+        assert _units() == 0 and _events() == [] and _ledger() == []
+
+    @pytest.mark.parametrize("offset", [-31 * 86_400, 3_600])
+    def test_stale_or_future_callback_is_rejected(self, client, offset):
+        response = client.get(
+            _callback(MINI_BLOCK, ts=int(time.time()) + offset)
+        )
+        assert response.status_code == 400
+        assert response.get_json()["error"] == "invalid_timestamp"
+        assert _units() == 0
+
+    def test_replayed_callback_credits_once(self, client):
+        url = _callback(MINI_BLOCK)
+        assert client.get(url).get_json()["ok"] is True
+        replay = client.get(url)
+        assert replay.status_code == 200
+        assert replay.get_json()["duplicate"] is True
+        assert _units() == AMOUNT_UNITS
+        assert len(_events()) == 1 and len(_ledger()) == 1
+        assert _state(client)["rewardCount"] == 1
+
+    def test_reward_count_is_per_user(self, client):
+        db.register_user(USER_B, "bob", "Bob")
+        assert client.get(_callback(MINI_BLOCK, user_id=USER_B)
+                          ).status_code == 200
+        assert _state(client, USER_A)["rewardCount"] == 0
+        assert _state(client, USER_B)["rewardCount"] == 1
+
+    def test_reward_reaches_the_account_summary(self, client):
+        """Wallet and Profile read GET /api/me: ad money is wallet money."""
+        def me() -> dict:
+            response = client.get("/api/me", headers=_auth())
+            assert response.status_code == 200
+            return response.get_json()
+
+        before = me()
+        assert before["stats"]["earnedUnits"] == 0
+        assert client.get(_callback(MINI_BLOCK)).status_code == 200
+        after = me()
+        assert after["wallet"]["availableUnits"] == AMOUNT_UNITS
+        # Earnings, but never a completed or in-progress task.
+        assert after["stats"] == {
+            "completedTasks": 0,
+            "inProgressTasks": 0,
+            "earnedUnits": AMOUNT_UNITS,
+        }
+
+
+# ── The sandboxed SDK document ──────────────────────────────────────
+
+
+def _directives(policy: str) -> dict:
+    parts = (part.split() for part in policy.split(";") if part.strip())
+    return {words[0]: words[1:] for words in parts}
+
+
+class TestSdkFrame:
+
+    def test_frame_is_absent_while_disabled(self, client, monkeypatch):
+        monkeypatch.delenv("ADSUN_MINIAPP_BLOCK_ID")
+        assert client.get("/api/adsun/frame").status_code == 404
+
+    def test_frame_is_sandboxed_and_pins_its_script(self, client):
+        response = client.get("/api/adsun/frame")
+        assert response.status_code == 200
+        assert response.mimetype == "text/html"
+        assert response.headers["Cache-Control"] == "no-store"
+        csp = _directives(response.headers["Content-Security-Policy"])
+
+        assert csp["sandbox"] == ["allow-scripts"]  # opaque origin
+        assert csp["default-src"] == ["'none'"]
+        body = response.get_data(as_text=True)
+        assert body.count("<script>") == body.count("</script>") == 1
+        script = body.split("<script>", 1)[1].split("</script>", 1)[0]
+        digest = base64.b64encode(
+            hashlib.sha256(script.encode("utf-8")).digest()
+        ).decode()
+        assert csp["script-src"] == [
+            "https://api.adsun.io", f"'sha256-{digest}'"
+        ]
+        assert "'self'" in csp["frame-ancestors"]
+        assert set(app_security.FRAME_ANCESTORS) <= set(csp["frame-ancestors"])
+
+    def test_frame_loads_the_official_sdk_without_secrets(self, client):
+        body = client.get("/api/adsun/frame").get_data(as_text=True)
+        assert adsun_frame.SDK_URL == "https://api.adsun.io/sdk.js"
+        assert f"'{adsun_frame.SDK_URL}'" in body
+        for secret in (SECRET, TOKEN, _TEST_BOT_TOKEN, "ADSUN_"):
+            assert secret not in body
+        # Production mode: the SDK debug flag is never passed.
+        assert "init({ blockId: blockId })" in body
+        assert "debug:" not in body
+
+    def test_app_page_policy_is_unchanged(self, client):
+        for path in ("/", "/js/adsun.js", "/api/adsun/miniapp"):
+            response = client.get(path, headers=_auth())
+            policy = response.headers["Content-Security-Policy"]
+            assert policy == app_security.CSP_POLICY
+            assert "adsun" not in policy
+        assert "sandbox" not in app_security.CSP_POLICY
+
+
+# ── Bot delivery keeps working ──────────────────────────────────────
+
+
+class _Response:
+    status = 200
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+    def read(self):
+        return json.dumps({
+            "text_html": "<b>Ad</b>",
+            "click_url": "https://ads.example/c",
+            "button_name": "Open",
+            "button_reward_name": "Claim",
+            "reward_url": "https://ads.example/r",
+        }).encode()
+
+
+def _scheduler(coroutine):
+    future: concurrent.futures.Future = concurrent.futures.Future()
+    asyncio.run(coroutine)
+    future.set_result(None)
+    return future
+
+
+def test_bot_delivery_still_uses_the_bot_block(client, monkeypatch):
+    requested: list[str] = []
+    sent: list[int] = []
+
+    def urlopen(request, timeout=None):
+        requested.append(request.full_url)
+        return _Response()
+
+    async def sender(chat_id, ad):
+        sent.append(chat_id)
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    adsun_service.bind(sender, _scheduler)
+    try:
+        response = client.post("/api/adsun/request", headers=_auth())
+    finally:
+        adsun_service.unbind()
+    assert response.get_json()["ok"] is True
+    assert sent == [USER_A]
+    query = urllib.parse.parse_qs(urllib.parse.urlparse(requested[0]).query)
+    assert query["blockid"] == [BOT_BLOCK]
+
+
+# ── Secrets stay out of the request log ─────────────────────────────
+
+
+def test_werkzeug_request_log_redacts_credentials(env, caplog):
+    """serve_miniapp.py logs request lines: the query must be masked."""
+    server = make_server("127.0.0.1", 0, serve_miniapp.app)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    init_data = _make_init_data(user_id=USER_A)
+    try:
+        with caplog.at_level(logging.INFO, logger="werkzeug"):
+            base = f"http://127.0.0.1:{server.server_port}"
+            urllib.request.urlopen(base + _callback(MINI_BLOCK), timeout=10)
+            # Flask accepts an encoded parameter name; Werkzeug logs
+            # the decoded path, so the mask must still apply.
+            encoded = _callback(MINI_BLOCK, user_id=USER_B, key=None)
+            urllib.request.urlopen(
+                f"{base}{encoded}&%6Bey={SECRET}", timeout=10
+            )
+            urllib.request.urlopen(
+                base + "/api/adsun/miniapp?initData="
+                + urllib.parse.quote(init_data), timeout=10,
+            )
+    finally:
+        server.shutdown()
+        thread.join(timeout=10)
+    lines = [r.getMessage() for r in caplog.records if r.name == "werkzeug"]
+    text = "\n".join(lines)
+    assert "/api/adsun/reward?userid=" in text  # still a useful log
+    assert "key=[redacted]" in text and "initData=[redacted]" in text
+    assert SECRET not in text
+    assert urllib.parse.parse_qs(init_data)["hash"][0] not in text
