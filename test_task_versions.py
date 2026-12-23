@@ -434,6 +434,14 @@ class TestExactlyOnce:
         _restart(tg)
         assert len(tg.sent) == 6
 
+    def test_resume_on_an_uninitialised_database_is_silent(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """The lifecycle can run before any init_db (token-log tests)."""
+        monkeypatch.setattr(db, "DB_PATH", str(tmp_path / "empty.db"))
+        asyncio.run(tcp.resume_publications())
+        assert caplog.records == []
+
     def test_edit_landing_just_before_the_send_stops_it(self, tg):
         """The publisher saw an approved task, then the edit was saved:
         the claim itself must refuse, not only the earlier check."""

@@ -623,6 +623,14 @@ async def resume_publications(
     being sent again.  Never raises.
     """
     try:
+        with db.get_connection() as conn:
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE type = 'table' AND name = 'task_publications'"
+            ).fetchone() is None:
+                # bot.main() runs init_db first; a database that was
+                # never initialised has nothing to resume.
+                return
         with db.transaction() as conn:
             conn.execute(
                 "UPDATE task_publications SET state = 'uncertain', "
