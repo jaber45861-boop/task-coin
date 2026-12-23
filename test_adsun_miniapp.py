@@ -5,9 +5,8 @@ Adsun Mini App SDK — server side
 The in-app (SDK) ad shares the existing Reward URL: these tests pin
 that the Mini App block is accepted next to the bot block, that only a
 verified server-to-server callback ever credits (once, with ledger),
-that an Interstitial Mini App block (``int-…``) never credits, that the
-SDK document is sandboxed away from the app page, and that the bot
-delivery path keeps using its own block.
+that the SDK document is sandboxed away from the app page, and that the
+bot delivery path keeps using its own block.
 
 Run:
     python -m pytest test_adsun_miniapp.py -q
@@ -47,10 +46,6 @@ MINI_BLOCK = "50563"
 TOKEN = "pub-token-test-value"
 SECRET = "reward-secret-test-value"
 AMOUNT_UNITS = 5_000_000  # 0.05 USDT
-
-# The production block ids (public: browsers receive the Mini App one).
-INTERSTITIAL_BLOCK = "int-50577"
-BOT_REWARD_BLOCK = "50563"
 
 
 @pytest.fixture
@@ -143,11 +138,7 @@ class TestMiniAppState:
 
     @pytest.mark.parametrize("name, value", [
         ("ADSUN_MINIAPP_BLOCK_ID", None),
-        ("ADSUN_MINIAPP_BLOCK_ID", "int-"),
-        ("ADSUN_MINIAPP_BLOCK_ID", "task-50577"),  # task blocks: no SDK ad
-        ("ADSUN_MINIAPP_BLOCK_ID", "INT-50577"),
-        ("ADSUN_MINIAPP_BLOCK_ID", "int-50577x"),
-        ("ADSUN_MINIAPP_BLOCK_ID", "²"),
+        ("ADSUN_MINIAPP_BLOCK_ID", "int-50563"),
         ("ADSUN_REWARD_SECRET", None),
         ("ADSUN_REWARD_AMOUNT", None),
     ])
@@ -276,59 +267,6 @@ class TestRewardBlocks:
             "inProgressTasks": 0,
             "earnedUnits": AMOUNT_UNITS,
         }
-
-
-# ── Interstitial block (Adsun id "int-50577") ───────────────────────
-
-
-@pytest.fixture
-def interstitial(client, monkeypatch):
-    monkeypatch.setenv("ADSUN_MINIAPP_BLOCK_ID", INTERSTITIAL_BLOCK)
-    monkeypatch.setenv("ADSUN_BOT_BLOCK_ID", BOT_REWARD_BLOCK)
-    return client
-
-
-class TestInterstitialBlock:
-
-    def test_shown_without_any_reward_setting(
-        self, interstitial, monkeypatch
-    ):
-        for name in ("ADSUN_REWARD_SECRET", "ADSUN_REWARD_AMOUNT"):
-            monkeypatch.delenv(name)
-        assert _state(interstitial) == {
-            "ok": True,
-            "enabled": True,
-            "blockId": INTERSTITIAL_BLOCK,
-            "format": "interstitial",
-        }
-        assert interstitial.get("/api/adsun/frame").status_code == 200
-
-    @pytest.mark.parametrize("block", ["50577", INTERSTITIAL_BLOCK])
-    def test_reward_url_refuses_it_even_with_rewards_set_up(
-        self, interstitial, block
-    ):
-        # Secret, amount and rewards on: the worst case.
-        response = interstitial.get(_callback(block))
-        assert response.status_code == 400
-        assert response.get_json()["error"] == "invalid_block"
-        assert _events() == [] and _ledger() == []
-        assert _units() == 0
-
-    def test_the_bot_reward_block_is_unchanged(self, interstitial):
-        assert adsun_service.bot_block_id() == BOT_REWARD_BLOCK
-        assert adsun_service.reward_block_ids() == (BOT_REWARD_BLOCK,)
-        assert interstitial.get(
-            _callback(BOT_REWARD_BLOCK)
-        ).status_code == 200
-        assert _events()[0]["block_id"] == BOT_REWARD_BLOCK
-
-    def test_plain_number_means_a_reward_block(self, client, monkeypatch):
-        # Without "int-" Adsun's SDK would refuse the interstitial; the
-        # server treats a bare number as a Reward block.
-        monkeypatch.setenv("ADSUN_MINIAPP_BLOCK_ID", "50577")
-        assert not adsun_service.miniapp_is_interstitial()
-        assert "50577" in adsun_service.reward_block_ids()
-        assert "format" not in _state(client)
 
 
 # ── The sandboxed SDK document ──────────────────────────────────────

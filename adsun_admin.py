@@ -174,18 +174,6 @@ def _delivery_text() -> str:
     return "غير مهيأة على الخادم ⚠️"
 
 
-def _miniapp_block_lines() -> list[str]:
-    """The Mini App block as configured (public: browsers receive it)."""
-    block = adsun_service.miniapp_block_id()
-    if not block:
-        return []
-    if adsun_service.miniapp_is_interstitial():
-        kind = "Interstitial — بلا مكافأة"
-    else:
-        kind = "Reward"
-    return [f"بلوك التطبيق: {block} ({kind})"]
-
-
 def _callback_text() -> str:
     if adsun_service.reward_secret() and adsun_service.reward_block_ids():
         return "مهيأ"
@@ -206,7 +194,6 @@ def panel_text() -> str:
         f"{_current_text(ps.ADSUN_DAILY_REWARD_LIMIT)}",
         "",
         f"طريقة العرض: {_delivery_text()}",
-        *_miniapp_block_lines(),
         f"استقبال المكافآت من Adsun: {_callback_text()}",
     ]
     if ads_on and not rewards_on:

@@ -10,10 +10,7 @@ paths share ONE reward path:
   official SDK runs in the sandboxed frame from ``adsun_frame`` (never
   in the app page).  The browser only learns that block id; this
   module answers :func:`miniapp_state` so the card can tell when the
-  SERVER has recorded the reward.  The id is written the way Adsun's
-  SDK expects it: digits for a Reward block, ``int-`` + digits for an
-  Interstitial block.  An interstitial never pays: no reward is
-  promised, and the Reward URL refuses its block.
+  SERVER has recorded the reward.
 - **Ad request** (bot delivery) — ``GET https://api.adsun.io/advbot`` with
   ``tgid`` (the AUTHENTICATED Telegram user id — never client input),
   ``blockid`` (number only), ``language`` (the user's persisted
@@ -92,7 +89,6 @@ import hmac
 import json
 import logging
 import os
-import re
 import threading
 import time
 import urllib.error
@@ -178,38 +174,23 @@ def bot_block_id() -> str:
     return ""
 
 
-#: Adsun's SDK ids: Reward "50001", Interstitial "int-50001".
-_MINIAPP_BLOCK_RE = re.compile(r"(?:int-)?[0-9]+")
-
-
 def miniapp_block_id() -> str:
-    """The block the Mini App SDK shows: Reward or ``int-`` Interstitial.
+    """Adsun Reward block used by the Mini App SDK (digits only).
 
     Separate from :func:`bot_block_id`; unset or malformed means the
     in-app ad is off and the card keeps the bot delivery path.
     """
     value = _env("ADSUN_MINIAPP_BLOCK_ID")
-    if _MINIAPP_BLOCK_RE.fullmatch(value):
+    if value and value.isdigit():
         return value
     return ""
 
 
-def miniapp_is_interstitial() -> bool:
-    """True when the in-app ad is an interstitial (it never pays)."""
-    return miniapp_block_id().startswith("int-")
-
-
 def reward_block_ids() -> tuple[str, ...]:
-    """Every block id the Reward URL accepts.
-
-    The bot block, and the Mini App block only when it is a Reward block
-    (digits): an interstitial never credits.
-    """
+    """Every block id the Reward URL accepts (bot and/or Mini App)."""
     return tuple(
         dict.fromkeys(
-            block
-            for block in (bot_block_id(), miniapp_block_id())
-            if block.isdigit()
+            block for block in (bot_block_id(), miniapp_block_id()) if block
         )
     )
 
@@ -332,16 +313,10 @@ def is_configured_for_reward() -> bool:
 
 
 def miniapp_path_ready() -> bool:
-    """A Mini App block that can be shown.
-
-    An interstitial needs nothing else.  A Reward block also needs a way
-    to reward, unless rewards are off.
-    """
+    """A Mini App block, plus — unless rewards are off — a way to reward."""
     if not miniapp_block_id():
         return False
-    if miniapp_is_interstitial() or not rewards_enabled():
-        return True
-    return is_configured_for_reward()
+    return not rewards_enabled() or is_configured_for_reward()
 
 
 def is_configured_for_miniapp() -> bool:
@@ -357,20 +332,16 @@ def miniapp_state(user_id: int) -> dict:
 
     ``rewardCount`` counts the Mini App rewards the SERVER has recorded
     for this user; the card shows success only once it grows.
-    ``balance`` is the current available USDT balance.  An interstitial
-    has nothing to confirm, so only its block and format are sent.
+    ``balance`` is the current available USDT balance.
     """
-    block = miniapp_block_id()
-    if miniapp_is_interstitial():
-        return {"blockId": block, "format": "interstitial"}
     with db.get_connection() as conn:
         row = conn.execute(
             "SELECT COUNT(*) FROM adsun_reward_events "
             "WHERE user_id = ? AND block_id = ?",
-            (int(user_id), block),
+            (int(user_id), miniapp_block_id()),
         ).fetchone()
     state = {
-        "blockId": block,
+        "blockId": miniapp_block_id(),
         "rewardCount": int(row[0]),
         "balance": format(wallet.balance_of(int(user_id)), "f"),
     }
