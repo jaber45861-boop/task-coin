@@ -24,6 +24,8 @@
  * - the admin can switch ads or rewards off (the server enforces it):
  *   with ads off the card is hidden; with rewards off it promises and
  *   waits for no reward
+ * - an interstitial block (`int-…`, `format: 'interstitial'`) never
+ *   pays: the card promises no reward and waits for none
  */
 const Adsun = (() => {
     const REQUEST_URL = '/api/adsun/request';
@@ -57,13 +59,18 @@ const Adsun = (() => {
         pending: 'اكتملت المشاهدة — لم يصل تأكيد المكافأة بعد، وتُضاف إلى رصيدك عند تأكيدها فقط',
         daily_cap: 'بلغت الحد اليومي لمكافآت الإعلانات، حاول لاحقاً',
         ads_off: 'الإعلانات متوقفة حالياً',
-        no_reward: 'انتهى الإعلان — المكافآت متوقفة حالياً'
+        no_reward: 'انتهى الإعلان — المكافآت متوقفة حالياً',
+        shown: 'انتهى الإعلان'
     };
 
+    // Card title and description per offer.  Until the server answers,
+    // no reward is promised.
     const CARD_TEXT = {
+        unknown: ['شاهد إعلان', 'شاهد الإعلان حتى النهاية.'],
         paid: ['شاهد إعلان واربح',
             'شاهد الإعلان حتى النهاية واحصل على مكافأتك بعد التحقق من إتمام المشاهدة.'],
-        unpaid: ['شاهد إعلان', 'المكافآت متوقفة حالياً — المشاهدة لا تضيف رصيداً.']
+        unpaid: ['شاهد إعلان', 'المكافآت متوقفة حالياً — المشاهدة لا تضيف رصيداً.'],
+        interstitial: ['شاهد إعلان', 'إعلان بلا مكافأة — المشاهدة لا تضيف رصيداً.']
     };
 
     // How the frame says an ad ended → the state the card shows
@@ -80,8 +87,8 @@ const Adsun = (() => {
     let status = null;   // last {text, kind}: survives page re-renders
     let ad = null;       // the in-app ad being shown or verified
     let lastLinkAt = 0;
-    // The admin's switches as last reported (display only).
-    let switches = { ads: true, rewards: true };
+    // What the server last reported (display only).
+    let known = { ads: true, offer: 'unknown' };
 
     function _initData() {
         return (typeof TelegramApp !== 'undefined' && TelegramApp.getInitData)
@@ -157,10 +164,10 @@ const Adsun = (() => {
         slot.innerHTML = `
             <article class="task-card adsun-card" data-testid="adsun-card">
                 <div class="task-card-top">
-                    <span class="task-title" data-testid="adsun-title">شاهد إعلان واربح</span>
+                    <span class="task-title" data-testid="adsun-title">${CARD_TEXT.unknown[0]}</span>
                     <span class="task-status" data-testid="adsun-badge">إعلان</span>
                 </div>
-                <p class="task-description" data-testid="adsun-description">شاهد الإعلان حتى النهاية واحصل على مكافأتك بعد التحقق من إتمام المشاهدة.</p>
+                <p class="task-description" data-testid="adsun-description">${CARD_TEXT.unknown[1]}</p>
                 <div class="task-actions" data-testid="adsun-actions">
                     <button type="button" class="task-action-btn" data-testid="adsun-watch">شاهد إعلان</button>
                     <div class="tasks-notice" data-testid="adsun-status" hidden></div>
@@ -176,12 +183,12 @@ const Adsun = (() => {
         _syncCard(slot);
     }
 
-    /** Paint a new card from the last known switches, then refresh. */
+    /** Paint a new card from the last report, then refresh it. */
     async function _syncCard(slot) {
         const card = slot.querySelector('[data-testid="adsun-card"]');
         const paint = () => {
             if (card) {
-                card.hidden = !switches.ads;
+                card.hidden = !known.ads;
             }
             _paintOffer(slot);
         };
@@ -190,9 +197,16 @@ const Adsun = (() => {
         paint();
     }
 
+    /** 'interstitial' never pays; 'unpaid' is rewards switched off. */
+    function _offerOf(data) {
+        if (data.format === 'interstitial') {
+            return 'interstitial';
+        }
+        return data.rewardsEnabled === false ? 'unpaid' : 'paid';
+    }
+
     function _paintOffer(root) {
-        const [title, description] = switches.rewards
-            ? CARD_TEXT.paid : CARD_TEXT.unpaid;
+        const [title, description] = CARD_TEXT[known.offer];
         const titleNode = root.querySelector('[data-testid="adsun-title"]');
         const textNode = root.querySelector('[data-testid="adsun-description"]');
         if (titleNode && textNode) {
@@ -235,10 +249,11 @@ const Adsun = (() => {
             const response = await fetch(STATE_URL, { headers: _headers() });
             const data = await response.json().catch(() => null);
             if (data && data.ok === true) {
-                switches = {
-                    ads: data.adsEnabled !== false,
-                    rewards: data.rewardsEnabled !== false
-                };
+                known.ads = data.adsEnabled !== false;
+                // With ads off the server does not say which ad it is.
+                if (known.ads) {
+                    known.offer = _offerOf(data);
+                }
             }
             return { httpStatus: response.status, data };
         } catch (error) {
@@ -306,7 +321,8 @@ const Adsun = (() => {
             id: Date.now().toString(36) + Math.random().toString(36).slice(2),
             blockId: String(state.blockId),
             baseline: Number(state.rewardCount) || 0,
-            paid: state.rewardsEnabled !== false,
+            paid: _offerOf(state) === 'paid',
+            interstitial: _offerOf(state) === 'interstitial',
             overlay,
             frame,
             cover,
@@ -456,7 +472,8 @@ const Adsun = (() => {
             if (current.paid) {
                 _verify(current);
             } else {
-                _showStatus(MESSAGES.no_reward, 'info');
+                _showStatus(current.interstitial
+                    ? MESSAGES.shown : MESSAGES.no_reward, 'info');
             }
         } else if (!current.verification) {
             if (outcome === 'cancelled') {

@@ -218,6 +218,15 @@ class TestSection:
         ]
         assert _stored() == {} and _audit() == []  # viewing writes nothing
 
+    def test_the_panel_names_the_mini_app_block(self, env, monkeypatch):
+        text, _ = _view(_press(_Context(), "adsun"))
+        assert f"بلوك التطبيق: {BLOCK} (Reward)" in text
+        monkeypatch.setenv("ADSUN_MINIAPP_BLOCK_ID", "int-50577")
+        text, _ = _view(_press(_Context(), "adsun"))
+        assert "بلوك التطبيق: int-50577 (Interstitial — بلا مكافأة)" in text
+        assert "طريقة العرض: داخل التطبيق (SDK)" in text
+        assert SECRET not in text and API_TOKEN not in text
+
     def test_back_returns_to_the_control_center(self, env):
         context = _Context()
         _press(context, "adsun:edit:amount")

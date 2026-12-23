@@ -391,6 +391,26 @@ class TestSdkHost:
         assert "hash=" not in out["initData"]
         assert out["userId"] == 5501
 
+    def test_interstitial_completes_without_a_reward_event(self):
+        # Adsun's interstitial emits onComplete (never onReward) and
+        # resolves show(); the SDK gets the "int-" id unchanged.
+        out = _run("""
+            const frame = sdkFrame();
+            await frame.start({blockId: 'int-50577'});
+            await frame.loadSdk();
+            await frame.emit('onStart');
+            await frame.emit('onComplete');
+            frame.sdk.resolve({done: true});
+            await flush();
+            return {inits: frame.sdk.inits, types: frame.types(),
+                    results: frame.results()};
+        """)
+        assert out == {
+            "inits": [{"blockId": "int-50577"}],
+            "types": ["frame_ready", "showing", "started", "result"],
+            "results": ["done"],
+        }
+
     @pytest.mark.parametrize("failure", [
         "frame.scripts[0].onerror();",
         "await advance(15000);",
@@ -774,6 +794,57 @@ class TestAdminSwitches:
         assert out == (
             "تم تأكيد المكافأة وتحديث رصيدك — رصيدك الآن 0.05000000 USDT"
         )
+
+
+class TestInterstitialCard:
+    """Block ``int-50577``: an ad with no reward."""
+
+    STATE = """() => [200, {ok: true, enabled: true,
+        blockId: 'int-50577', format: 'interstitial'}]"""
+
+    def test_promises_no_reward_and_waits_for_none(self):
+        out = _run("""
+            const page = appPage({'/api/adsun/miniapp': %s});
+            const early = page.node('adsun-title').textContent;
+            await flush();
+            const card = [page.node('adsun-title').textContent,
+                          page.node('adsun-description').textContent];
+            await page.openAd();
+            const blockId = page.start().data.blockId;
+            await page.send('reward');  // never expected; ignored anyway
+            const during = page.status();
+            await page.send('result', {outcome: 'done'});
+            await advance(60000);
+            return {early, card, blockId, during, final: page.status(),
+                    calls: page.calls.map((c) => c.method + ' ' + c.url),
+                    frames: page.frames().length,
+                    disabled: page.button().disabled};
+        """ % self.STATE)
+        assert out == {
+            # No «واربح» before or after the server answers.
+            "early": "شاهد إعلان",
+            "card": ["شاهد إعلان",
+                     "إعلان بلا مكافأة — المشاهدة لا تضيف رصيداً."],
+            "blockId": "int-50577",
+            "during": "جارٍ تحميل الإعلان…",
+            "final": "انتهى الإعلان",
+            "calls": ["GET /api/adsun/miniapp"],  # nothing to verify
+            "frames": 0,
+            "disabled": False,
+        }
+
+    def test_failed_ad_is_reported(self):
+        out = _run("""
+            const page = appPage({'/api/adsun/miniapp': %s});
+            await page.openAd();
+            await page.send('result', {outcome: 'no_ad'});
+            return {final: page.status(),
+                    disabled: page.button().disabled};
+        """ % self.STATE)
+        assert out == {
+            "final": "الإعلان غير متاح حالياً",
+            "disabled": False,
+        }
 
 
 def test_frame_and_sdk_url_stay_out_of_the_app_bundle():

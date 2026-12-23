@@ -166,7 +166,8 @@ MINIAPP_AUTH_MAX_AGE=86400
 # ── اختياري: إعلانات Adsun (انظر docs/operations/adsun.md) ──
 # ADSUN_REWARD_SECRET=<RANDOM_SECRET>
 # ADSUN_REWARD_AMOUNT=<0.05>
-# ADSUN_MINIAPP_BLOCK_ID=<...>
+# بلوك Interstitial بلا مكافأة (القسم 9 في adsun.md):
+# ADSUN_MINIAPP_BLOCK_ID=int-50577
 # ADSUN_BOT_BLOCK_ID=<...>
 # ADSUN_API_TOKEN=<...>
 ```
