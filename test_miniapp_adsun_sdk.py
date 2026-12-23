@@ -4,7 +4,8 @@ Adsun Mini App SDK — browser behaviour (the shipped JavaScript)
 
 Runs ``miniapp/js/adsun.js`` (app page) and ``adsun_frame.js`` (the
 sandboxed SDK host) in Node's ``vm`` with a tiny fake DOM, fetch, fake
-timers and a fake Adsun SDK whose event names match the real one:
+timers and a fake Adsun SDK whose event names match the real one (the
+entry interstitial's tests, ``test_miniapp_entry_ad``, share it):
 
 - the SDK is loaded from Adsun's official URL and initialised with the
   block id only (never ``debug``), and every outcome is reported once
@@ -29,6 +30,8 @@ import pytest
 from test_miniapp_auth import _make_init_data
 
 ADSUN_JS = Path("miniapp/js/adsun.js")
+ENTRY_JS = Path("miniapp/js/entry-ad.js")
+APP_JS = Path("miniapp/js/app.js")
 FRAME_JS = Path("adsun_frame.js")
 INIT_DATA = _make_init_data(user_id=5501)
 
@@ -47,6 +50,9 @@ const fakeClearTimeout = (id) => timers.delete(id);
 const flush = async () => {
     for (let i = 0; i < 25; i++) await new Promise((r) => setImmediate(r));
 };
+// A server answer that arrives later, on the fake clock.
+globalThis.later = (ms, value) =>
+    new Promise((resolve) => fakeSetTimeout(() => resolve(value), ms));
 async function advance(ms) {
     const end = clock + ms;
     await flush();
@@ -76,6 +82,7 @@ class El {
         this.listeners = {};
         this.hidden = false;
         this.disabled = false;
+        this.inert = false;
         this.textContent = '';
         this.className = '';
         if (tag === 'iframe') {
@@ -105,13 +112,17 @@ class El {
     }
     addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
     click() {
+        for (let node = this; node; node = node.parentNode) {
+            if (node.inert) return;   // the browser drops it too
+        }
         if (!this.disabled) (this.listeners.click || []).forEach((fn) => fn());
     }
     set innerHTML(html) {
         this.children = [];
-        for (const m of html.matchAll(/<(\w+)\b[^>]*data-testid="([^"]+)"[^>]*>/g)) {
+        for (const m of html.matchAll(/<(\w+)\b[^>]*data-testid="([^"]+)"[^>]*>([^<]*)/g)) {
             const el = new El(m[1]);
             el.setAttribute('data-testid', m[2]);
+            el.textContent = m[3].trim();
             el.hidden = /\shidden[\s>]/.test(m[0]);
             this.appendChild(el);
         }
@@ -155,7 +166,7 @@ function appPage(routes) {
                 headers: { ...(options.headers || {}) }
             });
             const handler = routes[url];
-            const [status, data] = handler ? handler() : [404, null];
+            const [status, data] = handler ? await handler() : [404, null];
             return {
                 status,
                 ok: status < 300,
@@ -179,13 +190,14 @@ function appPage(routes) {
         open: (u) => opened.push(['window.open', u])
     };
     vm.runInContext(input.adsunJs + '\n;globalThis.__Adsun = Adsun;', ctx);
+    vm.runInContext(input.entryJs + '\n;globalThis.__EntryAd = EntryAd;', ctx);
     const slot = body.appendChild(new El('div'));
     ctx.__Adsun.mount(slot);
     // Mounting reads the switches once; `calls` holds the clicks' requests.
     const mountCalls = calls.splice(0).map((c) => c.method + ' ' + c.url);
     const node = (testid) => body.querySelector(`[data-testid="${testid}"]`);
     const page = {
-        calls, opened, navigator, body, mountCalls, node,
+        calls, opened, navigator, body, mountCalls, node, ctx, slot,
         button: () => node('adsun-watch'),
         status: () => {
             const s = node('adsun-status');
@@ -206,6 +218,24 @@ function appPage(routes) {
         async send(type, extra = {}) {
             page.fromFrame({ channel: 'tc-adsun', session: page.session(),
                              type, ...extra });
+            await flush();
+        },
+        // Run the real app.js: App.init() on DOMContentLoaded.
+        async openMiniApp() {
+            const main = body.appendChild(new El('main'));
+            const onReady = [];
+            ctx.document.getElementById =
+                (id) => (id === 'app-content' ? main : null);
+            ctx.document.addEventListener = (type, fn) => {
+                if (type === 'DOMContentLoaded') onReady.push(fn);
+            };
+            ctx.TelegramApp.init = () => true;
+            ctx.Header = { init() {} };
+            ctx.Navigation = { init() {} };
+            ctx.Home = { render: () => Object.assign(new El('div'), {
+                classList: { add() {} }, querySelectorAll: () => [] }) };
+            vm.runInContext(input.appJs, ctx);
+            onReady.forEach((fn) => fn());
             await flush();
         },
         async openAd() {
@@ -294,8 +324,8 @@ function sdkFrame() {
 
 const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
 const scenario = new AsyncFunction(
-    'appPage', 'sdkFrame', 'advance', 'flush', 'input', input.scenario);
-scenario(appPage, sdkFrame, advance, flush, input).then(
+    'appPage', 'sdkFrame', 'advance', 'flush', 'input', 'vm', input.scenario);
+scenario(appPage, sdkFrame, advance, flush, input, vm).then(
     (out) => process.stdout.write(JSON.stringify(out)),
     (error) => {
         process.stderr.write(String((error && error.stack) || error));
@@ -315,6 +345,8 @@ def _run(scenario: str) -> dict:
         ["node", "-e", _HARNESS],
         input=json.dumps({
             "adsunJs": ADSUN_JS.read_text(encoding="utf-8"),
+            "entryJs": ENTRY_JS.read_text(encoding="utf-8"),
+            "appJs": APP_JS.read_text(encoding="utf-8"),
             "frameJs": FRAME_JS.read_text(encoding="utf-8"),
             "initData": INIT_DATA,
             "frameInitData": without_hash,
@@ -390,26 +422,6 @@ class TestSdkHost:
         assert out["results"] == ["done"]
         assert "hash=" not in out["initData"]
         assert out["userId"] == 5501
-
-    def test_interstitial_completes_without_a_reward_event(self):
-        # Adsun's interstitial emits onComplete (never onReward) and
-        # resolves show(); the SDK gets the "int-" id unchanged.
-        out = _run("""
-            const frame = sdkFrame();
-            await frame.start({blockId: 'int-50577'});
-            await frame.loadSdk();
-            await frame.emit('onStart');
-            await frame.emit('onComplete');
-            frame.sdk.resolve({done: true});
-            await flush();
-            return {inits: frame.sdk.inits, types: frame.types(),
-                    results: frame.results()};
-        """)
-        assert out == {
-            "inits": [{"blockId": "int-50577"}],
-            "types": ["frame_ready", "showing", "started", "result"],
-            "results": ["done"],
-        }
 
     @pytest.mark.parametrize("failure", [
         "frame.scripts[0].onerror();",
@@ -740,6 +752,29 @@ class TestAdminSwitches:
             "disabled": False,
         }
 
+    @pytest.mark.parametrize("answer", [
+        "() => new Promise(() => {})",              # still waiting
+        "() => { throw new Error('offline'); }",    # failed
+        "() => [500, {ok: false}]",
+    ])
+    def test_no_reward_is_promised_before_the_server_answers(self, answer):
+        out = _run(f"""
+            const page = appPage({{'/api/adsun/miniapp': {answer}}});
+            await flush();
+            return [page.node('adsun-title').textContent,
+                    page.node('adsun-description').textContent];
+        """)
+        assert out == ["شاهد إعلان", "شاهد الإعلان حتى النهاية."]
+
+    def test_the_reward_is_promised_once_the_server_confirms_it(self):
+        out = _run("""
+            const page = appPage({'/api/adsun/miniapp':
+                () => [200, {ok: true, enabled: false}]});   // bot path
+            await flush();
+            return page.node('adsun-title').textContent;
+        """)
+        assert out == "شاهد إعلان واربح"
+
     def test_rewards_off_shows_the_ad_without_promising_or_waiting(self):
         out = _run("""
             const page = appPage({
@@ -794,57 +829,6 @@ class TestAdminSwitches:
         assert out == (
             "تم تأكيد المكافأة وتحديث رصيدك — رصيدك الآن 0.05000000 USDT"
         )
-
-
-class TestInterstitialCard:
-    """Block ``int-50577``: an ad with no reward."""
-
-    STATE = """() => [200, {ok: true, enabled: true,
-        blockId: 'int-50577', format: 'interstitial'}]"""
-
-    def test_promises_no_reward_and_waits_for_none(self):
-        out = _run("""
-            const page = appPage({'/api/adsun/miniapp': %s});
-            const early = page.node('adsun-title').textContent;
-            await flush();
-            const card = [page.node('adsun-title').textContent,
-                          page.node('adsun-description').textContent];
-            await page.openAd();
-            const blockId = page.start().data.blockId;
-            await page.send('reward');  // never expected; ignored anyway
-            const during = page.status();
-            await page.send('result', {outcome: 'done'});
-            await advance(60000);
-            return {early, card, blockId, during, final: page.status(),
-                    calls: page.calls.map((c) => c.method + ' ' + c.url),
-                    frames: page.frames().length,
-                    disabled: page.button().disabled};
-        """ % self.STATE)
-        assert out == {
-            # No «واربح» before or after the server answers.
-            "early": "شاهد إعلان",
-            "card": ["شاهد إعلان",
-                     "إعلان بلا مكافأة — المشاهدة لا تضيف رصيداً."],
-            "blockId": "int-50577",
-            "during": "جارٍ تحميل الإعلان…",
-            "final": "انتهى الإعلان",
-            "calls": ["GET /api/adsun/miniapp"],  # nothing to verify
-            "frames": 0,
-            "disabled": False,
-        }
-
-    def test_failed_ad_is_reported(self):
-        out = _run("""
-            const page = appPage({'/api/adsun/miniapp': %s});
-            await page.openAd();
-            await page.send('result', {outcome: 'no_ad'});
-            return {final: page.status(),
-                    disabled: page.button().disabled};
-        """ % self.STATE)
-        assert out == {
-            "final": "الإعلان غير متاح حالياً",
-            "disabled": False,
-        }
 
 
 def test_frame_and_sdk_url_stay_out_of_the_app_bundle():

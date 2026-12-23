@@ -747,6 +747,10 @@ class TestScopePolicy(WalletTestBase):
         ``miniapp/css/app.css`` — it only displays the balance the
         server reports after its own verification; no wallet
         behaviour.
+        The entry interstitial is one new file,
+        ``miniapp/js/entry-ad.js`` (plus its script tag and the
+        ``.entry-ad*`` styles) — it blocks the app while the ad runs
+        and never touches money.
         Every other Mini App file must stay byte-identical.
         """
         repo_root = os.path.dirname(os.path.abspath(__file__))
@@ -775,6 +779,7 @@ class TestScopePolicy(WalletTestBase):
             "miniapp/js/wallet.js",     # «رصيدك الحالي» card fills on balance arrival
             "miniapp/js/telegram.js",   # brand theme: keep the fixed palette
             "miniapp/js/adsun.js",      # rewarded ad card (sandboxed SDK frame)
+            "miniapp/js/entry-ad.js",   # entry interstitial (never pays)
         }
         changed = {
             # porcelain line: 2 status chars + 1 space + path — parse

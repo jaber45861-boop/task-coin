@@ -166,10 +166,13 @@ MINIAPP_AUTH_MAX_AGE=86400
 # ── اختياري: إعلانات Adsun (انظر docs/operations/adsun.md) ──
 # ADSUN_REWARD_SECRET=<RANDOM_SECRET>
 # ADSUN_REWARD_AMOUNT=<0.05>
-# بلوك Interstitial بلا مكافأة (القسم 9 في adsun.md):
-# ADSUN_MINIAPP_BLOCK_ID=int-50577
-# ADSUN_BOT_BLOCK_ID=<...>
+# مكافأة «شاهد إعلان» من رسالة البوت:
+# ADSUN_BOT_BLOCK_ID=50563
 # ADSUN_API_TOKEN=<...>
+# إعلان تلقائي عند دخول التطبيق، بلا مكافأة (القسم 9):
+# ADSUN_INTERSTITIAL_BLOCK_ID=int-50577
+# اختياري: مكافأة داخل التطبيق ببلوك Reward (أرقام فقط):
+# ADSUN_MINIAPP_BLOCK_ID=<...>
 ```
 
 توليد مفتاح Fernet إن لزم:

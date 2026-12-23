@@ -24,8 +24,9 @@
  * - the admin can switch ads or rewards off (the server enforces it):
  *   with ads off the card is hidden; with rewards off it promises and
  *   waits for no reward
- * - an interstitial block (`int-…`, `format: 'interstitial'`) never
- *   pays: the card promises no reward and waits for none
+ * - this card is the REWARDED path only.  The entry interstitial is
+ *   entry-ad.js, with its own setting; it reuses only the frame
+ *   helpers exported below (`host`)
  */
 const Adsun = (() => {
     const REQUEST_URL = '/api/adsun/request';
@@ -59,8 +60,7 @@ const Adsun = (() => {
         pending: 'اكتملت المشاهدة — لم يصل تأكيد المكافأة بعد، وتُضاف إلى رصيدك عند تأكيدها فقط',
         daily_cap: 'بلغت الحد اليومي لمكافآت الإعلانات، حاول لاحقاً',
         ads_off: 'الإعلانات متوقفة حالياً',
-        no_reward: 'انتهى الإعلان — المكافآت متوقفة حالياً',
-        shown: 'انتهى الإعلان'
+        no_reward: 'انتهى الإعلان — المكافآت متوقفة حالياً'
     };
 
     // Card title and description per offer.  Until the server answers,
@@ -69,8 +69,7 @@ const Adsun = (() => {
         unknown: ['شاهد إعلان', 'شاهد الإعلان حتى النهاية.'],
         paid: ['شاهد إعلان واربح',
             'شاهد الإعلان حتى النهاية واحصل على مكافأتك بعد التحقق من إتمام المشاهدة.'],
-        unpaid: ['شاهد إعلان', 'المكافآت متوقفة حالياً — المشاهدة لا تضيف رصيداً.'],
-        interstitial: ['شاهد إعلان', 'إعلان بلا مكافأة — المشاهدة لا تضيف رصيداً.']
+        unpaid: ['شاهد إعلان', 'المكافآت متوقفة حالياً — المشاهدة لا تضيف رصيداً.']
     };
 
     // How the frame says an ad ended → the state the card shows
@@ -87,8 +86,9 @@ const Adsun = (() => {
     let status = null;   // last {text, kind}: survives page re-renders
     let ad = null;       // the in-app ad being shown or verified
     let lastLinkAt = 0;
-    // What the server last reported (display only).
-    let known = { ads: true, offer: 'unknown' };
+    // The admin's switches as last reported (display only); `rewards`
+    // stays null until the server has said.
+    let switches = { ads: true, rewards: null };
 
     function _initData() {
         return (typeof TelegramApp !== 'undefined' && TelegramApp.getInitData)
@@ -183,12 +183,12 @@ const Adsun = (() => {
         _syncCard(slot);
     }
 
-    /** Paint a new card from the last report, then refresh it. */
+    /** Paint a new card from the last known switches, then refresh. */
     async function _syncCard(slot) {
         const card = slot.querySelector('[data-testid="adsun-card"]');
         const paint = () => {
             if (card) {
-                card.hidden = !known.ads;
+                card.hidden = !switches.ads;
             }
             _paintOffer(slot);
         };
@@ -197,16 +197,12 @@ const Adsun = (() => {
         paint();
     }
 
-    /** 'interstitial' never pays; 'unpaid' is rewards switched off. */
-    function _offerOf(data) {
-        if (data.format === 'interstitial') {
-            return 'interstitial';
-        }
-        return data.rewardsEnabled === false ? 'unpaid' : 'paid';
-    }
-
     function _paintOffer(root) {
-        const [title, description] = CARD_TEXT[known.offer];
+        let offer = 'unknown';
+        if (switches.rewards !== null) {
+            offer = switches.rewards ? 'paid' : 'unpaid';
+        }
+        const [title, description] = CARD_TEXT[offer];
         const titleNode = root.querySelector('[data-testid="adsun-title"]');
         const textNode = root.querySelector('[data-testid="adsun-description"]');
         if (titleNode && textNode) {
@@ -249,11 +245,10 @@ const Adsun = (() => {
             const response = await fetch(STATE_URL, { headers: _headers() });
             const data = await response.json().catch(() => null);
             if (data && data.ok === true) {
-                known.ads = data.adsEnabled !== false;
-                // With ads off the server does not say which ad it is.
-                if (known.ads) {
-                    known.offer = _offerOf(data);
-                }
+                switches = {
+                    ads: data.adsEnabled !== false,
+                    rewards: data.rewardsEnabled !== false
+                };
             }
             return { httpStatus: response.status, data };
         } catch (error) {
@@ -283,6 +278,20 @@ const Adsun = (() => {
         _showStatus(_messageFor(data), 'error');
     }
 
+    /** An iframe for the sandboxed SDK document. */
+    function _createFrame(testid) {
+        const frame = document.createElement('iframe');
+        frame.className = 'adsun-frame';
+        frame.setAttribute('data-testid', testid);
+        // Scripts only: no same-origin, popups, forms or top navigation.
+        frame.setAttribute('sandbox', 'allow-scripts');
+        frame.setAttribute('allow', 'autoplay');
+        frame.setAttribute('referrerpolicy', 'no-referrer');
+        frame.setAttribute('title', 'إعلان');
+        frame.setAttribute('src', FRAME_URL);
+        return frame;
+    }
+
     /** Full-screen ad frame; the SDK runs inside it, sandboxed. */
     function _openAd(state) {
         const overlay = document.createElement('div');
@@ -292,15 +301,7 @@ const Adsun = (() => {
         overlay.setAttribute('aria-modal', 'true');
         overlay.setAttribute('aria-label', 'إعلان');
 
-        const frame = document.createElement('iframe');
-        frame.className = 'adsun-frame';
-        frame.setAttribute('data-testid', 'adsun-frame');
-        // Scripts only: no same-origin, popups, forms or top navigation.
-        frame.setAttribute('sandbox', 'allow-scripts');
-        frame.setAttribute('allow', 'autoplay');
-        frame.setAttribute('referrerpolicy', 'no-referrer');
-        frame.setAttribute('title', 'إعلان');
-        frame.setAttribute('src', FRAME_URL);
+        const frame = _createFrame('adsun-frame');
 
         const cover = document.createElement('div');
         cover.className = 'adsun-cover';
@@ -321,8 +322,7 @@ const Adsun = (() => {
             id: Date.now().toString(36) + Math.random().toString(36).slice(2),
             blockId: String(state.blockId),
             baseline: Number(state.rewardCount) || 0,
-            paid: _offerOf(state) === 'paid',
-            interstitial: _offerOf(state) === 'interstitial',
+            paid: state.rewardsEnabled !== false,
             overlay,
             frame,
             cover,
@@ -418,14 +418,19 @@ const Adsun = (() => {
             return;
         }
         current.started = true;
+        _sendStart(current.frame, current.id, current.blockId);
+    }
+
+    /** Tell a ready frame which block to show. */
+    function _sendStart(frame, session, blockId) {
         const webApp = window.Telegram?.WebApp || {};
         // '*' because the sandboxed frame has an opaque origin; the data
         // goes only to the window we created, and never includes `hash`.
-        current.frame.contentWindow.postMessage({
+        frame.contentWindow.postMessage({
             channel: CHANNEL,
             type: 'start',
-            session: current.id,
-            blockId: current.blockId,
+            session,
+            blockId,
             initData: _withoutHash(_initData()),
             platform: webApp.platform,
             version: webApp.version,
@@ -472,8 +477,7 @@ const Adsun = (() => {
             if (current.paid) {
                 _verify(current);
             } else {
-                _showStatus(current.interstitial
-                    ? MESSAGES.shown : MESSAGES.no_reward, 'info');
+                _showStatus(MESSAGES.no_reward, 'info');
             }
         } else if (!current.verification) {
             if (outcome === 'cancelled') {
@@ -529,5 +533,12 @@ const Adsun = (() => {
 
     window.addEventListener('message', _onMessage);
 
-    return { mount };
+    // The frame protocol, shared with the entry interstitial.
+    const host = {
+        createFrame: _createFrame,
+        sendStart: _sendStart,
+        openLink: _openLink
+    };
+
+    return { mount, host };
 })();

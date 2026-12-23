@@ -79,6 +79,10 @@ AUDIT_TARGET = "adsun_setting"
 
 HEADER = "📺 إدارة إعلانات Adsun"
 TEST_MODE_NOTE = "🧪 وضع التجربة: تعمل الإعلانات دون إضافة أي رصيد."
+MISPLACED_BLOCK_NOTE = (
+    "⚠️ ADSUN_MINIAPP_BLOCK_ID لبلوك Reward فقط — ضع بلوك int- في "
+    "ADSUN_INTERSTITIAL_BLOCK_ID."
+)
 MSG_STALE = "⚠️ لا توجد عملية معلّقة للتأكيد."
 MSG_CHANGED = "⚠️ تغيّر الإعداد منذ المعاينة — لم يُحفظ شيء."
 MSG_NO_CHANGE = "ℹ️ القيمة مطبقة بالفعل."
@@ -174,16 +178,11 @@ def _delivery_text() -> str:
     return "غير مهيأة على الخادم ⚠️"
 
 
-def _miniapp_block_lines() -> list[str]:
-    """The Mini App block as configured (public: browsers receive it)."""
-    block = adsun_service.miniapp_block_id()
+def _interstitial_text() -> str:
+    block = adsun_service.interstitial_block_id()
     if not block:
-        return []
-    if adsun_service.miniapp_is_interstitial():
-        kind = "Interstitial — بلا مكافأة"
-    else:
-        kind = "Reward"
-    return [f"بلوك التطبيق: {block} ({kind})"]
+        return "غير مهيأ"
+    return f"{block} (Interstitial — بلا مكافأة)"
 
 
 def _callback_text() -> str:
@@ -206,9 +205,11 @@ def panel_text() -> str:
         f"{_current_text(ps.ADSUN_DAILY_REWARD_LIMIT)}",
         "",
         f"طريقة العرض: {_delivery_text()}",
-        *_miniapp_block_lines(),
+        f"إعلان الدخول: {_interstitial_text()}",
         f"استقبال المكافآت من Adsun: {_callback_text()}",
     ]
+    if adsun_service.miniapp_block_is_interstitial():
+        lines += ["", MISPLACED_BLOCK_NOTE]
     if ads_on and not rewards_on:
         lines += ["", TEST_MODE_NOTE]
     return "\n".join(lines)

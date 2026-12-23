@@ -17,6 +17,12 @@ const App = (() => {
             console.warn('Running outside Telegram environment');
         }
 
+        // Entry interstitial: the app stays inert until its ad cycle
+        // ends (or fails — it never stays blocked; see entry-ad.js).
+        if (typeof EntryAd !== 'undefined') {
+            EntryAd.start();
+        }
+
         // Initialize header
         Header.init(handleHeaderAction);
 
