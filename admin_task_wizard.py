@@ -870,6 +870,9 @@ def publish_draft(draft_id: int, actor_id: int) -> int:
         task_id = create_task_from_spec(
             spec, conn=conn, funding_advertiser_id=actor_id
         )
+        # Confirming IS the approval: version 1, queued for every
+        # destination in the same transaction.
+        task_channel_post.queue_approved_version(conn, task_id, actor_id)
         task_draft_store.mark_published(conn, draft_id, task_id)
 
     logger.info(
@@ -1049,8 +1052,8 @@ async def wizard_callback(update, context) -> None:
         else:
             await _safe_answer(query, MSG_PUBLISHED_TOAST)
             await _safe_edit(query, _published_text(task_id), None)
-            # PR #12 — the official-channel post exists only after the
-            # task exists and is approved.  Idempotent + best-effort.
+            # Posts exist only after the task exists and is approved.
+            # Idempotent per (task, version, chat) + best-effort.
             await task_channel_post.publish_task(task_id)
         return
 

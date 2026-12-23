@@ -50,6 +50,7 @@ Boundaries (this module must NOT):
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 
@@ -59,6 +60,7 @@ import db
 import platform_settings
 import task_channel_post
 import task_request_store
+import task_versions
 from config import is_admin
 from task_creation import (
     TaskCreationError,
@@ -115,6 +117,9 @@ DETAIL_HEADER = "📝 طلب مهمة"
 PAGE_OF = "الصفحة {page}/{pages}"
 
 MSG_APPROVED = "✅ تمت الموافقة على الطلب ونشر المهمة"
+MSG_REVISION_APPROVED = "✅ تم اعتماد الإصدار {version} من المهمة ونشره"
+MSG_REVISION_REJECTED = "❌ رُفض التعديل، والنسخة المعتمدة السابقة سارية"
+MSG_REVISION_CHANGED = "⚠️ تغيّر الطلب بعد عرضه، راجع النسخة الحالية"
 MSG_APPROVED_ALREADY = "ℹ️ تمت الموافقة على هذا الطلب مسبقاً"
 MSG_REJECTED_TOAST = "❌ تم رفض الطلب"
 MSG_RETURNED_TOAST = "↩️ أُعيد الطلب للمستخدم للتعديل"
@@ -131,6 +136,7 @@ BUTTON_APPROVE = "✅ موافقة"
 BUTTON_EDIT = "✏️ تعديل البيانات"
 BUTTON_RETURN = "↩️ إرجاع للتعديل"
 BUTTON_REJECT = "❌ رفض"
+BUTTON_REJECT_REVISION = "❌ رفض التعديل"
 BUTTON_LIST = "◀️ طلبات المعلّق"
 BUTTON_REFRESH = "🔄 تحديث"
 PAGE_NEXT = "التالي ▶️"
@@ -191,6 +197,13 @@ def parse_callback(data: object) -> tuple | None:
         if request_id is None:
             return None
         return (rest[0], request_id, None)
+    if len(rest) == 3 and rest[0] == OP_APPROVE:
+        # A revision's approve button names the submission it showed.
+        request_id = _bounded_int(rest[1])
+        submission = _bounded_int(rest[2])
+        if request_id is None or submission is None:
+            return None
+        return (OP_APPROVE, request_id, submission)
     if len(rest) == 3 and rest[0] == OP_FIELD:
         if rest[1] not in EDITABLE_FIELDS:
             return None
@@ -284,6 +297,31 @@ def _action_label(action: object) -> str:
     return "—"
 
 
+def _revision_lines(request: TaskRequest) -> list[str]:
+    """What this revision changes on the already published task."""
+    task_id = request.published_task_id
+    lines = [
+        "",
+        f"🔁 تعديل على المهمة المنشورة #{task_id}",
+        "المهمة متوقفة عن استقبال منفذين جدد حتى الاعتماد. "
+        "لا يُخصم أي مبلغ جديد.",
+    ]
+    approved = task_versions.approved_content(task_id)
+    if approved is not None:
+        target = json.loads(approved["task_data"]).get("target") or {}
+        before = {
+            "title": approved["title"],
+            "description": approved["description"],
+            "target_ref": target.get("ref") or "",
+        }
+        lines += [
+            f"{FIELD_LABELS[field]} قبل التعديل: {old or '—'}"
+            for field, old in before.items()
+            if old != (request.payload.get(field) or "")
+        ]
+    return lines
+
+
 def build_detail_text(request: TaskRequest) -> str:
     p = request.payload
     reward_text = reward_units_to_text(request.reward_units)
@@ -301,22 +339,26 @@ def build_detail_text(request: TaskRequest) -> str:
         f"الهدف: {p.get('target_ref') or '—'}",
         f"المكافأة: {reward_text} USDT",
     ]
-    # Price-review picture (roadmap-4): the reviewer sees the SAME
-    # breakdown the advertiser saw — price × total plan + commission
-    # + the exact amount approving will reserve.  Integers only.
-    try:
-        bp = platform_settings.get_required_setting(
-            platform_settings.ADVERTISER_COMMISSION
-        )
-        lines.extend(
-            cost_breakdown_lines(
-                cost_breakdown(
-                    request.reward_units, request.max_executions, bp
+    if request.is_revision:
+        # Funded at the first approval — nothing is charged again.
+        lines.extend(_revision_lines(request))
+    else:
+        # Price-review picture (roadmap-4): the reviewer sees the SAME
+        # breakdown the advertiser saw — price × total plan + commission
+        # + the exact amount approving will reserve.  Integers only.
+        try:
+            bp = platform_settings.get_required_setting(
+                platform_settings.ADVERTISER_COMMISSION
+            )
+            lines.extend(
+                cost_breakdown_lines(
+                    cost_breakdown(
+                        request.reward_units, request.max_executions, bp
+                    )
                 )
             )
-        )
-    except Exception:
-        logger.debug("Request cost breakdown unavailable", exc_info=True)
+        except Exception:
+            logger.debug("Request cost breakdown unavailable", exc_info=True)
     if request.status == STATUS_APPROVED and request.published_task_id:
         lines.append(f"المهمة المنشورة: #{request.published_task_id}")
     if request.status in (STATUS_REJECTED, STATUS_CHANGES_REQUESTED):
@@ -329,8 +371,11 @@ def build_detail_text(request: TaskRequest) -> str:
 def build_detail_keyboard(request: TaskRequest) -> InlineKeyboardMarkup:
     rows = []
     if request.status == STATUS_PENDING:
+        approve_arg = str(request.request_id)
+        if request.is_revision:
+            approve_arg += f":{request.submission_count}"
         rows.append([InlineKeyboardButton(
-            BUTTON_APPROVE, callback_data=_callback(OP_APPROVE, request.request_id)
+            BUTTON_APPROVE, callback_data=_callback(OP_APPROVE, approve_arg)
         )])
         rows.append([InlineKeyboardButton(
             BUTTON_EDIT, callback_data=_callback(OP_EDIT, request.request_id)
@@ -345,6 +390,13 @@ def build_detail_keyboard(request: TaskRequest) -> InlineKeyboardMarkup:
                 callback_data=_callback(OP_REJECT, request.request_id),
             ),
         ])
+    elif request.is_revision:
+        # Returned to the advertiser: the task stays withdrawn, so the
+        # admin can still drop the edit and restore the approved one.
+        rows.append([InlineKeyboardButton(
+            BUTTON_REJECT_REVISION,
+            callback_data=_callback(OP_REJECT, request.request_id),
+        )])
     rows.append([InlineKeyboardButton(
         BUTTON_LIST, callback_data=_callback(OP_LIST)
     )])
@@ -359,6 +411,8 @@ def build_field_keyboard(request: TaskRequest) -> InlineKeyboardMarkup:
             callback_data=_callback(OP_FIELD, f"{field}:{request.request_id}"),
         )]
         for field, label in FIELD_LABELS.items()
+        if not request.is_revision
+        or field in task_request_store.REVISABLE_FIELDS
     ]
     rows.append([InlineKeyboardButton(
         BUTTON_LIST, callback_data=_callback(OP_LIST)
@@ -484,8 +538,17 @@ async def _render_detail(query, request_id: int) -> None:
     )
 
 
-async def _approve(query, actor: int, request_id: int) -> None:
+async def _approve(
+    query, actor: int, request_id: int, submission: int | None = None
+) -> None:
     """Claim CAS → create the task → mark approved, ONE transaction.
+
+    A request that already published a task is a REVISION: approving it
+    updates that same task instead (no second task, no second charge).
+    Either way the approval becomes the task's next version, queued for
+    every destination in the same transaction.  A revision is approved
+    only when *submission* is the one shown on the pressed card, so an
+    old button can never approve content nobody reviewed.
 
     The spec comes from the STORED validated payload; the task's
     approver is the approving admin; funding charges the REQUESTING
@@ -519,6 +582,7 @@ async def _approve(query, actor: int, request_id: int) -> None:
 
     # Chosen INSIDE the transaction, awaited only AFTER it exits.
     loser_answer: str | None = None
+    message = MSG_APPROVED
 
     try:
         with db.transaction() as conn:
@@ -533,7 +597,7 @@ async def _approve(query, actor: int, request_id: int) -> None:
                 published = task_request_store.read_published_task_id(
                     conn, request_id
                 )
-                if published is not None:
+                if published is not None and not current.is_revision:
                     logger.info(
                         "Task request approve replay: request_id=%s "
                         "task=%s",
@@ -543,17 +607,40 @@ async def _approve(query, actor: int, request_id: int) -> None:
                 else:
                     loser_answer = MSG_STALE
             else:
-                spec = task_request_store.spec_from_request(
-                    claimed, approver_id=actor
-                )
-                task_id = create_task_from_spec(
-                    spec,
-                    conn=conn,
-                    funding_advertiser_id=claimed.user_id,
+                task_id = claimed.published_task_id
+                if task_id is None:
+                    spec = task_request_store.spec_from_request(
+                        claimed, approver_id=actor
+                    )
+                    task_id = create_task_from_spec(
+                        spec,
+                        conn=conn,
+                        funding_advertiser_id=claimed.user_id,
+                    )
+                else:
+                    if submission != claimed.submission_count:
+                        raise task_versions.TaskVersionError(
+                            MSG_REVISION_CHANGED
+                        )
+                    task_versions.apply_request_revision(
+                        conn, task_id, claimed.payload
+                    )
+                version = task_channel_post.queue_approved_version(
+                    conn, task_id, actor
                 )
                 task_request_store.mark_approved(
-                    conn, request_id, actor, task_id
+                    conn, request_id, actor, task_id, version
                 )
+                if current.is_revision:
+                    message = MSG_REVISION_APPROVED.format(version=version)
+    except task_versions.TaskVersionError as exc:
+        logger.info(
+            "Task revision approve refused: request_id=%s — %s",
+            request_id, exc,
+        )
+        await _safe_answer(query, str(exc))
+        await _render_detail(query, request_id)
+        return
     except TaskCreationError as exc:
         # Arabic, admin-displayable (validation / funding refusal) —
         # the claim rolled back, the request stays pending.
@@ -578,18 +665,17 @@ async def _approve(query, actor: int, request_id: int) -> None:
         return
 
     approved = task_request_store.get_request(request_id)
-    await _safe_answer(query, MSG_APPROVED)
+    await _safe_answer(query, message)
     if approved is not None:
         await _safe_edit(
             query,
-            build_decided_text(approved, MSG_APPROVED),
+            build_decided_text(approved, message),
             build_detail_keyboard(approved),
         )
-    # PR #12 — the OFFICIAL channel gets the task only NOW, after
-    # the final approval committed.  Best-effort: the module never
-    # raises, claims the post idempotently, and is a silent no-op
-    # until TASKCOIN_OFFICIAL_CHANNEL is configured.
-    await task_channel_post.publish_task(task_id)
+    # The channel and the registered groups get the version only NOW,
+    # after the approval committed.  Best-effort: never raises, sends
+    # each version once per chat, and marks older posts superseded.
+    await task_channel_post.sync_post_async(task_id)
     logger.info(
         "Task request approved: request_id=%s admin=%s task=%s",
         request_id, actor, task_id,
@@ -645,14 +731,16 @@ async def task_request_callback(update, context) -> None:
             await _render_detail(query, int(arg))
             return
         if op == OP_APPROVE:
-            await _approve(query, actor, int(arg))
+            await _approve(query, actor, int(arg), field)
             return
 
         request = task_request_store.get_request(int(arg))
         if request is None:
             await _safe_answer(query, MSG_STALE)
             return
-        if request.status != STATUS_PENDING:
+        if request.status != STATUS_PENDING and not (
+            op == OP_REJECT and request.is_revision
+        ):
             await _safe_answer(query, MSG_STALE)
             return
 
@@ -757,10 +845,17 @@ async def task_request_text_input(update, context) -> None:
         OP_RETURN: MSG_RETURNED_TOAST,
         OP_FIELD: MSG_EDITED_TOAST,
     }[op]
+    revision_rejected = op == OP_REJECT and request.status == STATUS_APPROVED
+    if revision_rejected:
+        toast = MSG_REVISION_REJECTED
     await message.reply_text(
         f"{toast}\n\n{build_detail_text(request)}",
         reply_markup=build_detail_keyboard(request),
     )
+    if revision_rejected:
+        # The approved version is in force again: its existing posts
+        # get their button back (edited, never re-sent).
+        await task_channel_post.sync_post_async(request.published_task_id)
     logger.info(
         "Task request input applied: request_id=%s admin=%s op=%s",
         request.request_id, actor, op,

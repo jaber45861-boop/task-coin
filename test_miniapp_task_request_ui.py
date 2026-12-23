@@ -61,7 +61,8 @@ _SAFE_INTERPOLATIONS = {
     "_cardStart('إضافة مهمة')",  # helper escapes its title argument
     "justSubmittedBlock",         # literal block — no server data, no ${}
     "chipClass",                  # built from _esc(r.status)
-    "reason",                     # built only from _esc(r.reason)
+    "reason",                     # built only from _esc(…r.reason)
+    "edit",                       # built only from _esc(r.request_id)
     "testid",                     # code-supplied selector, never server data
     "request.reason",             # assigned to textContent, never HTML
     "LIST_URL",                   # fetch URL, not an HTML sink
@@ -145,7 +146,7 @@ const vm = require('vm');
 
 const input = JSON.parse(fs.readFileSync(0, 'utf8'));
 const nodes = new Map();
-const state = { overlay: null };
+const state = { overlay: null, request: null };
 
 function makeElement(tag) {
     return {
@@ -154,6 +155,9 @@ function makeElement(tag) {
         value: '',
         hidden: false,
         disabled: false,
+        dataset: {},
+        options: [],
+        _on: Object.create(null),
         textContent: '',
         _attrs: Object.create(null),
         children: [],
@@ -165,8 +169,18 @@ function makeElement(tag) {
         appendChild(child) { this.children.push(child); return child; },
         set innerHTML(value) { this._html = String(value); },
         get innerHTML() { return this._html; },
-        addEventListener() {},
+        addEventListener(name, fn) { this._on[name] = fn; },
         remove() {},
+        // Buttons the rendered list markup offers for published tasks.
+        querySelectorAll() {
+            const ids = [...this._html.matchAll(/data-request-id="([^"]*)"/g)];
+            return ids.map((match) => {
+                const button = makeElement('button');
+                button.dataset.requestId = match[1];
+                nodes.set('edit:' + match[1], button);
+                return button;
+            });
+        },
         querySelector(sel) {
             if (!nodes.has(sel)) nodes.set(sel, makeElement('div'));
             return nodes.get(sel);
@@ -181,22 +195,40 @@ const ctx = {
         createElement: makeElement,
         body: { appendChild(el) { state.overlay = el; } }
     },
-    fetch: async () => ({
-        ok: input.response.ok,
-        json: async () => input.response.payload
-    })
+    fetch: async (url, options) => {
+        if (options && options.method) {
+            state.request = {
+                url, method: options.method, body: JSON.parse(options.body)
+            };
+        }
+        return {
+            ok: input.response.ok,
+            json: async () => input.response.payload
+        };
+    }
 };
+const byId = (id) => nodes.get(`[data-testid="${id}"]`) || {};
 vm.createContext(ctx);
 vm.runInContext(
     input.src + '\n;globalThis.__taskreq = TaskRequestUI;',
     ctx
 );
 
-ctx.__taskreq.open().then(() => {
+ctx.__taskreq.open().then(async () => {
+    if (input.edit) {
+        nodes.get('edit:' + input.edit)._on.click();
+        byId('taskreq-title').value = 'عنوان جديد';
+        state.disabled = [...nodes.keys()].filter((k) => nodes.get(k).disabled);
+        state.editNote = byId('taskreq-editnote').textContent;
+        await byId('taskreq-submit')._on.click();
+    }
     const list = nodes.get('[data-testid="taskreq-list"]');
     process.stdout.write(JSON.stringify({
         overlayHtml: state.overlay ? state.overlay.innerHTML : '',
         listHtml: list ? list.innerHTML : '',
+        request: state.request,
+        disabled: state.disabled || [],
+        shownNote: state.editNote || '',
         editNote: (nodes.get('[data-testid="taskreq-editnote"]') || {})
             .textContent || ''
     }));
@@ -207,11 +239,11 @@ ctx.__taskreq.open().then(() => {
 """
 
 
-def _run(response: dict) -> dict:
+def _run(response: dict, edit: int | None = None) -> dict:
     """Execute the shipped task-request.js against a stubbed fetch."""
     if shutil.which("node") is None:
         pytest.skip("node is not available in this environment")
-    payload = {"src": _src(), "response": response}
+    payload = {"src": _src(), "response": response, "edit": edit}
     result = subprocess.run(
         ["node", "-e", _HARNESS_JS],
         input=json.dumps(payload, ensure_ascii=False),
@@ -387,3 +419,47 @@ class TestRepeatIntervalsUI:
         assert "Number.isInteger(hours)" in body
         assert "![1, 3, 6, 12, 24].includes(hours)" in body
         assert "_formError('اختر فاصل تكرار صالحًا.')" in body
+
+
+class TestEditingAPublishedTask:
+    """An approved request with a live task offers an edit that goes
+    back to review; only title, description and target are open."""
+
+    PUBLISHED = dict(
+        request_id=7, status="approved", task_id=31, repeat_policy="repeatable",
+        repeat_hours=6, max_executions=10,
+    )
+
+    def test_edit_is_offered_only_on_published_requests(self):
+        html = _run(_ok_with([
+            _request(**self.PUBLISHED),
+            _request(request_id=8, status="pending", task_id=32),
+            _request(request_id=9, status="rejected"),
+        ]))["listHtml"]
+        assert html.count('data-testid="taskreq-edit-published"') == 1
+        assert 'data-request-id="7"' in html
+        assert ">⏳ التعديل قيد المراجعة<" in html
+
+    def test_rejected_edit_is_explained_on_the_live_task(self):
+        html = _run(_ok_with([
+            _request(**self.PUBLISHED, reason="الرابط لا يعمل"),
+        ]))["listHtml"]
+        assert ">رُفض التعديل: الرابط لا يعمل<" in html
+        assert ">✅ منشورة<" in html
+
+    def test_edit_patches_the_same_request_with_funded_fields_locked(self):
+        out = _run(_ok_with([_request(**self.PUBLISHED)]), edit=7)
+        assert out["request"]["method"] == "PATCH"
+        assert out["request"]["url"] == "/api/task-requests/7"
+        body = out["request"]["body"]
+        assert body["title"] == "عنوان جديد"
+        # The stored plan is prefilled, never reset to the defaults.
+        assert body["repeat_policy"] == "repeatable"
+        assert body["repeat_hours"] == 6
+        assert body["max_executions"] == 10
+        assert {re.search(r'"(.*)"', k).group(1) for k in out["disabled"]} >= {
+            "taskreq-provider", "taskreq-action", "taskreq-reward",
+            "taskreq-max-executions", "taskreq-repeat-policy",
+            "taskreq-repeat-hours",
+        }
+        assert "تتوقف المهمة" in out["shownNote"]

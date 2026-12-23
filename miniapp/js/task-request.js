@@ -12,7 +12,9 @@
  * - POST   /api/task-requests            → create a pending request
  * - GET    /api/task-requests            → the caller's own requests
  * - PATCH  /api/task-requests/<id>       → edit + resubmit a request
- *   the admin returned for changes
+ *   the admin returned for changes, or edit a task that is already
+ *   published (title / description / target only — it goes back to
+ *   review and is published again as a new version)
  * - there is NO approve/reject control here: those exist only on the
  *   Telegram admin side, and the server rejects any such attempt
  * - every field is validated server-side; the small client checks
@@ -92,9 +94,17 @@ const TaskRequestUI = (() => {
     let overlay = null;
     let busy = false;
     let requestsCache = [];
-    // When the admin returned a request for changes, the form edits
-    // that request (PATCH); null → a fresh proposal (POST).
+    // When the admin returned a request for changes, or the user edits a
+    // published task, the form edits that request (PATCH); null → a
+    // fresh proposal (POST).
     let editRequestId = null;
+    // Funded at the first approval, so they stay as they are on a
+    // published task (the server keeps the stored values regardless).
+    const LOCKED_WHEN_PUBLISHED = [
+        'taskreq-provider', 'taskreq-action', 'taskreq-reward',
+        'taskreq-max-executions', 'taskreq-repeat-policy',
+        'taskreq-repeat-hours'
+    ];
     let justSubmitted = false;
 
     /** Verified Telegram initData, using the existing auth infrastructure. */
@@ -394,19 +404,51 @@ const TaskRequestUI = (() => {
             // just like title/reason, so it is escaped at the
             // injection point too. Known labels pass through _esc
             // unchanged — the rendered text never differs.
-            const label = STATUS_LABELS[r.status] || r.status;
+            const published = _isPublished(r);
+            const label = published && r.status === 'pending'
+                ? '⏳ التعديل قيد المراجعة'
+                : STATUS_LABELS[r.status] || r.status;
             const chipClass = 'taskreq-chip taskreq-chip-' + _esc(r.status);
+            // An approved request carries a reason only when the admin
+            // rejected its latest edit and kept the approved version.
+            const reasonPrefix = r.status === 'approved' ? 'رُفض التعديل: ' : '';
             const reason = r.reason
                 ? `<span class="taskreq-reason"
-                         data-testid="taskreq-reason">${_esc(r.reason)}</span>`
+                         data-testid="taskreq-reason">${_esc(reasonPrefix + r.reason)}</span>`
+                : '';
+            const edit = published && r.status === 'approved'
+                ? `<button type="button" class="taskreq-secondary"
+                         data-testid="taskreq-edit-published"
+                         data-request-id="${_esc(r.request_id)}">تعديل المهمة</button>`
                 : '';
             return `<div class="taskreq-item"
                      data-testid="taskreq-item" data-status="${_esc(r.status)}">
                 <span class="taskreq-item-title">${_esc(r.title)}</span>
                 <span class="${chipClass}">${_esc(label)}</span>
                 ${reason}
+                ${edit}
             </div>`;
         }).join('');
+        list.querySelectorAll('[data-testid="taskreq-edit-published"]')
+            .forEach((button) => {
+                button.addEventListener('click', () => {
+                    _haptic();
+                    editRequestId = Number(button.dataset.requestId);
+                    _formError('');
+                    _applyEditMode();
+                    const note = overlay.querySelector(
+                        '[data-testid="taskreq-editnote"]'
+                    );
+                    if (note && note.scrollIntoView) {
+                        note.scrollIntoView({ block: 'start' });
+                    }
+                });
+            });
+    }
+
+    /** The request already has a live task behind it. */
+    function _isPublished(request) {
+        return request.task_id !== null && request.task_id !== undefined;
     }
 
     function _editableRequest() {
@@ -453,17 +495,22 @@ const TaskRequestUI = (() => {
         const select = overlay.querySelector(
             '[data-testid="taskreq-repeat-policy"]'
         );
+        if (select) {
+            select.addEventListener('change', _syncRepeatHours);
+        }
+        _syncRepeatHours();
+    }
+
+    function _syncRepeatHours() {
+        const select = overlay.querySelector(
+            '[data-testid="taskreq-repeat-policy"]'
+        );
         const field = overlay.querySelector(
             '[data-testid="taskreq-repeat-hours-field"]'
         );
-        if (!select || !field) {
-            return;
-        }
-        const apply = () => {
+        if (select && field) {
             field.hidden = select.value !== 'repeatable';
-        };
-        select.addEventListener('change', apply);
-        apply();
+        }
     }
 
     function _setField(testid, value) {
@@ -495,6 +542,13 @@ const TaskRequestUI = (() => {
         );
         const newBtn = overlay.querySelector('[data-testid="taskreq-new"]');
         const request = _editableRequest();
+        const published = Boolean(request) && _isPublished(request);
+        LOCKED_WHEN_PUBLISHED.forEach((testid) => {
+            const node = overlay.querySelector(`[data-testid="${testid}"]`);
+            if (node) {
+                node.disabled = published;
+            }
+        });
         if (!request) {
             if (note) {
                 note.hidden = true;
@@ -529,12 +583,20 @@ const TaskRequestUI = (() => {
         if (action) {
             action.value = request.action;
         }
+        // Without these the form would resubmit the defaults and
+        // silently drop the stored repeat plan.
+        _setField('taskreq-repeat-policy', request.repeat_policy || 'one_time');
+        if (request.repeat_hours) {
+            _setField('taskreq-repeat-hours', String(request.repeat_hours));
+        }
+        _syncRepeatHours();
         if (note) {
             const reason = request.reason
                 ? ` ملاحظة الإدارة: ${request.reason}`
                 : '';
-            note.textContent =
-                'هذا الطلب يحتاج إلى تعديل — عدّل البيانات ثم أعد الإرسال للمراجعة.' + reason;
+            note.textContent = (published
+                ? 'مهمة منشورة: يمكنك تعديل العنوان والوصف والرابط. عند الإرسال تتوقف المهمة عن استقبال منفذين جدد حتى تعتمد الإدارة النسخة الجديدة وتنشرها، دون أي خصم جديد.'
+                : 'هذا الطلب يحتاج إلى تعديل — عدّل البيانات ثم أعد الإرسال للمراجعة.') + reason;
             note.hidden = false;
         }
         if (newBtn) {

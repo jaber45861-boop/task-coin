@@ -19,6 +19,12 @@ State machine (only these transitions exist)::
                                                        │
                                      user PATCH ────────┘ → pending
 
+A PUBLISHED request (``published_task_id`` set) goes round again when
+its task is edited: approved ──user PATCH──→ pending, and approving it
+creates the task's next approval version (``task_versions``) on the
+SAME task.  Rejecting such a revision returns it to approved with the
+previously approved content.
+
 Boundaries — this module must NOT:
 - create ``tasks`` rows: approval orchestration (claim CAS →
   ``task_creation.create_task_from_spec`` → mark published, all in
@@ -43,6 +49,7 @@ import sqlite3
 from dataclasses import dataclass
 
 import db
+import task_versions
 from task_capacity import (
     validate_max_executions,
     validate_reservation_minutes,
@@ -128,6 +135,22 @@ class TaskRequest:
     def reward(self) -> int:
         """Whole-USDT compatibility/display value (int math only)."""
         return whole_usdt_reward(self.reward_units)
+
+    @property
+    def is_revision(self) -> bool:
+        """An open request about a task that is already published."""
+        return (
+            self.published_task_id is not None
+            and self.status != STATUS_APPROVED
+        )
+
+    @property
+    def submission_count(self) -> int:
+        """How many times this request was sent to review (≥ 1)."""
+        return max(1, sum(
+            1 for event in self.history
+            if isinstance(event, dict) and event.get("event") == "submitted"
+        ))
 
     @property
     def repeat_policy(self):
@@ -425,10 +448,37 @@ def create_request(user_id: int, raw: object) -> TaskRequest:
     return _row_to_request(row)
 
 
+# What an advertiser may change on a task that is already published.
+# The reward and the execution plan were funded at the first approval;
+# those keys always keep their stored value.
+REVISABLE_FIELDS = ("title", "description", "target_ref")
+
+MSG_NOT_EDITABLE = "لا يمكن تعديل هذا الطلب في وضعه الحالي."
+MSG_REVISION_BLOCKED = "المهمة مؤرشفة أو قيد مراجعة الإدارة ولا يمكن تعديلها الآن."
+MSG_NO_CHANGES = "لم تغيّر شيئًا في المهمة المنشورة."
+
+
+def _require_revisable(conn: sqlite3.Connection, task_id: int) -> None:
+    """A published task accepts a revision only while it IS its
+    approved version — not archived, and not already under review."""
+    task = conn.execute(
+        "SELECT archived_at, deleted_at, needs_review_at FROM tasks "
+        "WHERE id = ?",
+        (task_id,),
+    ).fetchone()
+    if task is None or any(task):
+        raise TaskRequestError(MSG_REVISION_BLOCKED)
+
+
 def resubmit_request(
     request_id: object, user_id: object, raw: object
 ) -> TaskRequest:
-    """Owner edit + resubmit: ``changes_requested`` → ``pending``.
+    """Owner edit + resubmit → ``pending``.
+
+    From ``changes_requested`` (the admin returned it), or from
+    ``approved``: editing a published task sends it back to review and
+    withdraws the task until the admin approves the new version.  On a
+    published task only :data:`REVISABLE_FIELDS` change.
 
     Identity is the ownership column — a foreign or missing id is
     indistinguishable from "not found" for the caller.  Validation
@@ -448,10 +498,21 @@ def resubmit_request(
         current = _row_to_request(row)
         if current is None or current.user_id != user_id:
             raise TaskRequestError("الطلب غير موجود.")
-        if current.status != STATUS_CHANGES_REQUESTED:
-            raise TaskRequestError(
-                "لا يمكن تعديل هذا الطلب في وضعه الحالي."
-            )
+        task_id = current.published_task_id
+        if current.status != STATUS_CHANGES_REQUESTED and not (
+            current.status == STATUS_APPROVED and task_id is not None
+        ):
+            raise TaskRequestError(MSG_NOT_EDITABLE)
+        if task_id is not None:
+            payload = {
+                **current.payload,
+                **{field: payload[field] for field in REVISABLE_FIELDS},
+            }
+            if current.status == STATUS_APPROVED:
+                if payload == current.payload:
+                    raise TaskRequestError(MSG_NO_CHANGES)
+                _require_revisable(conn, task_id)
+                task_versions.request_review(conn, task_id)
         history = list(current.history) + [
             _event("resubmitted"),
             _event("submitted"),
@@ -468,7 +529,7 @@ def resubmit_request(
                 json.dumps(history, ensure_ascii=False),
                 request_id,
                 user_id,
-                STATUS_CHANGES_REQUESTED,
+                current.status,
             ),
         )
         if cursor.rowcount != 1:
@@ -488,15 +549,18 @@ def resubmit_request(
 # ── Admin transitions (edit / return / reject) ────────────────────────
 
 
-def _require_pending(
-    conn, request_id: int
-) -> TaskRequest:
-    row = conn.execute(
+def _read(conn, request_id: int) -> TaskRequest | None:
+    return _row_to_request(conn.execute(
         f"SELECT {_COLUMNS} FROM user_task_requests "
         "WHERE request_id = ?",
         (request_id,),
-    ).fetchone()
-    request = _row_to_request(row)
+    ).fetchone())
+
+
+def _require_pending(
+    conn, request_id: int
+) -> TaskRequest:
+    request = _read(conn, request_id)
     if request is None:
         raise TaskRequestError("الطلب غير موجود.")
     if request.status != STATUS_PENDING:
@@ -519,7 +583,15 @@ def admin_edit_field(
         raise TaskRequestError("لا تملك صلاحية هذا الإجراء.")
     with db.transaction() as conn:
         request = _require_pending(conn, request_id)
+        if request.is_revision and field not in REVISABLE_FIELDS:
+            raise TaskRequestError(
+                "المكافأة مموّلة منذ الاعتماد الأول ولا تتغير بتعديل المهمة."
+            )
         payload = validate_field(field, value, request.payload)
+        if request.is_revision:
+            # Only the edited field changes; the plan was funded at the
+            # first approval and keeps its stored values.
+            payload = {**request.payload, field: payload[field]}
         history = list(request.history) + [
             _event(
                 "admin_edit",
@@ -596,30 +668,49 @@ def admin_return_request(
 def admin_reject_request(
     request_id: object, admin_id: object, reason: object
 ) -> TaskRequest:
-    """Admin rejects a pending request (terminal, with a reason)."""
+    """Admin rejects a request, with a reason.
+
+    A new proposal must be pending and ends as ``rejected``.  Rejecting
+    a revision of a published task (pending, or returned and never
+    resubmitted) discards the edit instead: the approved version is in
+    force again, with no new version and nothing to publish.
+    """
     if isinstance(request_id, bool) or not isinstance(request_id, int):
         raise TaskRequestError("الطلب غير موجود.")
     if isinstance(admin_id, bool) or not isinstance(admin_id, int):
         raise TaskRequestError("لا تملك صلاحية هذا الإجراء.")
     reason = _clean_reason(reason)
     with db.transaction() as conn:
-        request = _require_pending(conn, request_id)
+        request = _read(conn, request_id)
+        if request is None or not (
+            request.is_revision
+            and request.status == STATUS_CHANGES_REQUESTED
+        ):
+            request = _require_pending(conn, request_id)
+        status, payload = STATUS_REJECTED, request.payload
+        if request.is_revision:
+            status = STATUS_APPROVED
+            payload = task_versions.discard_request_revision(
+                conn, request.published_task_id, payload
+            )
         history = list(request.history) + [
             _event("rejected", actor=admin_id, reason=reason)
         ]
         conn.execute(
             "UPDATE user_task_requests "
-            "SET status = ?, decision_reason = ?, decided_by = ?, "
-            "    history_json = ?, decided_at = CURRENT_TIMESTAMP, "
+            "SET status = ?, payload_json = ?, decision_reason = ?, "
+            "    decided_by = ?, history_json = ?, "
+            "    decided_at = CURRENT_TIMESTAMP, "
             "    updated_at = CURRENT_TIMESTAMP "
             "WHERE request_id = ? AND status = ?",
             (
-                STATUS_REJECTED,
+                status,
+                json.dumps(payload, ensure_ascii=False),
                 reason,
                 admin_id,
                 json.dumps(history, ensure_ascii=False),
                 request_id,
-                STATUS_PENDING,
+                request.status,
             ),
         )
         row = conn.execute(
@@ -686,6 +777,7 @@ def mark_approved(
     request_id: int,
     admin_id: int,
     task_id: int,
+    version: int | None = None,
 ) -> None:
     """Record the decision + published task id (same transaction)."""
     history = None
@@ -697,7 +789,9 @@ def mark_approved(
     request = _row_to_request(row)
     if request is not None:
         history = list(request.history) + [
-            _event("approved", actor=admin_id, task_id=task_id)
+            _event(
+                "approved", actor=admin_id, task_id=task_id, version=version
+            )
         ]
     conn.execute(
         "UPDATE user_task_requests "

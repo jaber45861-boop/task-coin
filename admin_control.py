@@ -150,11 +150,13 @@ import support_service
 import task_channel_post
 import task_request_admin
 import task_taxonomy
+import task_versions
 import withdrawal_admin
 import withdrawal_store
 from config import ADMINS, is_admin
 from rate_quote import RateQuoteError
 from rate_store import RateStoreError
+from task_creation import reward_units_to_text
 
 logger = logging.getLogger(__name__)
 
@@ -174,6 +176,8 @@ MSG_NO_PENDING = "⚠️ لا توجد عملية معلّقة للتأكيد."
 TOAST_ENABLED = "✅ تم التفعيل"
 TOAST_DISABLED = "✅ تم التعطيل"
 TOAST_EDITED = "✅ تم التعديل"
+TOAST_VERSION_APPROVED = "✅ تم الاعتماد، يجري النشر"
+TOAST_RETRY_RESULT = "📣 وصلت النسخة إلى {sent} محادثة"
 TOAST_CANCELLED = "❌ تم الإلغاء"
 # MT-ADMIN-36: pause / resume / archive toasts
 TOAST_PAUSED = "⏸️ تم الإيقاف المؤقت"
@@ -352,6 +356,10 @@ _USERS_DETAIL_RE = re.compile(r"users:v:([0-9]{1,15})")
 #   ctl:tasks:field:<title|desc>:<task_id>    arm one text input
 #   ctl:tasks:confirm:<enable|disable|edit>:<task_id>  confirmation
 #   ctl:tasks:cancel:<task_id>                cancel pending / back
+#   ctl:tasks:approve:<task_id>               review an edited task
+#   ctl:tasks:confirm:approve:<task_id>       approve it as a version
+#   ctl:tasks:log:<task_id>                   versions + publish log
+#   ctl:tasks:retry:<task_id>                 resend failed posts
 # Bounds keep stale/oversized presses out of the handler entirely:
 # pages ≤ 9 digits, ids ≤ 15 digits, operations from fixed sets.
 OP_TASKS = "tasks"
@@ -371,8 +379,12 @@ _TASKS_PAUSE_RE = re.compile(r"tasks:pause:([0-9]{1,15})")
 _TASKS_RESUME_RE = re.compile(r"tasks:resume:([0-9]{1,15})")
 _TASKS_DELETE_RE = re.compile(r"tasks:delete:([0-9]{1,15})")
 _TASKS_ARCHIVE_RE = re.compile(r"tasks:archive:([0-9]{1,15})")
+_TASKS_APPROVE_RE = re.compile(r"tasks:approve:([0-9]{1,15})")
+_TASKS_LOG_RE = re.compile(r"tasks:log:([0-9]{1,15})")
+_TASKS_RETRY_RE = re.compile(r"tasks:retry:([0-9]{1,15})")
 _TASKS_CONFIRM_RE = re.compile(
-    r"tasks:confirm:(enable|disable|edit|pause|resume|delete|archive):([0-9]{1,15})"
+    r"tasks:confirm:(enable|disable|edit|pause|resume|delete|archive|approve)"
+    r":([0-9]{1,15})"
 )
 
 # MT-ADMIN-37: the in-place admins module owns its own closed
@@ -748,6 +760,9 @@ def parse_callback(data: object) -> str | None:
         (_TASKS_EDIT_RE, f"{OP_TASKS}:edit:%d"),
         (_TASKS_DELETE_RE, f"{OP_TASKS}:delete:%d"),
         (_TASKS_ARCHIVE_RE, f"{OP_TASKS}:archive:%d"),
+        (_TASKS_APPROVE_RE, f"{OP_TASKS}:approve:%d"),
+        (_TASKS_LOG_RE, f"{OP_TASKS}:log:%d"),
+        (_TASKS_RETRY_RE, f"{OP_TASKS}:retry:%d"),
         (_TASKS_CANCEL_RE, f"{OP_TASKS}:cancel:%d"),
     ):
         match = pattern.fullmatch(op)
@@ -1865,6 +1880,8 @@ async def admin_add_text_input(update, context) -> None:
 # bounded task id, the fixed field token, the admin id and the
 # validated new text — never financial values, never secrets.
 _PENDING_TASK_EDITS: dict[int, dict] = {}
+# (chat id, task id) → the edited content shown for approval.
+_PENDING_TASK_APPROVALS: dict[tuple, dict] = {}
 
 
 def _task_ref(task: dict) -> str:
@@ -1877,8 +1894,9 @@ def _task_ref(task: dict) -> str:
 
 
 def _task_row_label(task: dict) -> str:
-    """One tappable task row for the list."""
-    return f"📋 {_task_ref(task)}"
+    """One tappable task row; 📝 = edited, waiting for approval."""
+    icon = "📝" if task.get("needs_review_at") else "📋"
+    return f"{icon} {_task_ref(task)}"
 
 
 def _task_page_count(total: int) -> int:
@@ -2009,6 +2027,8 @@ def build_task_detail_text(task: dict | None) -> str:
         state += " / ⏸️ متوقفة مؤقتًا"
     if task.get("archived_at"):
         state += " / 🗄️ مؤرشة"
+    if task.get("needs_review_at"):
+        state += " / 🔍 تعديل بانتظار الاعتماد"
     policy = task.get("repeat_policy")
     hours = task.get("repeat_hours")
     if policy == "repeatable" and isinstance(hours, int):
@@ -2065,6 +2085,22 @@ def build_task_detail_keyboard(task_id: int, task: dict | None):
     no type, no hard delete when dependencies exist."""
     rows = []
     if task is not None:
+        # ── edited after approval → review and approve it ──
+        if task.get("needs_review_at"):
+            request_id = task_versions.find_open_request(task_id)
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        "🔍 مراجعة التعديل واعتماده",
+                        callback_data=(
+                            f"{CALLBACK_PREFIX}{OP_TASKS}:approve:{task_id}"
+                            if request_id is None
+                            else f"{task_request_admin.CALLBACK_PREFIX}:"
+                            f"{task_request_admin.OP_VIEW}:{request_id}"
+                        ),
+                    )
+                ]
+            )
         # ── active toggle (enable/disable) ──
         if task.get("active"):
             rows.append(
@@ -2125,6 +2161,16 @@ def build_task_detail_keyboard(task_id: int, task: dict | None):
                 )
             ]
         )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    "📜 سجل النسخ والنشر",
+                    callback_data=(
+                        f"{CALLBACK_PREFIX}{OP_TASKS}:log:{task_id}"
+                    ),
+                )
+            ]
+        )
         # ── archive / delete ──
         rows.append(
             [
@@ -2151,6 +2197,112 @@ def build_task_detail_keyboard(task_id: int, task: dict | None):
             InlineKeyboardButton(
                 "⬅️ رجوع",
                 callback_data=f"{CALLBACK_PREFIX}{TASKS_BACK_OP}",
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(rows)
+
+
+def build_task_approve_text(task: dict, approved: dict | None) -> str:
+    """The edited content, next to what is currently approved."""
+    approved = approved or {}
+    lines = [
+        "🔍 اعتماد نسخة جديدة من المهمة",
+        "",
+        f"المهمة: {_task_ref(task)}",
+        "",
+    ]
+    for label, new, old in (
+        ("📌 العنوان", task.get("title"), approved.get("title")),
+        ("📝 الوصف", task.get("description"), approved.get("description")),
+        (
+            "💰 المكافأة",
+            f"{reward_units_to_text(task.get('reward_units') or 0)} USDT",
+            f"{reward_units_to_text(approved.get('reward_units') or 0)} USDT",
+        ),
+    ):
+        lines.append(f"{label}: {new}")
+        if new != old:
+            lines.append(f"   قبل التعديل: {old}")
+    lines += [
+        "",
+        "ستُنشر هذه النسخة مرة واحدة في كل وجهات النشر المسجّلة.",
+        "هل تريد اعتمادها؟",
+    ]
+    return "\n".join(lines)
+
+
+_PUBLICATION_LABELS = {
+    "pending": "⏳ بانتظار الإرسال",
+    "sending": "⏳ يجري الإرسال",
+    "published": "✅ نُشرت",
+    "failed": "❌ فشل، يمكن إعادة المحاولة",
+    "uncertain": "⚠️ نتيجة الإرسال غير مؤكدة، لن يعاد تلقائيًا",
+    "cancelled": "🚫 أُلغي لصدور نسخة أحدث",
+}
+# The log card stays under Telegram's 4096-character limit.
+_LOG_MAX_CHARS = 3500
+
+
+def build_task_log_text(task: dict, history: list[dict]) -> str:
+    """Approved versions, newest first, with every chat's result."""
+    header = [f"📜 سجل النسخ والنشر — {_task_ref(task)}", ""]
+    if not history:
+        return "\n".join(header + ["لا توجد نسخة معتمدة مسجّلة بعد."])
+    blocks = []
+    for entry in history:
+        lines = [
+            f"🔖 الإصدار {entry['approval_version']}",
+            f"📅 تاريخ الاعتماد: {entry['approved_at']} UTC",
+        ]
+        if entry["approved_by"] is not None:
+            lines.append(f"👤 اعتمدها: {entry['approved_by']}")
+        for post in entry["publications"]:
+            where = post["chat_title"] or post["chat_id"]
+            line = (
+                f"• {where}: "
+                f"{_PUBLICATION_LABELS.get(post['state'], post['state'])}"
+            )
+            if post["published_at"]:
+                line += f" ({post['published_at']} UTC)"
+            lines.append(line)
+            if post["last_error"]:
+                lines.append(f"   {post['last_error'][:120]}")
+        if not entry["publications"]:
+            lines.append("• لم تكن هناك وجهات نشر.")
+        blocks.append("\n".join(lines))
+    text = "\n".join(header) + blocks[0][:_LOG_MAX_CHARS]
+    for block in blocks[1:]:
+        if len(text) + len(block) > _LOG_MAX_CHARS:
+            return text + "\n\n… نسخ أقدم غير معروضة."
+        text += "\n\n" + block
+    return text
+
+
+def build_task_log_keyboard(
+    task_id: int, history: list[dict]
+) -> InlineKeyboardMarkup:
+    rows = []
+    # Only the latest version can ever be sent.
+    if history and any(
+        post["state"] in ("pending", "failed")
+        for post in history[0]["publications"]
+    ):
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    "🔁 إعادة إرسال ما لم يصل",
+                    callback_data=(
+                        f"{CALLBACK_PREFIX}{OP_TASKS}:retry:{task_id}"
+                    ),
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                "⬅️ رجوع",
+                callback_data=f"{CALLBACK_PREFIX}{OP_TASKS}:v:{task_id}",
             )
         ]
     )
@@ -2195,6 +2347,7 @@ def build_task_delete_confirm_text(task: dict, deps: dict) -> str:
             ("مطالبات التسليم", "submissions"),
             ("سجلات التمويل", "funding"),
             ("سجلات الأستاذ المالي", "ledger_entries"),
+            ("سجل إصدارات الاعتماد", "approvals"),
         ):
             if deps[key]:
                 lines.append(f"  • {label}: {deps[key]}")
@@ -2452,14 +2605,38 @@ def _apply_task_confirm(task_id: int, kind: str, chat_id, actor: int):
                     if field == "title"
                     else {"description": pending["value"]}
                 )
-                if not db.update_task(task_id, **kwargs):
-                    text, result = MSG_STALE_TASK, "stale-race"
+                try:
+                    updated = task_versions.edit_task(task_id, **kwargs)
+                except task_versions.TaskVersionError as exc:
+                    text, result = str(exc), "revision-open"
                 else:
-                    toast, result = TOAST_EDITED, "applied"
-                    db.write_audit_log(
-                        actor, "task_edit", "task", task_id,
-                        f'{{"field": "{field}"}}',
-                    )
+                    if not updated:
+                        text, result = MSG_STALE_TASK, "stale-race"
+                    else:
+                        toast, result = TOAST_EDITED, "applied"
+                        db.write_audit_log(
+                            actor, "task_edit", "task", task_id,
+                            f'{{"field": "{field}"}}',
+                        )
+    elif kind == "approve":
+        # The content this admin was shown (single-use): anything else
+        # is refused, so an edit is never approved unseen.
+        shown = _PENDING_TASK_APPROVALS.pop((chat_id, task_id), None)
+        if shown is None:
+            text, result = MSG_NO_PENDING, "no-pending"
+        else:
+            try:
+                version = task_channel_post.approve_pending_edit(
+                    task_id, actor, shown
+                )
+            except task_versions.TaskVersionError as exc:
+                text, result = str(exc), "refused"
+            else:
+                toast, result = TOAST_VERSION_APPROVED, "applied"
+                db.write_audit_log(
+                    actor, "task_approve_version", "task", task_id,
+                    f'{{"approval_version": {version}}}',
+                )
     elif kind == "archive":
         task = db.get_task(task_id)
         if task is None:
@@ -2656,11 +2833,43 @@ async def _handle_tasks_op(update, context, query, op: str,
             )
             if kind in (
                 "pause", "resume", "archive", "delete", "edit",
-                "enable", "disable",
+                "enable", "disable", "approve",
             ):
-                # PR #12 — keep the official-channel post in sync
-                # (best-effort; silent no-op unless published).
+                # Keep the published posts in sync, and send a newly
+                # approved version (best-effort, once per chat).
                 await task_channel_post.sync_post_async(task_id)
+        elif op.startswith(f"{OP_TASKS}:approve:"):
+            view = "tasks:approve"
+            task_id = int(op.rsplit(":", 1)[1])
+            task = db.get_task(task_id)
+            if task is None:
+                text, markup = MSG_TASK_NOT_FOUND, _tasks_back_keyboard()
+            elif not task.get("needs_review_at"):
+                text, markup = MSG_STALE_TASK, _tasks_back_keyboard()
+            else:
+                _PENDING_TASK_APPROVALS[(chat_id, task_id)] = (
+                    task_versions.live_content(task_id)
+                )
+                text = build_task_approve_text(
+                    task, task_versions.approved_content(task_id)
+                )
+                markup = build_task_confirm_keyboard("approve", task_id)
+        elif (
+            op.startswith(f"{OP_TASKS}:log:")
+            or op.startswith(f"{OP_TASKS}:retry:")
+        ):
+            view = "tasks:log"
+            task_id = int(op.rsplit(":", 1)[1])
+            task = db.get_task(task_id)
+            if task is None:
+                text, markup = MSG_TASK_NOT_FOUND, _tasks_back_keyboard()
+            else:
+                if op.startswith(f"{OP_TASKS}:retry:"):
+                    sent = await task_channel_post.publish_task(task_id)
+                    toast = TOAST_RETRY_RESULT.format(sent=sent)
+                history = task_versions.history(task_id)
+                text = build_task_log_text(task, history)
+                markup = build_task_log_keyboard(task_id, history)
         elif op.startswith(f"{OP_TASKS}:cancel:"):
             view = "tasks:detail"
             task_id = int(op.rsplit(":", 1)[1])

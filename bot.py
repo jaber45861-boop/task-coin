@@ -48,8 +48,10 @@ import admin_task_wizard
 import manual_proof_inbox
 import deposit_proof_admin
 import payment_method_admin
+import publish_groups
 import rate_admin
 import support_service
+import task_channel_post
 import task_creation
 import task_request_admin
 import deposit_notifications
@@ -1790,6 +1792,10 @@ def _run_telegram_bot(application: Application, stop_event: threading.Event) -> 
             )
             await application.start()
             logger.info("Telegram bot polling started (background thread)")
+            # Finish approved task posts a restart interrupted.  Only
+            # each task's LATEST version, and only chats that did not
+            # get it — earlier versions are never sent again.
+            application.create_task(task_channel_post.resume_publications())
             while not stop_event.is_set():
                 await asyncio.sleep(0.5)
         finally:
@@ -2093,6 +2099,18 @@ def main() -> None:
     app.add_handler(addchannel_conv, group=0)
     app.add_handler(removechannel_conv, group=0)
     app.add_handler(CommandHandler("listchannels", list_channels), group=0)
+    # Groups every approved task version is published to.  Admin gate
+    # inside each command; /addgroup is the only one that also works
+    # inside a group (to register that group), silent for non-admins.
+    app.add_handler(CommandHandler(
+        "addgroup", publish_groups.add_group_command,
+    ), group=0)
+    app.add_handler(CommandHandler(
+        "listgroups", publish_groups.list_groups_command,
+    ), group=0)
+    app.add_handler(CommandHandler(
+        "removegroup", publish_groups.remove_group_command,
+    ), group=0)
     # Admin-only task creation (telegram_channel).  Authorization is
     # enforced inside add_task; non-admins get an admin-only reply.
     # Not added to the BotCommand menu, same as the other admin commands.

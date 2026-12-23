@@ -64,6 +64,7 @@ import task_funding
 import task_request_admin as admin
 from test_task_channel_post import FakeTransport
 import task_request_store as store
+import task_versions
 import wallet
 
 
@@ -881,8 +882,8 @@ class TestChannelPublishOnApproval:
         assert stored.published_task_id is not None
         assert transport.sent == []
         # ambiguous delivery → the claim is HELD (never double-posted)
-        row = task_channel_post.get_post(stored.published_task_id)
-        assert row is not None
+        [version] = task_versions.history(stored.published_task_id)
+        [row] = version["publications"]
         assert row["message_id"] is None
         assert row["state"] == "uncertain"
 
@@ -954,7 +955,7 @@ class TestChannelPublishOnApproval:
         assert transport.sent == []
         with db.get_connection() as conn:
             claims = conn.execute(
-                "SELECT COUNT(*) AS n FROM task_channel_posts"
+                "SELECT COUNT(*) AS n FROM task_publications"
             ).fetchone()["n"]
             tasks = conn.execute(
                 "SELECT COUNT(*) AS n FROM tasks"

@@ -941,7 +941,9 @@ class TestTasksEditFlow(TasksTestBase):
         ) as upd:
             u1 = self._press(f"ctl:tasks:confirm:edit:{task_id}")
             u2 = self._press(f"ctl:tasks:confirm:edit:{task_id}")
-        upd.assert_called_once_with(task_id, title="عنوان جديد")
+        upd.assert_called_once_with(
+            task_id, title="عنوان جديد", conn=mock.ANY
+        )
         self.assertEqual(_answered(u1.callback_query), TOAST_EDITED)
         self.assertIn(
             "📌 العنوان: عنوان جديد", _edited(u1.callback_query)
@@ -962,7 +964,7 @@ class TestTasksEditFlow(TasksTestBase):
         ) as upd:
             u1 = self._press(f"ctl:tasks:confirm:edit:{task_id}")
         upd.assert_called_once_with(
-            task_id, description="سطر أول\nسطر ثانٍ"
+            task_id, description="سطر أول\nسطر ثانٍ", conn=mock.ANY
         )
         self.assertEqual(_answered(u1.callback_query), TOAST_EDITED)
         self.assertEqual(
@@ -1183,7 +1185,8 @@ class TestTasksSafety(TasksTestBase):
             self._send_text("وصف معدل")
             self._press(f"ctl:tasks:confirm:edit:{off_id}")
         self.assertEqual(upd.call_count, 4)
-        allowed = {"active", "title", "description"}
+        # conn: the edit shares one transaction with the review state
+        allowed = {"active", "title", "description", "conn"}
         forbidden = (
             "reward", "reward_units", "commission_units",
             "task_type", "repeat_policy", "repeat_hours", "db_path",

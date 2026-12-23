@@ -498,6 +498,17 @@ const Tasks = (() => {
             return;
         }
 
+        // Edited after its approval: the server refuses new starts until
+        // an admin approves the new version. A running attempt goes on.
+        if (task.needs_review === true && task.status !== 'started') {
+            const review = document.createElement('span');
+            review.className = 'task-waiting-label';
+            review.setAttribute('data-testid', 'task-needs-review');
+            review.textContent = 'التعديل بانتظار اعتماد الإدارة';
+            actions.appendChild(review);
+            return;
+        }
+
         // An 'expired' timeout record is restartable: the window closed
         // with no proof, the slot went back to the pool — show the same
         // start button as a fresh available cycle.
@@ -841,6 +852,7 @@ const Tasks = (() => {
                 description: updated.description,
                 reward: updated.reward,
                 reward_units: updated.reward_units,
+                needs_review: data.needs_review === true,
             }));
             _showNotice(data.message || 'تم تحديث المهمة', 'success');
             return;

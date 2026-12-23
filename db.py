@@ -753,6 +753,65 @@ def init_db(db_path: str | None = None) -> None:
             )
         """)
 
+        # ── Task approval versions ─────────────────────────────────
+        # Additive.  task_channel_posts above is kept read-only as the
+        # source of pre-versioning posts (task_versions imports a row
+        # the first time that task is touched).
+        #   tasks.needs_review_at  set when approved content was edited
+        #                          and awaits a NEW approval; NULL = the
+        #                          latest approved version is in force
+        #   task_approvals         one row per approval, 1, 2, 3 …, with
+        #                          the exact content that was approved
+        #   task_publications      one row per (task, version, chat): the
+        #                          PRIMARY KEY is the exactly-once guard
+        #                          and the row is the delivery log
+        #   task_publish_groups    the groups every approval is sent to
+        try:
+            conn.execute(
+                "ALTER TABLE tasks ADD COLUMN needs_review_at TIMESTAMP"
+            )
+        except sqlite3.OperationalError:
+            pass  # column already exists
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS task_approvals (
+                task_id INTEGER NOT NULL,
+                approval_version INTEGER NOT NULL
+                    CHECK (approval_version >= 1),
+                approved_by INTEGER,
+                approved_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                snapshot_json TEXT NOT NULL,
+                PRIMARY KEY (task_id, approval_version)
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS task_publications (
+                task_id INTEGER NOT NULL,
+                approval_version INTEGER NOT NULL,
+                chat_id TEXT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'pending'
+                    CHECK (state IN ('pending', 'sending', 'published',
+                                     'failed', 'uncertain', 'cancelled')),
+                message_id INTEGER,
+                display TEXT,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                published_at TIMESTAMP,
+                PRIMARY KEY (task_id, approval_version, chat_id)
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS task_publish_groups (
+                chat_id INTEGER PRIMARY KEY,
+                title TEXT NOT NULL,
+                username TEXT,
+                chat_type TEXT NOT NULL,
+                added_by INTEGER NOT NULL,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
         # ── Execution capacity columns (MT-TASK-28) ────────────────
         # Additive and NULLable: a pre-existing row keeps NULL for
         # both, i.e. unlimited executions and a start that never
@@ -2318,7 +2377,7 @@ def get_task(task_id: int, db_path: str | None = None) -> dict | None:
             "SELECT id, title, description, type, reward, reward_units, "
             "commission_units, active, paused, task_data, repeat_policy, "
             "repeat_hours, created_at, archived_at, deleted_at, "
-            "max_executions, reservation_minutes "
+            "max_executions, reservation_minutes, needs_review_at "
             "FROM tasks WHERE id = ?",
             (task_id,)
         ).fetchone()
@@ -2347,6 +2406,9 @@ def get_task(task_id: int, db_path: str | None = None) -> dict | None:
                 # start time (task_capacity.DEFAULT_RESERVATION_MINUTES).
                 "max_executions": row["max_executions"],
                 "reservation_minutes": row["reservation_minutes"],
+                # Edited after approval and awaiting a new one: not
+                # startable and not publishable until then.
+                "needs_review_at": row["needs_review_at"],
             }
         return None
 
@@ -2366,7 +2428,7 @@ def list_tasks(
             "id, title, description, type, reward, reward_units, "
             "commission_units, active, paused, "
             "task_data, repeat_policy, repeat_hours, created_at, "
-            "archived_at"
+            "archived_at, needs_review_at"
         )
         where = []
         params: list = []
@@ -2394,6 +2456,7 @@ def list_tasks(
                 "repeat_hours": row["repeat_hours"],
                 "created_at": row["created_at"],
                 "archived_at": row["archived_at"],
+                "needs_review_at": row["needs_review_at"],
             }
             for row in cursor.fetchall()
         ]
@@ -2499,13 +2562,18 @@ def update_task(task_id: int, title: str | None = None, description: str | None 
 def _task_dependency_count(conn: sqlite3.Connection, task_id: int) -> int:
     """Count sensitive dependency rows referencing *task_id*.
 
-    Counts rows in ``user_tasks``, ``task_submissions``, ``task_funding``
-    and ledger entries whose ``reference_type='task'`` and
-    ``reference_id=task_id``.  admin_notifications about the task are
+    Counts rows in ``user_tasks``, ``task_submissions``, ``task_funding``,
+    ``task_approvals`` and ledger entries whose ``reference_type='task'``
+    and ``reference_id=task_id``.  admin_notifications about the task are
     informational (kept, not deleted) and are not counted here.
+
+    The approval log counts because ``tasks.id`` has no AUTOINCREMENT: a
+    physical delete frees the id, and a later task reusing it would
+    inherit this task's versions and publication claims.
     """
     total = 0
-    for table in ("user_tasks", "task_submissions", "task_funding"):
+    for table in ("user_tasks", "task_submissions", "task_funding",
+                  "task_approvals"):
         row = conn.execute(
             f"SELECT COUNT(*) AS c FROM {table} WHERE task_id = ?",
             (task_id,),
@@ -2529,6 +2597,7 @@ def get_task_dependencies(task_id: int, db_path: str | None = None) -> dict:
       ``submissions``    — count of task_submissions
       ``funding``        — count of task_funding rows
       ``ledger_entries`` — count of ledger entries referencing the task
+      ``approvals``      — count of approved versions (publication log)
       ``total``          — total sensitive dependencies
       ``safe_to_delete`` — True when total == 0
     """
@@ -2537,7 +2606,8 @@ def get_task_dependencies(task_id: int, db_path: str | None = None) -> dict:
             "SELECT 1 FROM tasks WHERE id = ?", (task_id,)
         ).fetchone() is not None
         counts = {}
-        for table in ("user_tasks", "task_submissions", "task_funding"):
+        for table in ("user_tasks", "task_submissions", "task_funding",
+                      "task_approvals"):
             row = conn.execute(
                 f"SELECT COUNT(*) AS c FROM {table} WHERE task_id = ?",
                 (task_id,),
@@ -2556,6 +2626,7 @@ def get_task_dependencies(task_id: int, db_path: str | None = None) -> dict:
             "submissions": counts["task_submissions"],
             "funding": counts["task_funding"],
             "ledger_entries": counts["ledger"],
+            "approvals": counts["task_approvals"],
             "total": total,
             "safe_to_delete": total == 0,
         }
