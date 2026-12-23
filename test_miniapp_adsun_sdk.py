@@ -4,7 +4,8 @@ Adsun Mini App SDK — browser behaviour (the shipped JavaScript)
 
 Runs ``miniapp/js/adsun.js`` (app page) and ``adsun_frame.js`` (the
 sandboxed SDK host) in Node's ``vm`` with a tiny fake DOM, fetch, fake
-timers and a fake Adsun SDK whose event names match the real one:
+timers and a fake Adsun SDK whose event names match the real one (the
+entry interstitial's tests, ``test_miniapp_entry_ad``, share it):
 
 - the SDK is loaded from Adsun's official URL and initialised with the
   block id only (never ``debug``), and every outcome is reported once
@@ -29,6 +30,8 @@ import pytest
 from test_miniapp_auth import _make_init_data
 
 ADSUN_JS = Path("miniapp/js/adsun.js")
+ENTRY_JS = Path("miniapp/js/entry-ad.js")
+APP_JS = Path("miniapp/js/app.js")
 FRAME_JS = Path("adsun_frame.js")
 INIT_DATA = _make_init_data(user_id=5501)
 
@@ -47,6 +50,9 @@ const fakeClearTimeout = (id) => timers.delete(id);
 const flush = async () => {
     for (let i = 0; i < 25; i++) await new Promise((r) => setImmediate(r));
 };
+// A server answer that arrives later, on the fake clock.
+globalThis.later = (ms, value) =>
+    new Promise((resolve) => fakeSetTimeout(() => resolve(value), ms));
 async function advance(ms) {
     const end = clock + ms;
     await flush();
@@ -76,6 +82,7 @@ class El {
         this.listeners = {};
         this.hidden = false;
         this.disabled = false;
+        this.inert = false;
         this.textContent = '';
         this.className = '';
         if (tag === 'iframe') {
@@ -105,13 +112,17 @@ class El {
     }
     addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
     click() {
+        for (let node = this; node; node = node.parentNode) {
+            if (node.inert) return;   // the browser drops it too
+        }
         if (!this.disabled) (this.listeners.click || []).forEach((fn) => fn());
     }
     set innerHTML(html) {
         this.children = [];
-        for (const m of html.matchAll(/<(\w+)\b[^>]*data-testid="([^"]+)"[^>]*>/g)) {
+        for (const m of html.matchAll(/<(\w+)\b[^>]*data-testid="([^"]+)"[^>]*>([^<]*)/g)) {
             const el = new El(m[1]);
             el.setAttribute('data-testid', m[2]);
+            el.textContent = m[3].trim();
             el.hidden = /\shidden[\s>]/.test(m[0]);
             this.appendChild(el);
         }
@@ -155,7 +166,7 @@ function appPage(routes) {
                 headers: { ...(options.headers || {}) }
             });
             const handler = routes[url];
-            const [status, data] = handler ? handler() : [404, null];
+            const [status, data] = handler ? await handler() : [404, null];
             return {
                 status,
                 ok: status < 300,
@@ -179,13 +190,14 @@ function appPage(routes) {
         open: (u) => opened.push(['window.open', u])
     };
     vm.runInContext(input.adsunJs + '\n;globalThis.__Adsun = Adsun;', ctx);
+    vm.runInContext(input.entryJs + '\n;globalThis.__EntryAd = EntryAd;', ctx);
     const slot = body.appendChild(new El('div'));
     ctx.__Adsun.mount(slot);
     // Mounting reads the switches once; `calls` holds the clicks' requests.
     const mountCalls = calls.splice(0).map((c) => c.method + ' ' + c.url);
     const node = (testid) => body.querySelector(`[data-testid="${testid}"]`);
     const page = {
-        calls, opened, navigator, body, mountCalls, node,
+        calls, opened, navigator, body, mountCalls, node, ctx, slot,
         button: () => node('adsun-watch'),
         status: () => {
             const s = node('adsun-status');
@@ -206,6 +218,24 @@ function appPage(routes) {
         async send(type, extra = {}) {
             page.fromFrame({ channel: 'tc-adsun', session: page.session(),
                              type, ...extra });
+            await flush();
+        },
+        // Run the real app.js: App.init() on DOMContentLoaded.
+        async openMiniApp() {
+            const main = body.appendChild(new El('main'));
+            const onReady = [];
+            ctx.document.getElementById =
+                (id) => (id === 'app-content' ? main : null);
+            ctx.document.addEventListener = (type, fn) => {
+                if (type === 'DOMContentLoaded') onReady.push(fn);
+            };
+            ctx.TelegramApp.init = () => true;
+            ctx.Header = { init() {} };
+            ctx.Navigation = { init() {} };
+            ctx.Home = { render: () => Object.assign(new El('div'), {
+                classList: { add() {} }, querySelectorAll: () => [] }) };
+            vm.runInContext(input.appJs, ctx);
+            onReady.forEach((fn) => fn());
             await flush();
         },
         async openAd() {
@@ -294,8 +324,8 @@ function sdkFrame() {
 
 const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
 const scenario = new AsyncFunction(
-    'appPage', 'sdkFrame', 'advance', 'flush', 'input', input.scenario);
-scenario(appPage, sdkFrame, advance, flush, input).then(
+    'appPage', 'sdkFrame', 'advance', 'flush', 'input', 'vm', input.scenario);
+scenario(appPage, sdkFrame, advance, flush, input, vm).then(
     (out) => process.stdout.write(JSON.stringify(out)),
     (error) => {
         process.stderr.write(String((error && error.stack) || error));
@@ -315,6 +345,8 @@ def _run(scenario: str) -> dict:
         ["node", "-e", _HARNESS],
         input=json.dumps({
             "adsunJs": ADSUN_JS.read_text(encoding="utf-8"),
+            "entryJs": ENTRY_JS.read_text(encoding="utf-8"),
+            "appJs": APP_JS.read_text(encoding="utf-8"),
             "frameJs": FRAME_JS.read_text(encoding="utf-8"),
             "initData": INIT_DATA,
             "frameInitData": without_hash,

@@ -5,8 +5,9 @@ Adsun Mini App SDK — server side
 The in-app (SDK) ad shares the existing Reward URL: these tests pin
 that the Mini App block is accepted next to the bot block, that only a
 verified server-to-server callback ever credits (once, with ledger),
-that the SDK document is sandboxed away from the app page, and that the
-bot delivery path keeps using its own block.
+that the SDK document is sandboxed away from the app page, that the
+bot delivery path keeps using its own block, and that the entry
+interstitial has its own setting and can never be rewarded.
 
 Run:
     python -m pytest test_adsun_miniapp.py -q
@@ -31,7 +32,9 @@ from werkzeug.serving import make_server
 import adsun_frame
 import adsun_service
 import app_security
+import config
 import db
+import platform_settings as ps
 import serve_miniapp
 import wallet
 
@@ -41,6 +44,7 @@ from test_miniapp_auth import _TEST_BOT_TOKEN, _make_init_data
 INIT_DATA_HEADER = "X-Telegram-Init-Data"
 USER_A = 5501
 USER_B = 5502
+ADMIN = 990_001
 BOT_BLOCK = "50001"
 MINI_BLOCK = "50563"
 TOKEN = "pub-token-test-value"
@@ -54,6 +58,7 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setenv("ADSUN_API_TOKEN", TOKEN)
     monkeypatch.setenv("ADSUN_BOT_BLOCK_ID", BOT_BLOCK)
     monkeypatch.setenv("ADSUN_MINIAPP_BLOCK_ID", MINI_BLOCK)
+    monkeypatch.delenv("ADSUN_INTERSTITIAL_BLOCK_ID", raising=False)
     monkeypatch.setenv("ADSUN_REWARD_SECRET", SECRET)
     monkeypatch.setenv("ADSUN_REWARD_AMOUNT", "0.05")
     db_path = str(tmp_path / "adsun_miniapp.db")
@@ -373,6 +378,153 @@ def test_bot_delivery_still_uses_the_bot_block(client, monkeypatch):
     assert sent == [USER_A]
     query = urllib.parse.parse_qs(urllib.parse.urlparse(requested[0]).query)
     assert query["blockid"] == [BOT_BLOCK]
+
+
+# ── Entry interstitial: its own setting, never rewarded ─────────────
+
+PROD_BOT_BLOCK = "50563"
+INTERSTITIAL_BLOCK = "int-50577"
+
+
+@pytest.fixture
+def entry_client(client, monkeypatch):
+    """The requested setup: bot Reward block + entry interstitial."""
+    monkeypatch.setenv("ADSUN_BOT_BLOCK_ID", PROD_BOT_BLOCK)
+    monkeypatch.delenv("ADSUN_MINIAPP_BLOCK_ID")
+    monkeypatch.setenv("ADSUN_INTERSTITIAL_BLOCK_ID", INTERSTITIAL_BLOCK)
+    return client
+
+
+def _entry(client) -> dict:
+    response = client.get("/api/adsun/interstitial", headers=_auth())
+    assert response.status_code == 200
+    assert response.headers["Cache-Control"] == "no-store"
+    return response.get_json()
+
+
+class TestEntryInterstitial:
+
+    def test_requires_verified_init_data(self, entry_client):
+        for headers in ({}, {INIT_DATA_HEADER: "forged"}):
+            response = entry_client.get(
+                "/api/adsun/interstitial", headers=headers
+            )
+            assert response.status_code == 401
+            assert response.get_json()["error"] == "unauthenticated"
+
+    def test_offers_only_the_interstitial_block(self, entry_client):
+        assert _entry(entry_client) == {
+            "ok": True, "enabled": True, "blockId": INTERSTITIAL_BLOCK,
+        }
+
+    @pytest.mark.parametrize("value", [
+        None, "", "50577", "int-", "task-50577", "int-50577x",
+    ])
+    def test_unset_or_malformed_means_no_entry_ad(
+        self, entry_client, monkeypatch, value
+    ):
+        if value is None:
+            monkeypatch.delenv("ADSUN_INTERSTITIAL_BLOCK_ID")
+        else:
+            monkeypatch.setenv("ADSUN_INTERSTITIAL_BLOCK_ID", value)
+        assert _entry(entry_client) == {"ok": True, "enabled": False}
+        assert entry_client.get("/api/adsun/frame").status_code == 404
+
+    def test_needs_no_reward_or_bot_settings(self, entry_client, monkeypatch):
+        for name in ("ADSUN_BOT_BLOCK_ID", "ADSUN_API_TOKEN",
+                     "ADSUN_REWARD_SECRET", "ADSUN_REWARD_AMOUNT"):
+            monkeypatch.delenv(name)
+        assert _entry(entry_client)["enabled"] is True
+        assert entry_client.get("/api/adsun/frame").status_code == 200
+
+    def test_admin_ads_switch_stops_it_but_rewards_switch_does_not(
+        self, entry_client, monkeypatch
+    ):
+        monkeypatch.setattr(config, "ADMINS", [ADMIN])
+        ps.set_setting(ps.ADSUN_REWARD_ENABLED, 0, admin_user_id=ADMIN)
+        assert _entry(entry_client)["enabled"] is True
+        ps.set_setting(ps.ADSUN_ADS_ENABLED, 0, admin_user_id=ADMIN)
+        assert _entry(entry_client) == {"ok": True, "enabled": False}
+        assert entry_client.get("/api/adsun/frame").status_code == 404
+
+    def test_reading_it_records_nothing(self, entry_client):
+        _entry(entry_client)
+        assert _events() == [] and _ledger() == [] and _units() == 0
+
+    def test_runs_beside_an_in_app_reward_block(self, client, monkeypatch):
+        monkeypatch.setenv("ADSUN_INTERSTITIAL_BLOCK_ID", INTERSTITIAL_BLOCK)
+        assert _state(client)["blockId"] == MINI_BLOCK
+        assert _entry(client)["blockId"] == INTERSTITIAL_BLOCK
+        assert adsun_service.reward_block_ids() == (BOT_BLOCK, MINI_BLOCK)
+
+    @pytest.mark.parametrize("value", [INTERSTITIAL_BLOCK, "50577"])
+    def test_the_miniapp_variable_never_carries_the_interstitial(
+        self, entry_client, monkeypatch, value
+    ):
+        """ADSUN_MINIAPP_BLOCK_ID is the in-app Reward block only."""
+        monkeypatch.setenv("ADSUN_MINIAPP_BLOCK_ID", value)
+        assert _state(entry_client) == {"ok": True, "enabled": False}
+        assert adsun_service.reward_block_ids() == (PROD_BOT_BLOCK,)
+
+    def test_the_miniapp_variable_alone_shows_no_entry_ad(
+        self, entry_client, monkeypatch
+    ):
+        monkeypatch.delenv("ADSUN_INTERSTITIAL_BLOCK_ID")
+        monkeypatch.setenv("ADSUN_MINIAPP_BLOCK_ID", INTERSTITIAL_BLOCK)
+        assert _entry(entry_client) == {"ok": True, "enabled": False}
+
+    def test_the_bot_variable_cannot_make_it_rewardable_either(
+        self, entry_client, monkeypatch
+    ):
+        monkeypatch.setenv("ADSUN_BOT_BLOCK_ID", "50577")
+        assert adsun_service.reward_block_ids() == ()
+        assert entry_client.get(_callback("50577")).status_code == 503
+        assert _events() == [] and _ledger() == [] and _units() == 0
+
+    @pytest.mark.parametrize("block", ["50577", INTERSTITIAL_BLOCK])
+    def test_an_interstitial_view_is_never_credited(self, entry_client, block):
+        response = entry_client.get(_callback(block))
+        assert response.status_code == 400
+        assert response.get_json()["error"] == "invalid_block"
+        assert _events() == [] and _ledger() == [] and _units() == 0
+
+    def test_with_no_reward_block_every_callback_is_refused(
+        self, entry_client, monkeypatch
+    ):
+        monkeypatch.delenv("ADSUN_BOT_BLOCK_ID")
+        for block in ("50577", INTERSTITIAL_BLOCK, PROD_BOT_BLOCK):
+            response = entry_client.get(_callback(block))
+            assert response.status_code == 503
+        assert _events() == [] and _ledger() == []
+
+    def test_the_rewarded_button_stays_on_the_bot_block(
+        self, entry_client, monkeypatch
+    ):
+        requested: list[str] = []
+
+        def urlopen(request, timeout=None):
+            requested.append(request.full_url)
+            return _Response()
+
+        async def sender(chat_id, ad):
+            pass
+
+        monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+        adsun_service.bind(sender, _scheduler)
+        try:
+            # No in-app reward ad, so the card asks the bot.
+            assert _state(entry_client) == {"ok": True, "enabled": False}
+            response = entry_client.post("/api/adsun/request",
+                                         headers=_auth())
+        finally:
+            adsun_service.unbind()
+        assert response.get_json()["ok"] is True
+        query = urllib.parse.parse_qs(
+            urllib.parse.urlparse(requested[0]).query
+        )
+        assert query["blockid"] == [PROD_BOT_BLOCK]
+        assert entry_client.get(_callback(PROD_BOT_BLOCK)).status_code == 200
+        assert _units() == AMOUNT_UNITS
 
 
 # ── Secrets stay out of the request log ─────────────────────────────

@@ -3,8 +3,8 @@ Adsun rewarded-ad integration (fetch + verified reward callback)
 ================================================================
 
 Publisher-side integration for the "شاهد إعلان واربح" card, following
-the official Adsun docs (https://adsun.io/documentation).  Two ad
-paths share ONE reward path:
+the official Adsun docs (https://adsun.io/documentation).  Two rewarded
+ad paths share ONE reward path:
 
 - **Mini App SDK** — when ``ADSUN_MINIAPP_BLOCK_ID`` is configured the
   official SDK runs in the sandboxed frame from ``adsun_frame`` (never
@@ -30,6 +30,13 @@ paths share ONE reward path:
   ONE database transaction keyed by a unique event id — a replayed
   callback can never credit twice, even across restarts.
 
+Entry interstitial (separate, never rewarded)
+---------------------------------------------
+``ADSUN_INTERSTITIAL_BLOCK_ID`` (``int-…``) is one Interstitial the Mini
+App shows when it opens (``miniapp/js/entry-ad.js``, same sandboxed
+frame).  It shares nothing with the rewarded paths above: its own
+setting and endpoint, and its block is never accepted by the Reward URL.
+
 Admin switches («إدارة إعلانات Adsun», stored in ``platform_settings``)
 -------------------------------------------------------------------------
 Showing ads and paying rewards are two separate switches.  The reward
@@ -43,8 +50,8 @@ Hard rules:
 
 - no secret (token / reward secret) is ever echoed in a response,
   an exception message or a log line;
-- the only Adsun setting the browser ever receives is the Mini App
-  block id (public by design — the SDK needs it); the publisher
+- the only Adsun settings the browser ever receives are the two Mini
+  App block ids (public by design — the SDK needs them); the publisher
   token, the reward secret and the amount stay server-side;
 - only the Reward URL callback credits money — no browser event can;
 - nothing here touches deposits, withdrawals or any other money
@@ -89,6 +96,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import threading
 import time
 import urllib.error
@@ -166,12 +174,36 @@ def ad_api_token() -> str:
     return _env("ADSUN_API_TOKEN")
 
 
-def bot_block_id() -> str:
-    """Adsun block number (digits only, no prefix)."""
-    value = _env("ADSUN_BOT_BLOCK_ID")
-    if value and value.isdigit():
+#: Adsun's SDK id for an Interstitial block ("int-50001").
+_INTERSTITIAL_BLOCK_RE = re.compile(r"int-[0-9]+")
+
+
+def interstitial_block_id() -> str:
+    """The Interstitial the Mini App shows when it opens (``int-…``).
+
+    Unset or malformed means no entry ad.  It never pays.
+    """
+    value = _env("ADSUN_INTERSTITIAL_BLOCK_ID")
+    if _INTERSTITIAL_BLOCK_RE.fullmatch(value):
         return value
     return ""
+
+
+def _reward_block(name: str) -> str:
+    """A Reward block setting: digits only, never the interstitial.
+
+    Neither an ``int-`` value nor the interstitial's own number is a
+    Reward block, so the Reward URL cannot credit an interstitial.
+    """
+    value = _env(name)
+    if value.isdigit() and f"int-{value}" != interstitial_block_id():
+        return value
+    return ""
+
+
+def bot_block_id() -> str:
+    """Adsun block number (digits only, no prefix)."""
+    return _reward_block("ADSUN_BOT_BLOCK_ID")
 
 
 def miniapp_block_id() -> str:
@@ -180,10 +212,12 @@ def miniapp_block_id() -> str:
     Separate from :func:`bot_block_id`; unset or malformed means the
     in-app ad is off and the card keeps the bot delivery path.
     """
-    value = _env("ADSUN_MINIAPP_BLOCK_ID")
-    if value and value.isdigit():
-        return value
-    return ""
+    return _reward_block("ADSUN_MINIAPP_BLOCK_ID")
+
+
+def miniapp_block_is_interstitial() -> bool:
+    """True when an interstitial was put in the Reward block setting."""
+    return _env("ADSUN_MINIAPP_BLOCK_ID").startswith("int-")
 
 
 def reward_block_ids() -> tuple[str, ...]:
@@ -322,6 +356,11 @@ def miniapp_path_ready() -> bool:
 def is_configured_for_miniapp() -> bool:
     """True when an in-app ad may be offered now (ads switched on)."""
     return ads_enabled() and miniapp_path_ready()
+
+
+def is_configured_for_interstitial() -> bool:
+    """True when the entry ad may be shown now (ads switched on)."""
+    return ads_enabled() and bool(interstitial_block_id())
 
 
 # ── Mini App state (read-only) ──────────────────────────────────────

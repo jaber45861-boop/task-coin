@@ -24,6 +24,9 @@
  * - the admin can switch ads or rewards off (the server enforces it):
  *   with ads off the card is hidden; with rewards off it promises and
  *   waits for no reward
+ * - this card is the REWARDED path only.  The entry interstitial is
+ *   entry-ad.js, with its own setting; it reuses only the frame
+ *   helpers exported below (`host`)
  */
 const Adsun = (() => {
     const REQUEST_URL = '/api/adsun/request';
@@ -268,6 +271,20 @@ const Adsun = (() => {
         _showStatus(_messageFor(data), 'error');
     }
 
+    /** An iframe for the sandboxed SDK document. */
+    function _createFrame(testid) {
+        const frame = document.createElement('iframe');
+        frame.className = 'adsun-frame';
+        frame.setAttribute('data-testid', testid);
+        // Scripts only: no same-origin, popups, forms or top navigation.
+        frame.setAttribute('sandbox', 'allow-scripts');
+        frame.setAttribute('allow', 'autoplay');
+        frame.setAttribute('referrerpolicy', 'no-referrer');
+        frame.setAttribute('title', 'إعلان');
+        frame.setAttribute('src', FRAME_URL);
+        return frame;
+    }
+
     /** Full-screen ad frame; the SDK runs inside it, sandboxed. */
     function _openAd(state) {
         const overlay = document.createElement('div');
@@ -277,15 +294,7 @@ const Adsun = (() => {
         overlay.setAttribute('aria-modal', 'true');
         overlay.setAttribute('aria-label', 'إعلان');
 
-        const frame = document.createElement('iframe');
-        frame.className = 'adsun-frame';
-        frame.setAttribute('data-testid', 'adsun-frame');
-        // Scripts only: no same-origin, popups, forms or top navigation.
-        frame.setAttribute('sandbox', 'allow-scripts');
-        frame.setAttribute('allow', 'autoplay');
-        frame.setAttribute('referrerpolicy', 'no-referrer');
-        frame.setAttribute('title', 'إعلان');
-        frame.setAttribute('src', FRAME_URL);
+        const frame = _createFrame('adsun-frame');
 
         const cover = document.createElement('div');
         cover.className = 'adsun-cover';
@@ -402,14 +411,19 @@ const Adsun = (() => {
             return;
         }
         current.started = true;
+        _sendStart(current.frame, current.id, current.blockId);
+    }
+
+    /** Tell a ready frame which block to show. */
+    function _sendStart(frame, session, blockId) {
         const webApp = window.Telegram?.WebApp || {};
         // '*' because the sandboxed frame has an opaque origin; the data
         // goes only to the window we created, and never includes `hash`.
-        current.frame.contentWindow.postMessage({
+        frame.contentWindow.postMessage({
             channel: CHANNEL,
             type: 'start',
-            session: current.id,
-            blockId: current.blockId,
+            session,
+            blockId,
             initData: _withoutHash(_initData()),
             platform: webApp.platform,
             version: webApp.version,
@@ -512,5 +526,12 @@ const Adsun = (() => {
 
     window.addEventListener('message', _onMessage);
 
-    return { mount };
+    // The frame protocol, shared with the entry interstitial.
+    const host = {
+        createFrame: _createFrame,
+        sendStart: _sendStart,
+        openLink: _openLink
+    };
+
+    return { mount, host };
 })();

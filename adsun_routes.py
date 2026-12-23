@@ -2,11 +2,14 @@
 Adsun Mini App routes (ads + Reward URL callback)
 =================================================
 
-Four endpoints on the single production application:
+Five endpoints on the single production application:
 
 - ``GET /api/adsun/miniapp`` — initData-authenticated, read-only: is
   the in-app (SDK) ad enabled, its block id, and the caller's recorded
   Mini App reward count + balance.
+- ``GET /api/adsun/interstitial`` — initData-authenticated, read-only:
+  the Interstitial the Mini App shows when it opens.  Independent of
+  every rewarded path; nothing is recorded or paid.
 - ``GET /api/adsun/frame`` — the sandboxed document that runs the
   official Adsun SDK (see ``adsun_frame``); carries no user data.
 - ``POST /api/adsun/request`` — the "شاهد إعلان" button.  Identity
@@ -167,6 +170,23 @@ def miniapp_state():
     return jsonify({"ok": True, "enabled": True, **state, **switches}), 200
 
 
+# ── GET /api/adsun/interstitial — the entry ad (read-only) ──────────
+
+
+@adsun_bp.get("/api/adsun/interstitial")
+def interstitial_state():
+    """The Interstitial block to show when the Mini App opens, if any."""
+    if _authenticate() is None:
+        return _error("unauthenticated", _MSG_UNAUTHENTICATED, 401)
+    if not adsun_service.is_configured_for_interstitial():
+        return jsonify({"ok": True, "enabled": False}), 200
+    return jsonify({
+        "ok": True,
+        "enabled": True,
+        "blockId": adsun_service.interstitial_block_id(),
+    }), 200
+
+
 # ── GET /api/adsun/frame — the isolated SDK document ────────────────
 
 
@@ -177,7 +197,8 @@ def miniapp_frame():
     No authentication: the document holds no data.  The app page hands
     it the launch data (without ``hash``) through ``postMessage``.
     """
-    if not adsun_service.is_configured_for_miniapp():
+    if not (adsun_service.is_configured_for_miniapp()
+            or adsun_service.is_configured_for_interstitial()):
         return _error("not_configured", _MSG_SERVICE, 404)
     response = Response(adsun_frame.DOCUMENT, mimetype="text/html")
     response.headers["Content-Security-Policy"] = adsun_frame.CSP

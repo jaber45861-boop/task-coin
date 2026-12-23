@@ -51,6 +51,7 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setenv("ADSUN_API_TOKEN", API_TOKEN)
     monkeypatch.setenv("ADSUN_BOT_BLOCK_ID", BOT_BLOCK)
     monkeypatch.setenv("ADSUN_MINIAPP_BLOCK_ID", BLOCK)
+    monkeypatch.delenv("ADSUN_INTERSTITIAL_BLOCK_ID", raising=False)
     monkeypatch.setenv("ADSUN_REWARD_SECRET", SECRET)
     monkeypatch.setenv("ADSUN_REWARD_AMOUNT", "0.05")
     monkeypatch.delenv("ADSUN_REWARD_DAILY_CAP", raising=False)
@@ -217,6 +218,20 @@ class TestSection:
             "ctl:adsun:back",
         ]
         assert _stored() == {} and _audit() == []  # viewing writes nothing
+
+    def test_panel_names_the_entry_interstitial_separately(
+        self, env, monkeypatch
+    ):
+        text, _ = _view(_press(_Context(), "adsun"))
+        assert "إعلان الدخول: غير مهيأ" in text
+        assert adsun_admin.MISPLACED_BLOCK_NOTE not in text
+
+        monkeypatch.setenv("ADSUN_INTERSTITIAL_BLOCK_ID", "int-50577")
+        monkeypatch.setenv("ADSUN_MINIAPP_BLOCK_ID", "int-50577")
+        text, _ = _view(_press(_Context(), "adsun"))
+        assert "إعلان الدخول: int-50577 (Interstitial — بلا مكافأة)" in text
+        assert "طريقة العرض: رسالة من البوت" in text
+        assert adsun_admin.MISPLACED_BLOCK_NOTE in text
 
     def test_back_returns_to_the_control_center(self, env):
         context = _Context()
