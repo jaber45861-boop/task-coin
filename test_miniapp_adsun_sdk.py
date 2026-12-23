@@ -752,6 +752,29 @@ class TestAdminSwitches:
             "disabled": False,
         }
 
+    @pytest.mark.parametrize("answer", [
+        "() => new Promise(() => {})",              # still waiting
+        "() => { throw new Error('offline'); }",    # failed
+        "() => [500, {ok: false}]",
+    ])
+    def test_no_reward_is_promised_before_the_server_answers(self, answer):
+        out = _run(f"""
+            const page = appPage({{'/api/adsun/miniapp': {answer}}});
+            await flush();
+            return [page.node('adsun-title').textContent,
+                    page.node('adsun-description').textContent];
+        """)
+        assert out == ["شاهد إعلان", "شاهد الإعلان حتى النهاية."]
+
+    def test_the_reward_is_promised_once_the_server_confirms_it(self):
+        out = _run("""
+            const page = appPage({'/api/adsun/miniapp':
+                () => [200, {ok: true, enabled: false}]});   // bot path
+            await flush();
+            return page.node('adsun-title').textContent;
+        """)
+        assert out == "شاهد إعلان واربح"
+
     def test_rewards_off_shows_the_ad_without_promising_or_waiting(self):
         out = _run("""
             const page = appPage({

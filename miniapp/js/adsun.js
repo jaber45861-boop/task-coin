@@ -63,7 +63,10 @@ const Adsun = (() => {
         no_reward: 'انتهى الإعلان — المكافآت متوقفة حالياً'
     };
 
+    // Card title and description per offer.  Until the server answers,
+    // no reward is promised.
     const CARD_TEXT = {
+        unknown: ['شاهد إعلان', 'شاهد الإعلان حتى النهاية.'],
         paid: ['شاهد إعلان واربح',
             'شاهد الإعلان حتى النهاية واحصل على مكافأتك بعد التحقق من إتمام المشاهدة.'],
         unpaid: ['شاهد إعلان', 'المكافآت متوقفة حالياً — المشاهدة لا تضيف رصيداً.']
@@ -83,8 +86,9 @@ const Adsun = (() => {
     let status = null;   // last {text, kind}: survives page re-renders
     let ad = null;       // the in-app ad being shown or verified
     let lastLinkAt = 0;
-    // The admin's switches as last reported (display only).
-    let switches = { ads: true, rewards: true };
+    // The admin's switches as last reported (display only); `rewards`
+    // stays null until the server has said.
+    let switches = { ads: true, rewards: null };
 
     function _initData() {
         return (typeof TelegramApp !== 'undefined' && TelegramApp.getInitData)
@@ -160,10 +164,10 @@ const Adsun = (() => {
         slot.innerHTML = `
             <article class="task-card adsun-card" data-testid="adsun-card">
                 <div class="task-card-top">
-                    <span class="task-title" data-testid="adsun-title">شاهد إعلان واربح</span>
+                    <span class="task-title" data-testid="adsun-title">${CARD_TEXT.unknown[0]}</span>
                     <span class="task-status" data-testid="adsun-badge">إعلان</span>
                 </div>
-                <p class="task-description" data-testid="adsun-description">شاهد الإعلان حتى النهاية واحصل على مكافأتك بعد التحقق من إتمام المشاهدة.</p>
+                <p class="task-description" data-testid="adsun-description">${CARD_TEXT.unknown[1]}</p>
                 <div class="task-actions" data-testid="adsun-actions">
                     <button type="button" class="task-action-btn" data-testid="adsun-watch">شاهد إعلان</button>
                     <div class="tasks-notice" data-testid="adsun-status" hidden></div>
@@ -194,8 +198,11 @@ const Adsun = (() => {
     }
 
     function _paintOffer(root) {
-        const [title, description] = switches.rewards
-            ? CARD_TEXT.paid : CARD_TEXT.unpaid;
+        let offer = 'unknown';
+        if (switches.rewards !== null) {
+            offer = switches.rewards ? 'paid' : 'unpaid';
+        }
+        const [title, description] = CARD_TEXT[offer];
         const titleNode = root.querySelector('[data-testid="adsun-title"]');
         const textNode = root.querySelector('[data-testid="adsun-description"]');
         if (titleNode && textNode) {
