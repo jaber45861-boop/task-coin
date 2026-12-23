@@ -30,6 +30,15 @@ paths share ONE reward path:
   ONE database transaction keyed by a unique event id — a replayed
   callback can never credit twice, even across restarts.
 
+Admin switches («إدارة إعلانات Adsun», stored in ``platform_settings``)
+-------------------------------------------------------------------------
+Showing ads and paying rewards are two separate switches.  The reward
+per view and the daily limit set there override ``ADSUN_REWARD_AMOUNT``
+/ ``ADSUN_REWARD_DAILY_CAP``.  Until an admin saves a value, ads and
+rewards are on and the environment values apply.  While rewards are
+off, verified callbacks are recorded as unrewarded and never paid.
+Secrets stay in the environment only.
+
 Hard rules:
 
 - no secret (token / reward secret) is ever echoed in a response,
@@ -91,6 +100,7 @@ from typing import Callable, Mapping, Optional
 
 import db
 import ledger
+import platform_settings as ps
 import wallet
 
 logger = logging.getLogger(__name__)
@@ -199,13 +209,46 @@ def previous_reward_secret() -> str:
     return _env("ADSUN_REWARD_SECRET_PREVIOUS")
 
 
-def reward_daily_cap() -> Optional[int]:
+# ── Admin switches (platform_settings, set from the admin panel) ────
+
+
+def _switch_is_on(key: str, conn) -> bool:
+    """Unset means on: the behaviour before the admin section existed."""
+    value = ps.get_setting(key, conn=conn)
+    return value is None or value == 1
+
+
+def ads_enabled(conn=None) -> bool:
+    """May new ads be shown at all?"""
+    return _switch_is_on(ps.ADSUN_ADS_ENABLED, conn)
+
+
+def rewards_enabled(conn=None) -> bool:
+    """Do verified callbacks add money?"""
+    return _switch_is_on(ps.ADSUN_REWARD_ENABLED, conn)
+
+
+def off_switches() -> dict:
+    """The switched-off flags, for the Mini App (empty when all is on)."""
+    flags = {}
+    if not ads_enabled():
+        flags["adsEnabled"] = False
+    if not rewards_enabled():
+        flags["rewardsEnabled"] = False
+    return flags
+
+
+def reward_daily_cap(conn=None) -> Optional[int]:
     """Optional per-user cap on rewards credited in any 24 hours.
 
-    ``ADSUN_REWARD_DAILY_CAP`` unset means no cap (the default).  A
+    The admin panel value wins (0 = no cap).  Otherwise
+    ``ADSUN_REWARD_DAILY_CAP``: unset means no cap (the default), and a
     value that is not a positive whole number also means no cap — a
     typo never blocks rewards — and is logged as an error.
     """
+    stored = ps.get_setting(ps.ADSUN_DAILY_REWARD_LIMIT, conn=conn)
+    if stored is not None:
+        return stored if stored > 0 else None
     raw = _env("ADSUN_REWARD_DAILY_CAP")
     if not raw:
         return None
@@ -217,14 +260,20 @@ def reward_daily_cap() -> Optional[int]:
     return None
 
 
-def reward_amount_units() -> int:
+def reward_amount_units(conn=None) -> int:
     """Configured reward per completed watch, in exact USDT units.
 
-    ``ADSUN_REWARD_AMOUNT`` is a decimal USDT string (e.g. ``"0.05"``)
-    converted through the existing exact wallet conversion — never a
-    float, never a silent default.  Missing/invalid raises: no
-    configuration, no credit.
+    The admin panel value wins.  Otherwise ``ADSUN_REWARD_AMOUNT``, a
+    decimal USDT string (e.g. ``"0.05"``) converted through the
+    existing exact wallet conversion — never a float, never a silent
+    default.  Missing/invalid raises: no configuration, no credit.
     """
+    stored = ps.get_setting(ps.ADSUN_REWARD_UNITS, conn=conn)
+    if stored is not None:
+        spec = ps.get_spec(ps.ADSUN_REWARD_UNITS)
+        if not spec.minimum <= stored <= spec.maximum:
+            raise AdsunNotConfiguredError("stored reward value is invalid")
+        return stored
     raw = _env("ADSUN_REWARD_AMOUNT")
     if not raw:
         raise AdsunNotConfiguredError("ADSUN_REWARD_AMOUNT is not set")
@@ -247,9 +296,15 @@ def is_configured_for_ads() -> bool:
 
 
 def is_configured_for_reward() -> bool:
-    """True when callbacks can be verified AND credited."""
+    """True when callbacks can be verified and handled.
+
+    A secret and a block are always needed; a reward value only while
+    rewards are on.
+    """
     if not (reward_secret() and reward_block_ids()):
         return False
+    if not rewards_enabled():
+        return True
     try:
         reward_amount_units()
     except AdsunNotConfiguredError:
@@ -257,9 +312,16 @@ def is_configured_for_reward() -> bool:
     return True
 
 
+def miniapp_path_ready() -> bool:
+    """A Mini App block, plus — unless rewards are off — a way to reward."""
+    if not miniapp_block_id():
+        return False
+    return not rewards_enabled() or is_configured_for_reward()
+
+
 def is_configured_for_miniapp() -> bool:
-    """True when an in-app ad may be offered: a block AND a way to reward."""
-    return bool(miniapp_block_id()) and is_configured_for_reward()
+    """True when an in-app ad may be offered now (ads switched on)."""
+    return ads_enabled() and miniapp_path_ready()
 
 
 # ── Mini App state (read-only) ──────────────────────────────────────
@@ -303,7 +365,7 @@ def _recent_reward_count(conn, user_id: int) -> int:
 
 def daily_cap_reached(user_id: int) -> bool:
     """True when the user's next reward would be refused."""
-    cap = reward_daily_cap()
+    cap = reward_daily_cap() if rewards_enabled() else None
     if cap is None:
         return False
     with db.get_connection() as conn:
@@ -727,10 +789,41 @@ _INSERT_EVENT_SQL = (
 )
 
 
+def _recorded_unrewarded(conn, event_key: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM adsun_unrewarded_events WHERE event_key = ?",
+        (event_key,),
+    ).fetchone() is not None
+
+
+def _record_unrewarded(conn, event: RewardEvent) -> str:
+    """Remember an event seen while rewards are off: never paid later."""
+    credited = conn.execute(
+        "SELECT 1 FROM adsun_reward_events WHERE event_key = ?",
+        (event.event_key,),
+    ).fetchone()
+    if credited is not None:
+        return "duplicate"
+    conn.execute(
+        "INSERT INTO adsun_unrewarded_events "
+        "(event_key, user_id, block_id, reward_timestamp) "
+        "VALUES (?, ?, ?, ?)",
+        (
+            event.event_key,
+            event.user_id,
+            event.block_id,
+            event.reward_timestamp,
+        ),
+    )
+    logger.info("Adsun reward not paid (rewards off): user=%s", event.user_id)
+    return "disabled"
+
+
 def grant_reward(event: RewardEvent) -> str:
     """Credit one verified event — atomic, idempotent, ledger-backed.
 
-    ONE ``db.get_connection()`` transaction holds:
+    ONE ``db.get_connection()`` transaction, holding SQLite's write lock
+    from the start, reads the admin switches and values, then holds:
         1. the ``adsun_reward_events`` insert (UNIQUE ``event_key`` —
            the dedup authority, it survives restarts because it lives
            in SQLite, not in memory),
@@ -741,8 +834,10 @@ def grant_reward(event: RewardEvent) -> str:
            entry_type) and idempotency key back the event table up).
 
     Returns ``"credited"``, ``"duplicate"`` when the event key was
-    already recorded, or ``"capped"`` (nothing written) when the
-    optional daily cap is full.  The replay is detected by the INSERT itself:
+    already recorded, ``"capped"`` (nothing written) when the optional
+    daily cap is full, or ``"disabled"`` while rewards are off — only
+    the event key is kept, so a repeat can never be paid later.  The
+    replay is detected by the INSERT itself:
     ``ON CONFLICT(event_key) DO NOTHING`` leaves the existing row
     untouched and reports ``rowcount == 0``, so the wallet and the
     ledger are never even attempted for a replay and nothing has to
@@ -755,10 +850,17 @@ def grant_reward(event: RewardEvent) -> str:
     of the reward being lost behind a fake success.  A bad callback
     can never move a balance and a replay can never credit twice.
     """
-    amount_units = reward_amount_units()  # raises if not configured
-    cap = reward_daily_cap()
     _ensure_user_exists(event.user_id)
     with db.get_connection() as conn:
+        # Write lock first: the switch, the value and the limit are read
+        # from the same state the event is written into.
+        conn.execute("BEGIN IMMEDIATE")
+        if _recorded_unrewarded(conn, event.event_key):
+            return "duplicate"
+        if not rewards_enabled(conn):
+            return _record_unrewarded(conn, event)
+        amount_units = reward_amount_units(conn)  # raises if not configured
+        cap = reward_daily_cap(conn)
         cursor = conn.execute(
             _INSERT_EVENT_SQL,
             (
@@ -778,9 +880,8 @@ def grant_reward(event: RewardEvent) -> str:
                 "Adsun reward replay ignored: user=%s", event.user_id
             )
             return "duplicate"
-        # Checked after the insert, which holds SQLite's write lock:
-        # concurrent callbacks cannot both slip under the cap.  The
-        # count includes this event.
+        # The write lock is held, so concurrent callbacks cannot both
+        # slip under the cap.  The count includes this event.
         if cap is not None and _recent_reward_count(conn, event.user_id) > cap:
             conn.rollback()
             logger.warning(

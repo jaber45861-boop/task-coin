@@ -74,6 +74,11 @@ UI, and no financial/task/admin-role mutation exists on this path.
 Authorization runs BEFORE payload parsing, so a non-admin never
 reaches a read.
 
+The ``adsun`` section («إدارة إعلانات Adsun») is rendered in place by
+``adsun_admin`` over the closed ``ctl:adsun[:…]`` grammar: its only
+writes are the admin-only ``set_setting`` contract plus an
+``admin_audit_log`` row in the same transaction.
+
 Back navigation
 ---------------
 Delegated surfaces own their own navigation; the predictable route
@@ -139,6 +144,7 @@ from telegram.ext import Application, MessageHandler, filters
 
 import admin_review_queue
 import admin_task_wizard
+import adsun_admin
 import db
 import deposit_proof_admin
 import deposit_proof_store
@@ -279,7 +285,7 @@ MODULES: tuple[AdminModule, ...] = (
 # have no delegation command — this module renders ALL FIVE in
 # place (MT-ADMIN-35 / MT-ADMIN-36 / MT-ADMIN-37 / MT-ADMIN-38 /
 # MT-ADMIN-39), unlike the reserved slots below which answer a
-# safe notice.
+# safe notice.  ``adsun`` is rendered in place by ``adsun_admin``.
     AdminModule("users", "👥 المستخدمون", "إدارة مستخدمين (قراءة فقط)"),
     AdminModule("tasks", "📋 المهام", "إدارة المهام (عرض/تفعيل/تعطيل)"),
     AdminModule(
@@ -296,6 +302,9 @@ MODULES: tuple[AdminModule, ...] = (
     ),
     AdminModule("rate", "💱 سعر USDT", "ضبط سعر الصرف اليدوي", "/setrate"),
     AdminModule("rewards", "🎁 المكافآت", "إدارة المكافآت (قريباً)"),
+    AdminModule(
+        adsun_admin.OP, "📺 إدارة إعلانات Adsun", "عرض الإعلانات ومكافآتها"
+    ),
     AdminModule(
         "broadcast", "📢 الإرسال الجماعي", "إرسال رسالة للمستخدمين المسجلين"
     ),
@@ -691,6 +700,7 @@ def build_dashboard_keyboard() -> InlineKeyboardMarkup:
         [_btn("reviews"), _btn("withdrawals")],
         [_btn("deposits"), _btn("paymethods")],
         [_btn("rate"), _btn("rewards")],
+        [_btn(adsun_admin.OP)],
         [_btn("broadcast")],
         [_btn("support")],
         [_btn("channels")],
@@ -795,6 +805,9 @@ def parse_callback(data: object) -> str | None:
         or _SETTINGS_CONFIRM_RE.fullmatch(op)
         or _SETTINGS_CANCEL_RE.fullmatch(op)
     ):
+        return op
+    # ── Adsun section: its own closed grammar ──
+    if adsun_admin.is_op(op):
         return op
     return None
 
@@ -1101,6 +1114,7 @@ async def control_command(update, context) -> None:
     if authorized is None:
         return
     message, actor = authorized
+    adsun_admin.discard_pending(context)  # starting over
 
     try:
         text = build_dashboard_text(collect_snapshot())
@@ -1148,7 +1162,8 @@ async def control_callback(update, context) -> None:
     (MT-ADMIN-35), ``tasks`` (MT-ADMIN-36), ``admins``
     (MT-ADMIN-37) sub-grammars, the fixed-token ``broadcast``
     (MT-ADMIN-38) grammar and the four-registered-key ``settings``
-    (MT-ADMIN-39) grammar (no amounts, no destinations, no secrets,
+    (MT-ADMIN-39) grammar and the ``adsun`` section grammar (see
+    ``adsun_admin``) (no amounts, no destinations, no secrets,
     never the message body, never a staged value); unknown/stale
     presses fail safely;
     reserved modules answer a safe unavailable notice; the
@@ -1177,6 +1192,17 @@ async def control_callback(update, context) -> None:
     if op is None:
         await _safe_answer(query, MSG_INVALID)
         return
+
+    if adsun_admin.is_op(op):
+        _settings_pop(context)  # one typed-value prompt at a time
+        if op == adsun_admin.BACK_OP:
+            adsun_admin.discard_pending(context)
+            await _refresh_dashboard(query, actor)
+        else:
+            await adsun_admin.handle_op(update, context, query, op, actor)
+        return
+    # Leaving the Adsun section drops its pending input.
+    adsun_admin.discard_pending(context)
 
     if op == OP_REFRESH:
         await _refresh_dashboard(query, actor)

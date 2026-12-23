@@ -125,7 +125,7 @@ from test_withdrawal_service import ADMIN_ID
 STRANGER = 999_999
 
 # The REAL registered keys — pinned by
-# test_platform_settings.test_registered_keys_are_exactly_the_required_three.
+# test_platform_settings.test_registered_keys_are_exactly_the_required_set.
 # (``minimum_deposit_units`` was removed from the global registry:
 # the deposit minimum is per payment method/asset.)
 KEYS = (
@@ -1211,6 +1211,7 @@ class TestSettingsRegression(SettingsTestBase):
             sorted(data),
             [
                 "ctl:admins",
+                "ctl:adsun",
                 "ctl:broadcast",
                 "ctl:channels",
                 "ctl:deposits",

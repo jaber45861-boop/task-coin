@@ -34,6 +34,10 @@ Four endpoints on the single production application:
   secret, never the presented key, never the query string, never
   stack traces.
 
+The admin switches («إدارة إعلانات Adsun») are enforced here and in
+the service: with ads off no new ad is offered; with rewards off a
+verified callback is answered ``200`` and nothing is credited.
+
 The route layer holds no business rules: it authenticates, maps
 typed service errors to safe responses, and nothing else.
 """
@@ -67,6 +71,8 @@ _MSG_SEND_FAILED = (
 )
 _MSG_COOLDOWN = "انتظر قليلاً قبل طلب إعلان جديد"
 _MSG_DAILY_CAP = "بلغت الحد اليومي لمكافآت الإعلانات، حاول لاحقاً"
+_MSG_ADS_OFF = "الإعلانات متوقفة حالياً"
+_MSG_SENT_NO_REWARD = "تم إرسال الإعلان — المكافآت متوقفة حالياً"
 
 
 # ── Auth (identical HMAC contract as the tasks blueprint) ───────────
@@ -141,19 +147,24 @@ def _callback_response(result):
 
 @adsun_bp.get("/api/adsun/miniapp")
 def miniapp_state():
-    """In-app ad switch + the server's view of the caller's rewards."""
+    """In-app ad switch + the server's view of the caller's rewards.
+
+    ``adsEnabled: false`` / ``rewardsEnabled: false`` appear only while
+    the admin has switched that off.
+    """
     user = _authenticate()
     if user is None:
         return _error("unauthenticated", _MSG_UNAUTHENTICATED, 401)
+    switches = adsun_service.off_switches()
     if not adsun_service.is_configured_for_miniapp():
-        return jsonify({"ok": True, "enabled": False}), 200
+        return jsonify({"ok": True, "enabled": False, **switches}), 200
     user_id = _ensure_user(user)
     try:
         state = adsun_service.miniapp_state(user_id)
     except Exception:
         logger.exception("Adsun Mini App state failed: user=%s", user_id)
         return _error("server_error", _MSG_SERVICE, 500)
-    return jsonify({"ok": True, "enabled": True, **state}), 200
+    return jsonify({"ok": True, "enabled": True, **state, **switches}), 200
 
 
 # ── GET /api/adsun/frame — the isolated SDK document ────────────────
@@ -184,6 +195,9 @@ def request_ad():
     if user is None:
         return _error("unauthenticated", _MSG_UNAUTHENTICATED, 401)
     user_id = _ensure_user(user)
+
+    if not adsun_service.ads_enabled():
+        return _error("ads_disabled", _MSG_ADS_OFF, 403)
 
     if not adsun_service.is_configured_for_ads():
         # Configuration problem — safe generic service error, and no
@@ -235,6 +249,8 @@ def request_ad():
         # without leaking chat details.
         return _error("send_failed", _MSG_SEND_FAILED, 502)
 
+    if not adsun_service.rewards_enabled():
+        return _ok(_MSG_SENT_NO_REWARD)
     return _ok(_MSG_SENT)
 
 
@@ -295,6 +311,12 @@ def reward_callback():
         logger.exception("Adsun reward credit failed")
         return _callback_response(
             _error("credit_failed", _MSG_SERVICE, 500)
+        )
+
+    if outcome == "disabled":
+        # Rewards are switched off: handled, nothing owed (now or later).
+        return _callback_response(
+            _ok("rewards_disabled", rewardsDisabled=True)
         )
 
     if outcome == "capped":

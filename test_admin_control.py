@@ -626,6 +626,7 @@ class TestNavigation(ControlTestBase):
             sorted(data),
             [
                 "ctl:admins",
+                "ctl:adsun",
                 "ctl:broadcast",
                 "ctl:channels",
                 "ctl:deposits",
@@ -774,6 +775,7 @@ class TestNavigation(ControlTestBase):
                 "ctl:paymethods",
                 "ctl:rate",
                 "ctl:rewards",
+                "ctl:adsun",
                 "ctl:broadcast",
                 "ctl:support",
                 "ctl:channels",
@@ -1062,6 +1064,7 @@ class TestAdminSystemFoundation(ControlTestBase):
                 "paymethods",
                 "rate",
                 "rewards",
+                "adsun",
                 "broadcast",
                 "support",
                 "channels",

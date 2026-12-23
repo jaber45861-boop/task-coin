@@ -1958,6 +1958,18 @@ def init_db(db_path: str | None = None) -> None:
             CREATE INDEX IF NOT EXISTS idx_adsun_reward_events_user
             ON adsun_reward_events (user_id, id DESC)
         """)
+        # Verified callbacks that arrived while the admin had Adsun
+        # rewards switched off.  Kept so that a repeat of the same event
+        # is never paid after rewards are switched back on.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS adsun_unrewarded_events (
+                event_key TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                block_id TEXT NOT NULL,
+                reward_timestamp INTEGER NOT NULL,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
         # Seed the audited defaults for keys that have no row yet.
         # The key -> default registry is the single source of truth in
         # ``platform_settings``; the import is function-local on purpose
@@ -2988,18 +3000,24 @@ def write_audit_log(
     target_id: int,
     field_changes: str | None = None,
     db_path: str | None = None,
+    *,
+    conn: sqlite3.Connection | None = None,
 ) -> int:
-    """Append an audit-log row and return its new id."""
-    with get_connection(db_path) as conn:
-        cursor = conn.execute(
-            """
-            INSERT INTO admin_audit_log
-                (admin_id, action, target_type, target_id, field_changes)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (admin_id, action, target_type, target_id, field_changes),
-        )
-        return cursor.lastrowid
+    """Append an audit-log row and return its new id.
+
+    With ``conn`` the row joins the caller's transaction, so it commits
+    or rolls back together with the change it records.
+    """
+    sql = """
+        INSERT INTO admin_audit_log
+            (admin_id, action, target_type, target_id, field_changes)
+        VALUES (?, ?, ?, ?, ?)
+    """
+    values = (admin_id, action, target_type, target_id, field_changes)
+    if conn is not None:
+        return conn.execute(sql, values).lastrowid
+    with get_connection(db_path) as owned:
+        return owned.execute(sql, values).lastrowid
 
 
 def get_audit_log(
