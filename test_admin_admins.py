@@ -1390,7 +1390,7 @@ class TestAdminsNavigation(AdminsTestBase):
             "users", "tasks", "reviews", "withdrawals", "deposits",
             "paymethods", "rate", "rewards", "broadcast", "support",
             "channels", "requests", "settings", "admins", "logs",
-            "health",
+            "health", "adsun",
         }
         self.assertEqual(set(admin_control.MODULES_BY_KEY), expected_keys)
         self.assertIsNone(admin_control.MODULES_BY_KEY["admins"].command)

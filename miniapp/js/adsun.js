@@ -21,6 +21,9 @@
  * - a click or a frame message never credits money: Adsun's server
  *   calls the backend Reward URL, and this card shows success only
  *   after the SERVER reports the new reward
+ * - the admin can switch ads or rewards off (the server enforces it):
+ *   with ads off the card is hidden; with rewards off it promises and
+ *   waits for no reward
  */
 const Adsun = (() => {
     const REQUEST_URL = '/api/adsun/request';
@@ -52,7 +55,15 @@ const Adsun = (() => {
         verifying: 'اكتملت المشاهدة — جارٍ التحقق من المكافأة…',
         confirmed: 'تم تأكيد المكافأة وتحديث رصيدك',
         pending: 'اكتملت المشاهدة — لم يصل تأكيد المكافأة بعد، وتُضاف إلى رصيدك عند تأكيدها فقط',
-        daily_cap: 'بلغت الحد اليومي لمكافآت الإعلانات، حاول لاحقاً'
+        daily_cap: 'بلغت الحد اليومي لمكافآت الإعلانات، حاول لاحقاً',
+        ads_off: 'الإعلانات متوقفة حالياً',
+        no_reward: 'انتهى الإعلان — المكافآت متوقفة حالياً'
+    };
+
+    const CARD_TEXT = {
+        paid: ['شاهد إعلان واربح',
+            'شاهد الإعلان حتى النهاية واحصل على مكافأتك بعد التحقق من إتمام المشاهدة.'],
+        unpaid: ['شاهد إعلان', 'المكافآت متوقفة حالياً — المشاهدة لا تضيف رصيداً.']
     };
 
     // How the frame says an ad ended → the state the card shows
@@ -69,6 +80,8 @@ const Adsun = (() => {
     let status = null;   // last {text, kind}: survives page re-renders
     let ad = null;       // the in-app ad being shown or verified
     let lastLinkAt = 0;
+    // The admin's switches as last reported (display only).
+    let switches = { ads: true, rewards: true };
 
     function _initData() {
         return (typeof TelegramApp !== 'undefined' && TelegramApp.getInitData)
@@ -160,6 +173,32 @@ const Adsun = (() => {
             button.addEventListener('click', _request);
         }
         _paintStatus(slot.querySelector('[data-testid="adsun-status"]'));
+        _syncCard(slot);
+    }
+
+    /** Paint a new card from the last known switches, then refresh. */
+    async function _syncCard(slot) {
+        const card = slot.querySelector('[data-testid="adsun-card"]');
+        const paint = () => {
+            if (card) {
+                card.hidden = !switches.ads;
+            }
+            _paintOffer(slot);
+        };
+        paint();
+        await _fetchState();
+        paint();
+    }
+
+    function _paintOffer(root) {
+        const [title, description] = switches.rewards
+            ? CARD_TEXT.paid : CARD_TEXT.unpaid;
+        const titleNode = root.querySelector('[data-testid="adsun-title"]');
+        const textNode = root.querySelector('[data-testid="adsun-description"]');
+        if (titleNode && textNode) {
+            titleNode.textContent = title;
+            textNode.textContent = description;
+        }
     }
 
     /** One click, one ad: in-app when the server offers it, else the bot. */
@@ -172,7 +211,11 @@ const Adsun = (() => {
         _showStatus(MESSAGES.loading, 'info');
 
         const state = await _fetchState();
-        if (state.data && state.data.capReached === true) {
+        _paintOffer(document);
+        if (state.data && state.data.adsEnabled === false) {
+            _showStatus(MESSAGES.ads_off, 'info');
+            _setBusy(false);
+        } else if (state.data && state.data.capReached === true) {
             // Watching now would earn nothing: say so before any ad.
             _showStatus(MESSAGES.daily_cap, 'info');
             _setBusy(false);
@@ -191,6 +234,12 @@ const Adsun = (() => {
         try {
             const response = await fetch(STATE_URL, { headers: _headers() });
             const data = await response.json().catch(() => null);
+            if (data && data.ok === true) {
+                switches = {
+                    ads: data.adsEnabled !== false,
+                    rewards: data.rewardsEnabled !== false
+                };
+            }
             return { httpStatus: response.status, data };
         } catch (error) {
             return { httpStatus: 0, data: null };
@@ -257,6 +306,7 @@ const Adsun = (() => {
             id: Date.now().toString(36) + Math.random().toString(36).slice(2),
             blockId: String(state.blockId),
             baseline: Number(state.rewardCount) || 0,
+            paid: state.rewardsEnabled !== false,
             overlay,
             frame,
             cover,
@@ -315,7 +365,9 @@ const Adsun = (() => {
             current.cancel.hidden = true;
             _arm(current, AD_TIMEOUT_MS);
         } else if (data.type === 'reward') {
-            _verify(current);
+            if (current.paid) {
+                _verify(current);
+            }
         } else if (data.type === 'open_link') {
             _openLink(data.url);
         } else if (data.type === 'result') {
@@ -401,7 +453,11 @@ const Adsun = (() => {
         clearTimeout(current.timer);
         current.overlay.remove();
         if (outcome === 'done') {
-            _verify(current);
+            if (current.paid) {
+                _verify(current);
+            } else {
+                _showStatus(MESSAGES.no_reward, 'info');
+            }
         } else if (!current.verification) {
             if (outcome === 'cancelled') {
                 _showStatus(null);
@@ -444,6 +500,10 @@ const Adsun = (() => {
                     ? ` — رصيدك الآن ${data.balance} USDT`
                     : '';
                 _showStatus(MESSAGES.confirmed + balance, 'success');
+                return;
+            }
+            if (data && data.rewardsEnabled === false) {
+                _showStatus(MESSAGES.no_reward, 'info');
                 return;
             }
         }

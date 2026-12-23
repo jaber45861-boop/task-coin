@@ -44,6 +44,7 @@ import miniapp_app
 import adsun_service
 import admin_control
 import admin_review_queue
+import adsun_admin
 import admin_task_wizard
 import manual_proof_inbox
 import deposit_proof_admin
@@ -2225,6 +2226,7 @@ def main() -> None:
     #   group 6 — /addtask admin text input
     #   group 7 — broadcast text input
     #   group 8 — settings text input
+    #   group 11 — Adsun admin section (reward value / daily limit)
     app.add_handler(MessageHandler(
         filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE,
         admin_control.task_edit_text_input,
@@ -2261,6 +2263,10 @@ def main() -> None:
         filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE,
         payment_method_admin.wizard_text_input,
     ), group=10)
+    app.add_handler(MessageHandler(
+        filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE,
+        adsun_admin.adsun_text_input,
+    ), group=11)
 
     # 6. Verify callback (re-checks all channels, unlocks if subscribed).
     app.add_handler(CallbackQueryHandler(

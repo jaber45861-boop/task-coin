@@ -181,9 +181,11 @@ function appPage(routes) {
     vm.runInContext(input.adsunJs + '\n;globalThis.__Adsun = Adsun;', ctx);
     const slot = body.appendChild(new El('div'));
     ctx.__Adsun.mount(slot);
+    // Mounting reads the switches once; `calls` holds the clicks' requests.
+    const mountCalls = calls.splice(0).map((c) => c.method + ' ' + c.url);
     const node = (testid) => body.querySelector(`[data-testid="${testid}"]`);
     const page = {
-        calls, opened, navigator, body,
+        calls, opened, navigator, body, mountCalls, node,
         button: () => node('adsun-watch'),
         status: () => {
             const s = node('adsun-status');
@@ -326,17 +328,15 @@ def _run(scenario: str) -> dict:
     return json.loads(result.stdout)
 
 
-# Server answers for the app page.
-_ENABLED = (
-    "'/api/adsun/miniapp': () => [200, {ok: true, enabled: true, "
-    "blockId: '50563', rewardCount: server.count, balance: server.balance}]"
-)
-
-
-def _page(body: str) -> dict:
+def _page(body: str, state: str = "{}") -> dict:
+    """The in-app path; *state* is a JS object merged into each answer."""
     return _run(f"""
         const server = {{ count: 0, balance: '0.00000000' }};
-        const page = appPage({{ {_ENABLED} }});
+        const page = appPage({{
+            '/api/adsun/miniapp': () => [200, {{ok: true, enabled: true,
+                blockId: '50563', rewardCount: server.count,
+                balance: server.balance, ...({state})}}]
+        }});
         {body}
     """)
 
@@ -669,6 +669,111 @@ class TestAppPage:
             "status": "خطأ في الخدمة، حاول لاحقاً",
             "disabled": False,
         }
+
+
+class TestAdminSwitches:
+    """«إدارة إعلانات Adsun»: what the card shows when ads or rewards
+    are off (the server enforces both)."""
+
+    def test_ads_off_hides_the_card_also_on_later_visits(self):
+        out = _run("""
+            const server = {ads: false};
+            const state = () => server.ads
+                ? [200, {ok: true, enabled: true, blockId: '50563'}]
+                : [200, {ok: true, enabled: false, adsEnabled: false}];
+            const page = appPage({'/api/adsun/miniapp': state});
+            await flush();
+            const hidden = page.node('adsun-card').hidden;
+            server.ads = true;
+            const later = appPage({'/api/adsun/miniapp': state});
+            await flush();
+            return {hidden, mountCalls: page.mountCalls,
+                    shownWhenOn: !later.node('adsun-card').hidden};
+        """)
+        assert out == {
+            "hidden": True,
+            "mountCalls": ["GET /api/adsun/miniapp"],
+            "shownWhenOn": True,
+        }
+
+    def test_ads_switched_off_after_mount_means_no_ad_at_all(self):
+        out = _run("""
+            const server = {ads: true};
+            const page = appPage({
+                '/api/adsun/miniapp': () => server.ads
+                    ? [200, {ok: true, enabled: true, blockId: '50563'}]
+                    : [200, {ok: true, enabled: false, adsEnabled: false}],
+                '/api/adsun/request': () => [200, {ok: true}]
+            });
+            await flush();
+            server.ads = false;
+            page.button().click();
+            await flush();
+            return {calls: page.calls.map((c) => c.method + ' ' + c.url),
+                    status: page.status(), frames: page.frames().length,
+                    disabled: page.button().disabled};
+        """)
+        assert out == {
+            "calls": ["GET /api/adsun/miniapp"],  # no bot fallback
+            "status": "الإعلانات متوقفة حالياً",
+            "frames": 0,
+            "disabled": False,
+        }
+
+    def test_rewards_off_shows_the_ad_without_promising_or_waiting(self):
+        out = _run("""
+            const page = appPage({
+                '/api/adsun/miniapp': () => [200, {ok: true, enabled: true,
+                    blockId: '50563', rewardCount: 0,
+                    rewardsEnabled: false}]
+            });
+            await flush();
+            const card = [page.node('adsun-title').textContent,
+                          page.node('adsun-description').textContent];
+            await page.openAd();
+            await page.send('reward');
+            const during = page.status();
+            await page.send('result', {outcome: 'done'});
+            await advance(60000);
+            return {card, during, final: page.status(),
+                    calls: page.calls.length,
+                    disabled: page.button().disabled};
+        """)
+        title, description = out["card"]
+        assert title == "شاهد إعلان"  # no «واربح»
+        assert "المكافآت متوقفة حالياً" in description
+        assert out["during"] == "جارٍ تحميل الإعلان…"
+        assert out["final"] == "انتهى الإعلان — المكافآت متوقفة حالياً"
+        assert out["calls"] == 1  # nothing to verify
+        assert out["disabled"] is False
+
+    def test_rewards_switched_off_during_the_check_stop_it(self):
+        out = _page("""
+            await page.openAd();
+            await page.send('result', {outcome: 'done'});
+            await advance(2000);
+            server.off = true;
+            await advance(60000);
+            return {final: page.status(), calls: page.calls.length};
+        """, state="server.off ? {rewardsEnabled: false} : {}")
+        assert out == {
+            "final": "انتهى الإعلان — المكافآت متوقفة حالياً",
+            "calls": 3,  # click, one check before and one after
+        }
+
+    def test_a_reward_recorded_just_before_the_switch_is_still_shown(self):
+        out = _page("""
+            await page.openAd();
+            await page.send('result', {outcome: 'done'});
+            server.count = 1;
+            server.balance = '0.05000000';
+            server.off = true;
+            await advance(2000);
+            return page.status();
+        """, state="server.off ? {rewardsEnabled: false} : {}")
+        assert out == (
+            "تم تأكيد المكافأة وتحديث رصيدك — رصيدك الآن 0.05000000 USDT"
+        )
 
 
 def test_frame_and_sdk_url_stay_out_of_the_app_bundle():

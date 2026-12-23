@@ -65,6 +65,13 @@ UNIT_KEYS = (
     ps.WITHDRAWAL_FEE_UNITS,
 )
 ALL_KEYS = UNIT_KEYS + (ps.ADVERTISER_COMMISSION,)
+# «إدارة إعلانات Adsun» (behaviour covered in test_adsun_admin.py).
+ADSUN_KEYS = (
+    ps.ADSUN_ADS_ENABLED,
+    ps.ADSUN_REWARD_ENABLED,
+    ps.ADSUN_REWARD_UNITS,
+    ps.ADSUN_DAILY_REWARD_LIMIT,
+)
 
 USDT_SCALE = 100_000_000
 
@@ -170,18 +177,21 @@ class TestFreshSchema(SettingsTestBase):
         finally:
             conn.close()
 
-    def test_registered_keys_are_exactly_the_required_three(self):
+    def test_registered_keys_are_exactly_the_required_set(self):
         """4. Exactly the required settings are registered.
 
-        Three keys — ``minimum_deposit_units`` was deliberately
-        REMOVED from the global registry: the deposit minimum is per
+        Three platform keys plus the four Adsun section keys —
+        ``minimum_deposit_units`` was deliberately REMOVED from the
+        global registry: the deposit minimum is per
         payment method (``payment_methods.min_deposit_units``, that
         method's own asset units), so one global USDT-denominated
         key could never serve two currencies.  The behavior was
         replaced, not weakened.
         """
-        self.assertEqual(set(ps.REGISTERED_SETTINGS), set(ALL_KEYS))
-        self.assertEqual(len(ps.REGISTERED_SETTINGS), 3)
+        self.assertEqual(
+            set(ps.REGISTERED_SETTINGS), set(ALL_KEYS) | set(ADSUN_KEYS)
+        )
+        self.assertEqual(len(ps.REGISTERED_SETTINGS), 7)
 
     def test_fresh_database_seeds_only_defined_defaults(self):
         """5. Commission 30% seeded; no invented monetary defaults."""
@@ -189,7 +199,7 @@ class TestFreshSchema(SettingsTestBase):
             ps.get_setting(ps.ADVERTISER_COMMISSION, db_path=self.db_path),
             ps.COMMISSION_DEFAULT,
         )
-        for key in UNIT_KEYS:
+        for key in UNIT_KEYS + ADSUN_KEYS:
             self.assertIsNone(ps.get_setting(key, db_path=self.db_path))
 
     def test_key_is_primary_key(self):

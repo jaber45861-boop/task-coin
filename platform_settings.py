@@ -47,6 +47,11 @@ Audited defaults (MT-ADMIN-15 audit of the current contract):
   sets them, and :func:`get_required_setting` raises
   :class:`SettingNotFoundError` until then.
 
+* ``adsun_*`` → the «إدارة إعلانات Adsun» admin section (switches,
+  reward per view, daily limit).  **Unseeded**: until an admin saves a
+  value, ``adsun_service`` keeps the previous behaviour (ads and
+  rewards on, value and limit from the server environment).
+
 * ``minimum_deposit_units`` was REMOVED from this registry: the
   deposit minimum is per payment method and asset-denominated
   (``payment_methods.min_deposit_units`` in that method's own atomic
@@ -102,6 +107,11 @@ USDT_DECIMALS = wallet.USDT_DECIMALS             # 8
 COMMISSION_SCALE = 10_000
 COMMISSION_DEFAULT = 3_000                       # 30 % (agreed initial value)
 
+# Adsun admin section.  The ceilings are typo guards, far above any
+# real ad revenue or viewing rate.
+ADSUN_REWARD_MAX_UNITS = USDT_UNITS_PER_USDT     # 1 USDT per view
+ADSUN_DAILY_LIMIT_MAX = 100_000                  # rewards per user per 24 h
+
 
 # Mirrors db._SQLITE_INT64_MAX — the signed SQLite INTEGER bound a stored
 # value must fit (value stays INTEGER, never REAL).  Copied rather than
@@ -114,9 +124,15 @@ _SQLITE_INT64_MAX = 9_223_372_036_854_775_807
 MINIMUM_WITHDRAWAL_UNITS = "minimum_withdrawal_units"
 WITHDRAWAL_FEE_UNITS = "withdrawal_fee_units"
 ADVERTISER_COMMISSION = "advertiser_commission"
+ADSUN_ADS_ENABLED = "adsun_ads_enabled"
+ADSUN_REWARD_ENABLED = "adsun_reward_enabled"
+ADSUN_REWARD_UNITS = "adsun_reward_units"
+ADSUN_DAILY_REWARD_LIMIT = "adsun_daily_reward_limit"
 
 KIND_USDT_UNITS = "usdt_units"
 KIND_BASIS_POINTS = "basis_points"
+KIND_FLAG = "flag"                # 1 = on, 0 = off
+KIND_COUNT = "count"              # non-negative whole number
 
 
 @dataclass(frozen=True)
@@ -124,7 +140,7 @@ class SettingSpec:
     """What one registered setting is and how its value is read."""
 
     key: str
-    kind: str                 # KIND_USDT_UNITS | KIND_BASIS_POINTS
+    kind: str                 # one of the KIND_* constants
     minimum: int
     maximum: int
     default: int | None        # None = no production default is invented
@@ -153,6 +169,38 @@ SETTINGS: dict[str, SettingSpec] = {
         maximum=COMMISSION_SCALE,
         default=COMMISSION_DEFAULT,
         description="عمولة المعلن بالنقطة العشرية (10000 = 100%)",
+    ),
+    ADSUN_ADS_ENABLED: SettingSpec(
+        key=ADSUN_ADS_ENABLED,
+        kind=KIND_FLAG,
+        minimum=0,
+        maximum=1,
+        default=None,
+        description="عرض إعلانات Adsun (1 مفعّل، 0 متوقف)",
+    ),
+    ADSUN_REWARD_ENABLED: SettingSpec(
+        key=ADSUN_REWARD_ENABLED,
+        kind=KIND_FLAG,
+        minimum=0,
+        maximum=1,
+        default=None,
+        description="منح مكافآت Adsun (1 مفعّل، 0 متوقف)",
+    ),
+    ADSUN_REWARD_UNITS: SettingSpec(
+        key=ADSUN_REWARD_UNITS,
+        kind=KIND_USDT_UNITS,
+        minimum=1,
+        maximum=ADSUN_REWARD_MAX_UNITS,
+        default=None,
+        description="مكافأة مشاهدة إعلان Adsun بوحدات USDT الذرية",
+    ),
+    ADSUN_DAILY_REWARD_LIMIT: SettingSpec(
+        key=ADSUN_DAILY_REWARD_LIMIT,
+        kind=KIND_COUNT,
+        minimum=0,
+        maximum=ADSUN_DAILY_LIMIT_MAX,
+        default=None,
+        description="أقصى مكافآت Adsun لكل مستخدم خلال 24 ساعة (0 = بلا حد)",
     ),
 }
 
@@ -235,8 +283,9 @@ def parse_setting_value(key: object, value: object) -> int:
                (``bool`` is rejected).
         str  — exact decimal text in the setting's *display* unit:
                USDT text for monetary keys (``"0.005"`` → 500,000 units,
-               ``"0.00000001"`` → 1 unit) and percent text for the
-               commission (``"30"`` → 3000 bp, ``"30.5"`` → 3050 bp).
+               ``"0.00000001"`` → 1 unit), percent text for the
+               commission (``"30"`` → 3000 bp, ``"30.5"`` → 3050 bp) and
+               a whole number for flags and counts.
                Arabic-Indic digits are normalized first, matching the
                other admin-input parsers.
 
@@ -281,6 +330,10 @@ def parse_setting_value(key: object, value: object) -> int:
             units = wallet.decimal_to_units(text, field=spec.key)
         except wallet.InvalidWalletAmountError as exc:
             raise SettingValidationError(f"❌ {exc}") from exc
+    elif spec.kind in (KIND_FLAG, KIND_COUNT):
+        if "." in text or len(text) > len(str(_SQLITE_INT64_MAX)):
+            raise SettingValidationError(f"❌ {spec.key}: يجب إدخال رقم صحيح.")
+        units = int(text)
     else:  # KIND_BASIS_POINTS — integer percent text, max 2 dp
         whole, _, frac = text.partition(".")
         if len(frac) > 2:
