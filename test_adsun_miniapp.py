@@ -6,8 +6,9 @@ The in-app (SDK) ad shares the existing Reward URL: these tests pin
 that the Mini App block is accepted next to the bot block, that only a
 verified server-to-server callback ever credits (once, with ledger),
 that the SDK document is sandboxed away from the app page, that the
-bot delivery path keeps using its own block, and that the entry
-interstitial has its own setting and can never be rewarded.
+bot delivery path keeps using its own block, and that each
+interstitial placement (entry, «السحب») has its own setting and can
+never be rewarded.
 
 Run:
     python -m pytest test_adsun_miniapp.py -q
@@ -59,6 +60,8 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setenv("ADSUN_BOT_BLOCK_ID", BOT_BLOCK)
     monkeypatch.setenv("ADSUN_MINIAPP_BLOCK_ID", MINI_BLOCK)
     monkeypatch.delenv("ADSUN_INTERSTITIAL_BLOCK_ID", raising=False)
+    monkeypatch.delenv("ADSUN_WITHDRAWAL_INTERSTITIAL_BLOCK_ID",
+                       raising=False)
     monkeypatch.setenv("ADSUN_REWARD_SECRET", SECRET)
     monkeypatch.setenv("ADSUN_REWARD_AMOUNT", "0.05")
     db_path = str(tmp_path / "adsun_miniapp.db")
@@ -524,6 +527,119 @@ class TestEntryInterstitial:
         )
         assert query["blockid"] == [PROD_BOT_BLOCK]
         assert entry_client.get(_callback(PROD_BOT_BLOCK)).status_code == 200
+        assert _units() == AMOUNT_UNITS
+
+
+# ── Interstitial placements: each one on its own ────────────────────
+
+WITHDRAWAL_VAR = "ADSUN_WITHDRAWAL_INTERSTITIAL_BLOCK_ID"
+WITHDRAWAL_BLOCK = "int-51000"
+
+
+def _placement(client, name: str = "withdrawal_click") -> dict:
+    response = client.get(f"/api/adsun/interstitial/{name}", headers=_auth())
+    assert response.status_code == 200
+    assert response.headers["Cache-Control"] == "no-store"
+    return response.get_json()
+
+
+@pytest.fixture
+def placements(entry_client, monkeypatch):
+    """Bot Reward block, entry ad and «السحب» ad, each configured."""
+    monkeypatch.setenv(WITHDRAWAL_VAR, WITHDRAWAL_BLOCK)
+    return entry_client
+
+
+class TestInterstitialPlacements:
+
+    def test_each_placement_offers_its_own_block(self, placements):
+        assert _placement(placements) == {
+            "ok": True, "enabled": True, "blockId": WITHDRAWAL_BLOCK,
+        }
+        assert _entry(placements)["blockId"] == INTERSTITIAL_BLOCK
+        assert _placement(placements, "miniapp_entry") == _entry(placements)
+
+    def test_one_block_may_serve_both(self, placements, monkeypatch):
+        monkeypatch.setenv(WITHDRAWAL_VAR, INTERSTITIAL_BLOCK)
+        assert _placement(placements)["blockId"] == INTERSTITIAL_BLOCK
+        assert _entry(placements)["blockId"] == INTERSTITIAL_BLOCK
+
+    @pytest.mark.parametrize("value", [None, "", "51000", "int-", "int-5x"])
+    def test_switching_withdrawal_off_leaves_the_entry_ad(
+        self, placements, monkeypatch, value
+    ):
+        if value is None:
+            monkeypatch.delenv(WITHDRAWAL_VAR)
+        else:
+            monkeypatch.setenv(WITHDRAWAL_VAR, value)
+        assert _placement(placements) == {"ok": True, "enabled": False}
+        assert _entry(placements)["enabled"] is True
+
+    def test_switching_the_entry_ad_off_leaves_withdrawal(
+        self, placements, monkeypatch
+    ):
+        monkeypatch.delenv("ADSUN_INTERSTITIAL_BLOCK_ID")
+        assert _entry(placements) == {"ok": True, "enabled": False}
+        assert _placement(placements)["enabled"] is True
+        # the sandboxed SDK document is still served for it
+        assert placements.get("/api/adsun/frame").status_code == 200
+
+    def test_the_admin_ads_switch_stops_every_placement(
+        self, placements, monkeypatch
+    ):
+        monkeypatch.setattr(config, "ADMINS", [ADMIN])
+        ps.set_setting(ps.ADSUN_REWARD_ENABLED, 0, admin_user_id=ADMIN)
+        assert _placement(placements)["enabled"] is True
+        ps.set_setting(ps.ADSUN_ADS_ENABLED, 0, admin_user_id=ADMIN)
+        assert _placement(placements) == {"ok": True, "enabled": False}
+        assert _entry(placements) == {"ok": True, "enabled": False}
+        assert placements.get("/api/adsun/frame").status_code == 404
+
+    def test_requires_verified_init_data(self, placements):
+        for headers in ({}, {INIT_DATA_HEADER: "forged"}):
+            response = placements.get(
+                "/api/adsun/interstitial/withdrawal_click", headers=headers
+            )
+            assert response.status_code == 401
+            assert response.get_json()["error"] == "unauthenticated"
+
+    def test_an_unknown_placement_is_not_an_ad(self, placements):
+        response = placements.get(
+            "/api/adsun/interstitial/deposit_click", headers=_auth()
+        )
+        assert response.status_code == 404
+        assert response.get_json()["error"] == "unknown_placement"
+
+    def test_reading_it_moves_no_money(self, placements):
+        wallet.ensure_wallet(USER_A)
+        wallet.credit_units(USER_A, 700_000_000)
+        before = (_units(), _ledger(), _events())
+        for _ in range(3):
+            _placement(placements)
+        assert (_units(), _ledger(), _events()) == before
+        assert _rows("SELECT * FROM withdrawal_requests") == []
+
+    def test_its_view_is_never_credited(self, placements):
+        for block in ("51000", WITHDRAWAL_BLOCK):
+            response = placements.get(_callback(block))
+            assert response.status_code == 400
+            assert response.get_json()["error"] == "invalid_block"
+        assert _events() == [] and _ledger() == [] and _units() == 0
+
+    def test_its_number_cannot_be_a_reward_block(
+        self, placements, monkeypatch
+    ):
+        """As with the entry ad: the Reward URL never pays an
+        interstitial, even if its number is put in a reward setting."""
+        monkeypatch.setenv(WITHDRAWAL_VAR, f"int-{PROD_BOT_BLOCK}")
+        assert adsun_service.reward_block_ids() == ()
+        assert placements.get(_callback(PROD_BOT_BLOCK)).status_code == 503
+        assert _events() == [] and _ledger() == [] and _units() == 0
+
+    def test_the_rewarded_path_is_unchanged_beside_it(self, placements):
+        assert adsun_service.reward_block_ids() == (PROD_BOT_BLOCK,)
+        assert _state(placements) == {"ok": True, "enabled": False}
+        assert placements.get(_callback(PROD_BOT_BLOCK)).status_code == 200
         assert _units() == AMOUNT_UNITS
 
 

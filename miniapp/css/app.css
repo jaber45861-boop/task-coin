@@ -1453,7 +1453,7 @@ body[data-page="profile"] .app-content {
     display: none;
 }
 
-/* ── Entry interstitial: covers the app until the ad ends ────── */
+/* ── Interstitial placements: cover the app until the ad ends ── */
 .entry-ad {
     position: fixed;
     inset: 0;

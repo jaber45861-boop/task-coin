@@ -30,12 +30,15 @@ ad paths share ONE reward path:
   ONE database transaction keyed by a unique event id — a replayed
   callback can never credit twice, even across restarts.
 
-Entry interstitial (separate, never rewarded)
----------------------------------------------
-``ADSUN_INTERSTITIAL_BLOCK_ID`` (``int-…``) is one Interstitial the Mini
-App shows when it opens (``miniapp/js/entry-ad.js``, same sandboxed
-frame).  It shares nothing with the rewarded paths above: its own
-setting and endpoint, and its block is never accepted by the Reward URL.
+Interstitial placements (separate, never rewarded)
+--------------------------------------------------
+:data:`PLACEMENT_BLOCK_SETTINGS` lists the places where the Mini App
+shows an Interstitial (``miniapp/js/ad-placements.js``, same sandboxed
+frame): ``miniapp_entry`` when it opens (``ADSUN_INTERSTITIAL_BLOCK_ID``)
+and ``withdrawal_click`` on «السحب»
+(``ADSUN_WITHDRAWAL_INTERSTITIAL_BLOCK_ID``).  They share nothing with
+the rewarded paths above: their own settings and endpoint, and none of
+their blocks is accepted by the Reward URL.
 
 Admin switches («إدارة إعلانات Adsun», stored in ``platform_settings``)
 -------------------------------------------------------------------------
@@ -177,26 +180,43 @@ def ad_api_token() -> str:
 #: Adsun's SDK id for an Interstitial block ("int-50001").
 _INTERSTITIAL_BLOCK_RE = re.compile(r"int-[0-9]+")
 
+#: The Mini App's Interstitial placements, each with its own block
+#: setting.  A placement is off while its setting is unset; none inherits
+#: another's, and none of them ever pays.  The page-side behaviour of
+#: each one is in ``miniapp/js/ad-placements.js``.
+PLACEMENT_BLOCK_SETTINGS = {
+    "miniapp_entry": "ADSUN_INTERSTITIAL_BLOCK_ID",
+    "withdrawal_click": "ADSUN_WITHDRAWAL_INTERSTITIAL_BLOCK_ID",
+}
 
-def interstitial_block_id() -> str:
-    """The Interstitial the Mini App shows when it opens (``int-…``).
 
-    Unset or malformed means no entry ad.  It never pays.
+def placement_block_id(placement: str) -> str:
+    """A placement's Interstitial block (``int-…``).
+
+    ``""`` when its setting is unset or malformed, or the placement is
+    unknown: no ad.
     """
-    value = _env("ADSUN_INTERSTITIAL_BLOCK_ID")
+    name = PLACEMENT_BLOCK_SETTINGS.get(placement)
+    value = _env(name) if name else ""
     if _INTERSTITIAL_BLOCK_RE.fullmatch(value):
         return value
     return ""
 
 
-def _reward_block(name: str) -> str:
-    """A Reward block setting: digits only, never the interstitial.
+def interstitial_block_id() -> str:
+    """The Interstitial the Mini App shows when it opens."""
+    return placement_block_id("miniapp_entry")
 
-    Neither an ``int-`` value nor the interstitial's own number is a
-    Reward block, so the Reward URL cannot credit an interstitial.
+
+def _reward_block(name: str) -> str:
+    """A Reward block setting: digits only, never an interstitial.
+
+    Neither an ``int-`` value nor the number of any placement's
+    interstitial is a Reward block, so the Reward URL cannot credit one.
     """
     value = _env(name)
-    if value.isdigit() and f"int-{value}" != interstitial_block_id():
+    interstitials = {placement_block_id(p) for p in PLACEMENT_BLOCK_SETTINGS}
+    if value.isdigit() and f"int-{value}" not in interstitials:
         return value
     return ""
 
@@ -358,9 +378,16 @@ def is_configured_for_miniapp() -> bool:
     return ads_enabled() and miniapp_path_ready()
 
 
+def is_configured_for_placement(placement: str) -> bool:
+    """True when *placement* may show its ad now (ads switched on)."""
+    return ads_enabled() and bool(placement_block_id(placement))
+
+
 def is_configured_for_interstitial() -> bool:
-    """True when the entry ad may be shown now (ads switched on)."""
-    return ads_enabled() and bool(interstitial_block_id())
+    """True when any Interstitial placement may show its ad now."""
+    return any(
+        is_configured_for_placement(p) for p in PLACEMENT_BLOCK_SETTINGS
+    )
 
 
 # ── Mini App state (read-only) ──────────────────────────────────────
