@@ -374,6 +374,62 @@ class TestExactlyOnce:
         assert tg.chats("العنوان الأول") == sorted(EVERYWHERE)
         assert len(tg.sent) == 3
 
+    @pytest.mark.parametrize("error,reason", [
+        (BadRequest("Bad Request: not enough rights to send text messages "
+                    "to the chat"), tcp.REASON_NO_RIGHTS),
+        (BadRequest("Bad Request: have no rights to send a message"),
+         tcp.REASON_NO_RIGHTS),
+        (BadRequest("Bad Request: CHAT_WRITE_FORBIDDEN"),
+         tcp.REASON_NO_RIGHTS),
+        (BadRequest("Bad Request: CHAT_ADMIN_REQUIRED"),
+         tcp.REASON_NO_RIGHTS),
+        (Forbidden("Forbidden: bot was kicked from the supergroup chat"),
+         tcp.REASON_NOT_MEMBER),
+        (Forbidden("Forbidden: bot is not a member of the supergroup chat"),
+         tcp.REASON_NOT_MEMBER),
+        (BadRequest("Bad Request: chat not found"), tcp.REASON_NOT_MEMBER),
+    ])
+    def test_missing_send_permission_is_recorded_and_never_duplicates(
+        self, tg, error, reason
+    ):
+        tg.errors[str(GROUP_A)] = error
+        _request_id, task_id = _published_task()
+
+        def row():
+            [version] = task_versions.history(task_id)
+            return next(
+                p for p in version["publications"]
+                if p["chat_id"] == str(GROUP_A)
+            )
+
+        assert (row()["state"], row()["published_at"]) == ("failed", None)
+        assert row()["last_error"].startswith(reason)
+        assert error.message in row()["last_error"]  # Telegram's own words
+        card = _ctl(f"tasks:log:{task_id}")
+        assert reason in card.text and error.message in card.text
+
+        # Retries while still forbidden: the others get no second post.
+        _restart(tg)
+        _ctl(f"tasks:retry:{task_id}")
+        others = sorted([CHANNEL, str(GROUP_B)])
+        assert tg.chats("العنوان الأول") == others
+        assert row()["state"] == "failed"
+
+        # Permission granted: exactly one post there, then never again.
+        tg.errors.clear()
+        _ctl(f"tasks:retry:{task_id}")
+        _restart(tg)
+        _ctl(f"tasks:retry:{task_id}")
+        assert tg.chats("العنوان الأول") == sorted(EVERYWHERE)
+        assert (row()["state"], row()["last_error"]) == ("published", None)
+
+    def test_other_rejections_keep_telegrams_text_only(self, tg):
+        tg.errors[str(GROUP_A)] = BadRequest("Message is too long")
+        _request_id, task_id = _published_task()
+        [version] = task_versions.history(task_id)
+        assert [p["last_error"] for p in version["publications"]
+                if p["last_error"]] == ["BadRequest: Message is too long"]
+
     def test_ambiguous_failure_is_never_retried(self, tg):
         tg.errors[str(GROUP_A)] = TimedOut()
         _request_id, task_id = _published_task()
@@ -799,12 +855,14 @@ def _command(handler, *args, actor=ADMIN, chat=None, bot=None) -> str | None:
     return call.args[0] if call else None
 
 
-def _bot(chat=None, status="member"):
+def _bot(chat=None):
+    """The bot as an ORDINARY member: Telegram refuses member lookups."""
     bot = mock.MagicMock(id=1)
     bot.get_chat = mock.AsyncMock(return_value=chat)
     bot.get_chat_member = mock.AsyncMock(
-        return_value=SimpleNamespace(status=status, can_send_messages=False)
+        side_effect=BadRequest("CHAT_ADMIN_REQUIRED")
     )
+    bot.send_message = mock.AsyncMock()
     return bot
 
 
@@ -831,6 +889,45 @@ class TestGroups:
             GROUP_A, GROUP_B, inside.id, public.id
         }
 
+    @pytest.mark.parametrize("inside", [True, False])
+    def test_bot_as_ordinary_member_is_enough(self, tg, inside):
+        """No admin rights needed, nothing posted to try the group out,
+        and the next approved version really goes there."""
+        group = _group()
+        bot = _bot(group)
+        args = () if inside else (str(group.id),)
+        reply = _command(
+            publish_groups.add_group_command, *args,
+            chat=group if inside else None, bot=bot,
+        )
+        assert "سُجّلت" in reply
+        assert group.id in _registered()
+        bot.get_chat_member.assert_not_awaited()
+        bot.send_message.assert_not_awaited()
+        assert tg.sent == []
+        _published_task()
+        assert tg.chats("العنوان الأول") \
+            == sorted([*EVERYWHERE, str(group.id)])
+
+    def test_group_where_the_bot_cannot_reply_is_still_registered(self, tg):
+        group = _group()
+        update = mock.MagicMock(effective_chat=group)
+        update.effective_user.id = ADMIN
+        update.message.reply_text = mock.AsyncMock(side_effect=BadRequest(
+            "not enough rights to send text messages to the chat"
+        ))
+        asyncio.run(publish_groups.add_group_command(
+            update, SimpleNamespace(args=[], bot=_bot())
+        ))
+        update.message.reply_text.assert_awaited_once()
+        assert group.id in _registered()
+
+    def test_admin_added_from_the_panel_may_register(self, tg):
+        add = publish_groups.add_group_command
+        assert _command(add, chat=_group(), actor=WORKER) is None
+        db.add_admin_user(WORKER, ADMIN)
+        assert "سُجّلت" in _command(add, chat=_group(), actor=WORKER)
+
     def test_only_admins(self, tg):
         add = publish_groups.add_group_command
         assert _command(add, chat=_group(), actor=WORKER) is None  # silent
@@ -838,17 +935,14 @@ class TestGroups:
             == publish_groups.MSG_ADMIN_ONLY
         assert set(_registered()) == {GROUP_A, GROUP_B}
 
-    @pytest.mark.parametrize("chat,status,expected", [
-        (_group(type_="channel"), "administrator", publish_groups.MSG_NOT_GROUP),
-        (_group(), "left", publish_groups.MSG_CANNOT_POST),
-        (_group(), "restricted", publish_groups.MSG_CANNOT_POST),
+    @pytest.mark.parametrize("chat,expected", [
+        (_group(type_="channel"), publish_groups.MSG_NOT_GROUP),
         # The official destination already gets every version.
-        (_group(username="Market_Tasks"), "member", publish_groups.MSG_OFFICIAL),
+        (_group(username="Market_Tasks"), publish_groups.MSG_OFFICIAL),
     ])
-    def test_refused(self, tg, chat, status, expected):
+    def test_refused(self, tg, chat, expected):
         reply = _command(
-            publish_groups.add_group_command, str(chat.id),
-            bot=_bot(chat, status),
+            publish_groups.add_group_command, str(chat.id), bot=_bot(chat),
         )
         assert reply == expected
         assert set(_registered()) == {GROUP_A, GROUP_B}

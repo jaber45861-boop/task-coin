@@ -2,7 +2,7 @@
 
 Store (``task_publish_groups``) plus the admin commands::
 
-    /addgroup              sent INSIDE the group: registers that group
+    /addgroup@<bot>        sent INSIDE the group: registers that group
     /addgroup @username    from the private chat (public group)
     /addgroup -100123…     from the private chat (any group, by id)
     /listgroups            registered groups
@@ -11,6 +11,15 @@ Store (``task_publish_groups``) plus the admin commands::
 Separate from ``required_channels`` on purpose: that list forces users
 to subscribe, this one only receives posts.  Registering a group
 affects approvals from then on; older tasks are not posted to it.
+
+The bot is an ORDINARY member of these groups, so:
+
+* registering never looks up the bot's own membership (Telegram answers
+  ``CHAT_ADMIN_REQUIRED``) and never posts a trial message.  Whether it
+  may write there shows when a version is sent: ``task_channel_post``
+  records a refusal, with its reason, in ``task_publications``;
+* a bare ``/addgroup`` may not reach it inside a group (Telegram's
+  privacy mode); ``/addgroup@<bot>`` always does.
 """
 
 from __future__ import annotations
@@ -32,7 +41,9 @@ GROUP_TYPES = ("group", "supergroup")
 
 MSG_ADMIN_ONLY = "⛔ هذا الأمر للمشرفين فقط."
 MSG_USAGE = (
-    "أضف البوت إلى المجموعة ثم أرسل /addgroup داخلها،\n"
+    "أضف البوت إلى المجموعة كعضو عادي، ثم أرسل داخلها الأمر "
+    "متبوعًا باسم البوت:\n"
+    "/addgroup@اسم_البوت\n"
     "أو أرسل هنا:\n"
     "/addgroup @username\n"
     "/addgroup -1001234567890"
@@ -41,10 +52,6 @@ MSG_REMOVE_USAGE = "استخدم: /removegroup رقم_المجموعة\nالأر
 MSG_EMPTY = "📭 لا توجد مجموعات مسجّلة للنشر.\n\n" + MSG_USAGE
 MSG_NOT_GROUP = "❌ هذه المحادثة ليست مجموعة."
 MSG_OFFICIAL = "ℹ️ هذه هي وجهة النشر الرسمية، والمهام تُنشر فيها أصلًا."
-MSG_CANNOT_POST = (
-    "❌ البوت لا يستطيع إرسال الرسائل في هذه المجموعة. "
-    "أضفه واسمح له بالإرسال ثم أعد المحاولة."
-)
 
 _REF_RE = re.compile(r"-[0-9]{5,19}|@?[A-Za-z][A-Za-z0-9_]{4,31}")
 
@@ -175,29 +182,25 @@ async def add_group_command(
     if _is_official(chat):
         await message.reply_text(MSG_OFFICIAL)
         return
-    try:
-        member = await context.bot.get_chat_member(chat.id, context.bot.id)
-    except TelegramError as exc:
-        await message.reply_text(f"{MSG_CANNOT_POST}\n\nتفاصيل الخطأ: {exc}")
-        return
-    if member.status not in ("member", "administrator", "creator") and not (
-        member.status == "restricted"
-        and getattr(member, "can_send_messages", False)
-    ):
-        await message.reply_text(MSG_CANNOT_POST)
-        return
     title = chat.title or str(chat.id)
     created = add_group(
         chat.id, title, getattr(chat, "username", None), chat.type, user.id
     )
     db.write_audit_log(user.id, "publish_group_add", "group", chat.id, None)
-    await message.reply_text(
-        f"✅ سُجّلت المجموعة «{title}» ({chat.id}).\n"
-        "ستُنشر فيها كل نسخة مهمة تُعتمد من الآن."
-        if created
-        else f"ℹ️ المجموعة «{title}» مسجّلة مسبقًا."
-    )
     logger.info("Publish group %s registered by %d", chat.id, user.id)
+    try:
+        await message.reply_text(
+            f"✅ سُجّلت المجموعة «{title}» ({chat.id}).\n"
+            "ستُنشر فيها كل نسخة مهمة تُعتمد من الآن، بشرط أن يكون "
+            "البوت عضوًا فيها ومسموحًا له بإرسال الرسائل."
+            if created
+            else f"ℹ️ المجموعة «{title}» مسجّلة مسبقًا."
+        )
+    except TelegramError as exc:
+        # Already registered; the bot just may not write in this chat.
+        logger.warning(
+            "Publish group %s registered, reply refused: %s", chat.id, exc
+        )
 
 
 async def list_groups_command(
