@@ -2259,6 +2259,8 @@ def build_task_log_text(task: dict, history: list[dict]) -> str:
             lines.append(f"👤 اعتمدها: {entry['approved_by']}")
         for post in entry["publications"]:
             where = post["chat_title"] or post["chat_id"]
+            if where == task_versions.UNKNOWN_CHAT:
+                where = "وجهة قديمة غير معروفة"
             line = (
                 f"• {where}: "
                 f"{_PUBLICATION_LABELS.get(post['state'], post['state'])}"

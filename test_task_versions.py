@@ -105,6 +105,7 @@ def tg(monkeypatch, tmp_path):
     wallet.credit_units(OWNER, 100 * wallet.USDT_SCALE)
     monkeypatch.setattr(config, "ADMINS", [ADMIN, ADMIN_2])
     monkeypatch.setenv("TASKCOIN_OFFICIAL_CHANNEL", CHANNEL)
+    monkeypatch.delenv("TASKCOIN_LEGACY_CHANNEL", raising=False)
     monkeypatch.setenv("TELEGRAM_BOT_USERNAME", "Market_Task_bot")
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", _TEST_BOT_TOKEN)
     publish_groups.add_group(GROUP_A, "مجموعة أ", None, "supergroup", ADMIN)
@@ -268,7 +269,7 @@ def test_approve_edit_approve_again_publishes_only_the_new_version(tg):
     # 5. Replayed buttons, retries, later actions and restarts send
     #    nothing: v2 is not duplicated and v1 is not republished.
     _treq(f"approve:{request_id}")
-    _treq(f"approve:{request_id}:2")
+    _treq(f"approve:{request_id}:{store.get_request(request_id).review_token}")
     asyncio.run(tcp.publish_task(task_id))
     asyncio.run(tcp.sync_post_async(task_id))
     _ctl(f"tasks:retry:{task_id}")
@@ -514,14 +515,75 @@ class TestExactlyOnce:
 class TestRevisionDecisions:
     def test_a_stale_approve_button_cannot_approve_unseen_content(self, tg):
         """The card another admin opened for the first submission."""
-        request_id, task_id = _published_task()
+        request_id, _task_id = _published_task()
+        first_button = "treq:approve:{}:{}".format(
+            request_id, store.get_request(request_id).review_token
+        )
         _revise(request_id)
-        for stale in (f"approve:{request_id}", f"approve:{request_id}:1"):
-            press = _treq(stale, actor=ADMIN_2)
-            assert press.toast == review.MSG_REVISION_CHANGED
+        # A button without a fingerprint predates this check.
+        for stale in (f"treq:approve:{request_id}", first_button):
+            press = _press(
+                review.task_request_callback, stale, actor=ADMIN_2
+            )
+            assert press.toast == review.MSG_REQUEST_CHANGED
             assert "العنوان الثاني" in press.text
         assert store.get_request(request_id).status == "pending"
         assert len(tg.sent) == 3
+
+    @pytest.mark.parametrize("revision", [False, True])
+    def test_two_admins_one_edits_before_the_other_approves(
+        self, tg, revision
+    ):
+        """Both opened the same card.  The first one's button must not
+        approve what the second one changed meanwhile — on a first
+        request (which charges the advertiser) and on a revision."""
+        if revision:
+            request_id, _task_id = _published_task()
+            _revise(request_id)
+        else:
+            request_id = _http(
+                "post", "/api/task-requests", OWNER, PAYLOAD
+            ).get_json()["request"]["request_id"]
+        balance, tasks, sent = _available(OWNER), _count("tasks"), len(tg.sent)
+
+        def approve_button(card):
+            [button] = [b for b in card.buttons if ":approve:" in b]
+            return button
+
+        first = approve_button(_treq(f"view:{request_id}", actor=ADMIN))
+        second = approve_button(_treq(f"view:{request_id}", actor=ADMIN_2))
+        assert first == second, "same content, same button"
+
+        press = _treq(f"field:title:{request_id}", actor=ADMIN_2)
+        _say("عنوان المشرف الثاني", press.context, actor=ADMIN_2)
+
+        refused = _press(review.task_request_callback, first, actor=ADMIN)
+        assert refused.toast == review.MSG_REQUEST_CHANGED
+        assert "عنوان المشرف الثاني" in refused.text  # shown now
+        assert store.get_request(request_id).status == "pending"
+        assert _available(OWNER) == balance
+        assert (_count("tasks"), len(tg.sent)) == (tasks, sent)
+
+        # The refreshed card approves exactly what it shows.
+        _press(
+            review.task_request_callback, approve_button(refused), actor=ADMIN
+        )
+        assert store.get_request(request_id).status == "approved"
+        assert tg.chats("عنوان المشرف الثاني") == sorted(EVERYWHERE)
+        assert _count("tasks") == 1
+
+    def test_every_reviewed_field_changes_the_button(self, tg):
+        request_id = _http(
+            "post", "/api/task-requests", OWNER, PAYLOAD
+        ).get_json()["request"]["request_id"]
+        seen = {store.get_request(request_id).review_token}
+        for field, value in (
+            ("title", "عنوان آخر"), ("description", "وصف آخر"),
+            ("target_ref", "https://instagram.com/other"), ("reward", "0.75"),
+        ):
+            store.admin_edit_field(request_id, ADMIN, field, value)
+            seen.add(store.get_request(request_id).review_token)
+        assert len(seen) == 5
 
     def test_card_shows_what_changed_and_no_new_charge(self, tg):
         request_id, task_id = _published_task()
@@ -884,19 +946,65 @@ class TestBeforeVersioning:
             )
         return request_id, task_id
 
+    def _row(self, task_id):
+        with db.get_connection() as conn:
+            [row] = conn.execute(
+                "SELECT * FROM task_publications WHERE task_id = ? "
+                "AND approval_version = 1", (task_id,)
+            ).fetchall()
+        return dict(row)
+
     @pytest.mark.parametrize("message_id,state", [
         (777, "published"), (None, "uncertain"),
     ])
-    def test_existing_post_becomes_version_1(self, tg, message_id, state):
+    @pytest.mark.parametrize("original", [CHANNEL, "@old_channel"])
+    def test_known_destination_is_kept(
+        self, tg, monkeypatch, original, message_id, state
+    ):
+        """The operator confirmed where the old posts went; the current
+        channel may be the same one or a different one."""
+        monkeypatch.setenv("TASKCOIN_LEGACY_CHANNEL", original)
         request_id, task_id = self._legacy(message_id)
         sent = len(tg.sent)
         asyncio.run(tcp.sync_post_async(task_id))
         _restart(tg)
         assert len(tg.sent) == sent, "an old post is never sent again"
-        assert _states(task_id, 1) == {CHANNEL: state}
+        assert _states(task_id, 1) == {original: state}
+        assert self._row(task_id)["message_id"] == message_id
+        # Its message is edited only in the chat it really lives in.
+        edits = [e for e in tg.edited if e.id == 777]
+        assert {e.chat for e in edits} == (
+            {CHANNEL} if message_id and original == CHANNEL else set()
+        )
         _revise(request_id)
         _approve(request_id)
         assert tg.chats("العنوان الثاني") == sorted(EVERYWHERE)
+
+    @pytest.mark.parametrize("message_id", [777, None])
+    def test_unknown_destination_is_never_called_published(
+        self, tg, message_id
+    ):
+        """The old table has no chat, and the configured channel may
+        have changed since: the post is not attributed to it."""
+        request_id, task_id = self._legacy(message_id)
+        sent = len(tg.sent)
+        asyncio.run(tcp.sync_post_async(task_id))
+        _restart(tg)
+        _ctl(f"tasks:retry:{task_id}")
+        assert len(tg.sent) == sent, "an old post is never sent again"
+        assert tg.edited == [], "message 777 may be anything in this chat"
+        row = self._row(task_id)
+        assert (row["chat_id"], row["state"]) \
+            == (task_versions.UNKNOWN_CHAT, "uncertain")
+        assert (row["message_id"], row["published_at"]) == (message_id, None)
+        log = _ctl(f"tasks:log:{task_id}").text
+        assert "وجهة قديمة غير معروفة: ⚠️" in log
+        assert "✅" not in log and CHANNEL not in log
+        # The next approved version goes everywhere as usual.
+        _revise(request_id)
+        _approve(request_id)
+        assert tg.chats("العنوان الثاني") == sorted(EVERYWHERE)
+        assert _states(task_id, 2) == dict.fromkeys(EVERYWHERE, "published")
 
     def test_init_db_upgrades_an_existing_database(self, tg):
         _request_id, task_id = _published_task()

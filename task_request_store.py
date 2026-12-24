@@ -43,6 +43,7 @@ Boundaries — this module must NOT:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import sqlite3
@@ -151,6 +152,19 @@ class TaskRequest:
             1 for event in self.history
             if isinstance(event, dict) and event.get("event") == "submitted"
         ))
+
+    @property
+    def review_token(self) -> str:
+        """Fingerprint of the content a reviewer is shown.
+
+        Any edit (by an admin or the owner) and any new submission
+        gives another token, so an approve button carrying it is good
+        only for the exact content of its own card.
+        """
+        shown = json.dumps(
+            [self.submission_count, self.payload], sort_keys=True
+        )
+        return hashlib.sha256(shown.encode("ascii")).hexdigest()[:16]
 
     @property
     def repeat_policy(self):

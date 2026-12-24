@@ -32,7 +32,7 @@ import logging
 import sqlite3
 
 import db
-from config import get_official_channel
+from config import get_legacy_channel
 from manual_task import validate_manual_task_data
 
 logger = logging.getLogger(__name__)
@@ -48,9 +48,9 @@ SNAPSHOT_FIELDS = (
     "task_data",
 )
 
-# Chat key for a pre-versioning post whose channel is not configured
-# any more.  Never a real destination — it only records that version 1
-# was already posted.
+# Chat key for a pre-versioning post whose channel is not known.  Never
+# a real destination — it only records that version 1 was already
+# posted somewhere, so it is not sent again.
 UNKNOWN_CHAT = "unknown"
 
 MSG_TASK_GONE = "المهمة المنشورة لم تعد موجودة."
@@ -191,21 +191,29 @@ def ensure_baseline(conn: sqlite3.Connection, task_id: int) -> int:
         "WHERE t.id = ? LIMIT 1",
         (json.dumps(_content(row), ensure_ascii=False), task_id),
     )
-    # A post made before versioning keeps its claim: message known →
-    # published, claimed without a message id → delivery unknown.
+    # A post made before versioning keeps its claim, so version 1 is
+    # never sent again.  Its table has no destination: "published" is
+    # recorded only when the operator confirmed the channel AND the
+    # message id is known.  The currently configured channel is never
+    # assumed — the message id may belong to another post there.
+    legacy_channel = get_legacy_channel()
     conn.execute(
         "INSERT INTO task_publications "
         "(task_id, approval_version, chat_id, state, message_id, display, "
         " attempts, created_at, updated_at, published_at) "
-        "SELECT task_id, 1, ?, "
-        "       CASE WHEN message_id IS NULL THEN 'uncertain' "
-        "            ELSE 'published' END, "
+        "SELECT task_id, 1, :chat, "
+        "       CASE WHEN delivered THEN 'published' ELSE 'uncertain' END, "
         "       message_id, "
-        "       CASE WHEN message_id IS NULL THEN NULL ELSE state END, "
+        "       CASE WHEN delivered THEN state END, "
         "       1, claimed_at, updated_at, "
-        "       CASE WHEN message_id IS NULL THEN NULL ELSE claimed_at END "
-        "FROM task_channel_posts WHERE task_id = ?",
-        ((get_official_channel() or "").strip() or UNKNOWN_CHAT, task_id),
+        "       CASE WHEN delivered THEN claimed_at END "
+        "FROM (SELECT *, message_id IS NOT NULL AND :known AS delivered "
+        "      FROM task_channel_posts WHERE task_id = :task_id)",
+        {
+            "chat": legacy_channel or UNKNOWN_CHAT,
+            "known": bool(legacy_channel),
+            "task_id": task_id,
+        },
     )
     return 1
 

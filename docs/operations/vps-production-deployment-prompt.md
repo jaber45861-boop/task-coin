@@ -43,6 +43,7 @@
 4. **`TELEGRAM_BOT_TOKEN`** (من BotFather) — سيُكتب في ملف بيئة على السيرفر فقط.
 5. **`TELEGRAM_BOT_USERNAME`** (اسم مستخدم البوت بدون `@`) — مطلوب لروابط الدعوة الشخصية؛ عند غيابه يعود `GET /api/referral` بـ503 وتبقى جهات الاتصال في الواجهة احتياطية. لا يوجد افتراضي في التطبيق.
 6. **`TASKCOIN_OFFICIAL_CHANNEL`** — وجهة النشر التلقائي للمهام بعد الاعتماد النهائي (معرف قناة بصيغة `@username` أو `-100...`). الافتراضي المؤكد: `@Market_Task_bot`؛ تُضبط فارغة (`TASKCOIN_OFFICIAL_CHANNEL=`) لتعطيل النشر تمامًا.
+   - **`TASKCOIN_LEGACY_CHANNEL`** — للترقية من نسخة سبقت إصدارات الاعتماد فقط: القناة التي نُشرت فيها المهام القديمة، إذا كانت مؤكدة وواحدة لكل المنشورات. تظهر في سجلات النسخة القديمة في السطر `Published task … to …`. اضبطها **قبل أول تشغيل** للنسخة الجديدة. بدونها تُسجَّل المنشورات القديمة «غير مؤكدة»: لا يُعاد إرسالها ولا تُحدَّث رسائلها عند الإيقاف أو الأرشفة.
 7. **Telegram numeric ID** لصاحب المشروع (مالك البوت) — يوضع في `config.ADMINS`.
 8. هل **الإيداع التلقائي BSC** مطلوب الآن؟ إن نعم: `BSC_RPC_URL`, `BSC_USDT_TOKEN_CONTRACT`, `BSC_DEPOSIT_ADDRESS`, `BSC_REQUIRED_CONFIRMATIONS`.
 9. هل **ربط YouTube** مطلوب؟ إن نعم: `YOUTUBE_CLIENT_ID`, `YOUTUBE_CLIENT_SECRET`, `YOUTUBE_REDIRECT_URI` (`https://<DOMAIN>/api/social/youtube/callback`).
@@ -141,6 +142,8 @@ PORT=5000
 # ── اختياري ────────────────────────────────────────────────
 # وجهة نشر المهام بعد الاعتماد (الافتراضي: @Market_Task_bot)
 TASKCOIN_OFFICIAL_CHANNEL=@Market_Task_bot
+# قناة المنشورات القديمة عند الترقية (تُترك فارغة إن لم تكن مؤكدة)
+TASKCOIN_LEGACY_CHANNEL=
 
 # ── مسارات مطلقة (إلزامية عمليًا) ─────────────────────
 TASKCOIN_DB_PATH=/var/lib/taskcoin/task_coin.db

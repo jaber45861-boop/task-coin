@@ -70,6 +70,18 @@ def get_official_channel() -> str:
     return DEFAULT_OFFICIAL_CHANNEL
 
 
+def get_legacy_channel() -> str:
+    """Channel the posts made before approval versions went to ('' =
+    unknown).
+
+    ``task_channel_posts`` never stored a destination, and the official
+    channel may have changed since, so only the operator can confirm it
+    (``TASKCOIN_LEGACY_CHANNEL``).  Read once per old post, when
+    ``task_versions.ensure_baseline`` imports it.
+    """
+    return os.environ.get("TASKCOIN_LEGACY_CHANNEL", "").strip()
+
+
 # ── Admin Configuration ──────────────────────────────────────────────
 # List of Telegram user IDs that have admin privileges.
 # Add more IDs as needed; the bot checks `user_id in ADMINS`.

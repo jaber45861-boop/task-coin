@@ -53,6 +53,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
@@ -119,7 +120,7 @@ PAGE_OF = "الصفحة {page}/{pages}"
 MSG_APPROVED = "✅ تمت الموافقة على الطلب ونشر المهمة"
 MSG_REVISION_APPROVED = "✅ تم اعتماد الإصدار {version} من المهمة ونشره"
 MSG_REVISION_REJECTED = "❌ رُفض التعديل، والنسخة المعتمدة السابقة سارية"
-MSG_REVISION_CHANGED = "⚠️ تغيّر الطلب بعد عرضه، راجع النسخة الحالية"
+MSG_REQUEST_CHANGED = "⚠️ تغيّر الطلب بعد عرضه، راجع النسخة الحالية"
 MSG_APPROVED_ALREADY = "ℹ️ تمت الموافقة على هذا الطلب مسبقاً"
 MSG_REJECTED_TOAST = "❌ تم رفض الطلب"
 MSG_RETURNED_TOAST = "↩️ أُعيد الطلب للمستخدم للتعديل"
@@ -169,6 +170,9 @@ def _bounded_int(raw: str) -> int | None:
     return value if value > 0 else None
 
 
+_REVIEW_TOKEN_RE = re.compile(r"[0-9a-f]{16}")
+
+
 def parse_callback(data: object) -> tuple | None:
     """``treq:<op>[:<arg>]`` → ``(op, a, b)`` or None.
 
@@ -198,12 +202,11 @@ def parse_callback(data: object) -> tuple | None:
             return None
         return (rest[0], request_id, None)
     if len(rest) == 3 and rest[0] == OP_APPROVE:
-        # A revision's approve button names the submission it showed.
+        # The fingerprint of the content the pressed card showed.
         request_id = _bounded_int(rest[1])
-        submission = _bounded_int(rest[2])
-        if request_id is None or submission is None:
+        if request_id is None or not _REVIEW_TOKEN_RE.fullmatch(rest[2]):
             return None
-        return (OP_APPROVE, request_id, submission)
+        return (OP_APPROVE, request_id, rest[2])
     if len(rest) == 3 and rest[0] == OP_FIELD:
         if rest[1] not in EDITABLE_FIELDS:
             return None
@@ -371,11 +374,11 @@ def build_detail_text(request: TaskRequest) -> str:
 def build_detail_keyboard(request: TaskRequest) -> InlineKeyboardMarkup:
     rows = []
     if request.status == STATUS_PENDING:
-        approve_arg = str(request.request_id)
-        if request.is_revision:
-            approve_arg += f":{request.submission_count}"
         rows.append([InlineKeyboardButton(
-            BUTTON_APPROVE, callback_data=_callback(OP_APPROVE, approve_arg)
+            BUTTON_APPROVE,
+            callback_data=_callback(
+                OP_APPROVE, f"{request.request_id}:{request.review_token}"
+            ),
         )])
         rows.append([InlineKeyboardButton(
             BUTTON_EDIT, callback_data=_callback(OP_EDIT, request.request_id)
@@ -539,16 +542,20 @@ async def _render_detail(query, request_id: int) -> None:
 
 
 async def _approve(
-    query, actor: int, request_id: int, submission: int | None = None
+    query, actor: int, request_id: int, token: str | None = None
 ) -> None:
     """Claim CAS → create the task → mark approved, ONE transaction.
 
     A request that already published a task is a REVISION: approving it
     updates that same task instead (no second task, no second charge).
     Either way the approval becomes the task's next version, queued for
-    every destination in the same transaction.  A revision is approved
-    only when *submission* is the one shown on the pressed card, so an
-    old button can never approve content nobody reviewed.
+    every destination in the same transaction.
+
+    *token* is the ``review_token`` of the content the pressed card
+    showed.  It is compared INSIDE the transaction with the claimed
+    row: when another admin or the owner changed the request meanwhile
+    (or the button predates this check), nothing is approved or charged
+    and the current content is shown for review.
 
     The spec comes from the STORED validated payload; the task's
     approver is the approving admin; funding charges the REQUESTING
@@ -606,6 +613,8 @@ async def _approve(
                     loser_answer = MSG_APPROVED_ALREADY
                 else:
                     loser_answer = MSG_STALE
+            elif token != claimed.review_token:
+                raise task_versions.TaskVersionError(MSG_REQUEST_CHANGED)
             else:
                 task_id = claimed.published_task_id
                 if task_id is None:
@@ -618,10 +627,6 @@ async def _approve(
                         funding_advertiser_id=claimed.user_id,
                     )
                 else:
-                    if submission != claimed.submission_count:
-                        raise task_versions.TaskVersionError(
-                            MSG_REVISION_CHANGED
-                        )
                     task_versions.apply_request_revision(
                         conn, task_id, claimed.payload
                     )
@@ -635,7 +640,7 @@ async def _approve(
                     message = MSG_REVISION_APPROVED.format(version=version)
     except task_versions.TaskVersionError as exc:
         logger.info(
-            "Task revision approve refused: request_id=%s — %s",
+            "Task request approve refused: request_id=%s — %s",
             request_id, exc,
         )
         await _safe_answer(query, str(exc))
