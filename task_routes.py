@@ -135,6 +135,7 @@ import task_proof_storage
 import task_request_rate_limit
 import task_request_store
 from account_summary import load_summary
+import task_versions
 from task_catalog import TaskCatalog
 from task_creation import parse_reward_units
 from task_capacity import claimed_capacity, release_task_reservations
@@ -170,6 +171,7 @@ _MSG_SERVER = "حدث خطأ غير متوقع، حاول مرة أخرى"
 _MSG_INVALID_REQUEST = "الطلب غير صالح"
 _MSG_TASK_NOT_FOUND = "المهمة غير موجودة"
 _MSG_TASK_INACTIVE = "المهمة غير متاحة حالياً"
+_MSG_TASK_UNDER_REVIEW = "المهمة قيد المراجعة بعد تعديلها، وستتاح بعد اعتمادها"
 _MSG_NOT_AVAILABLE = "هذه المهمة غير متاحة لك"
 _MSG_ALREADY_STARTED = "بدأت هذه المهمة مسبقاً"
 _MSG_ALREADY_COMPLETED = "لقد أكملت هذه المهمة مسبقاً"
@@ -308,6 +310,8 @@ def _start_error(message: str):
         return _error("task_not_found", _MSG_TASK_NOT_FOUND, 404)
     if "not active" in lowered:
         return _error("task_inactive", _MSG_TASK_INACTIVE, 404)
+    if "under review" in lowered:
+        return _error("task_under_review", _MSG_TASK_UNDER_REVIEW, 409)
     if "already completed" in lowered:
         return _error(
             "task_already_completed", _MSG_ALREADY_COMPLETED, 409
@@ -639,18 +643,36 @@ def list_tasks():
                 continue
             status = row["status"] if row is not None else _STATUS_AVAILABLE
             task_row = db.get_task(summary.id)
+            is_owner = (
+                _get_task_creator_user_id(summary.id, user_id) == user_id
+            )
+            title, description = summary.title, summary.description
+            # Edited and awaiting a new approval: hidden from anyone who
+            # could only start it.  A worker already executing it keeps
+            # the card with the APPROVED text; only the task's manager
+            # sees the unapproved edit.
+            needs_review = bool(task_row and task_row["needs_review_at"])
+            if needs_review and not is_owner:
+                if status != db.USER_TASK_STATUS_STARTED:
+                    continue
+                approved = task_versions.approved_content(summary.id)
+                if approved is not None:
+                    title = approved["title"]
+                    description = approved["description"]
             entry = {
                 "id": summary.id,
-                "title": summary.title,
-                "description": summary.description,
+                "title": title,
+                "description": description,
                 "type": summary.type,
                 "reward": summary.reward,
                 "reward_units": summary.reward_units,
                 "status": status,
                 "paused": bool(task_row["paused"]) if task_row else False,
                 "archived_at": task_row["archived_at"] if task_row else None,
-                "is_owner": _get_task_creator_user_id(summary.id, user_id) == user_id,
+                "is_owner": is_owner,
             }
+            if needs_review:
+                entry["needs_review"] = True
             # MT-TASK-28 execution plan for the page: the advertiser's
             # TOTAL across all users.  approved = executions already
             # ACCEPTED (paid/passed — the permanent consumption);
@@ -667,7 +689,7 @@ def list_tasks():
             ):
                 claimed = claimed_capacity(summary.id)
                 with db.get_connection() as conn:
-                    approved = int(
+                    approved_count = int(
                         conn.execute(
                             "SELECT COUNT(*) AS c FROM task_submissions "
                             "WHERE task_id = ? AND status = ?",
@@ -675,7 +697,7 @@ def list_tasks():
                         ).fetchone()["c"]
                     )
                 entry["max_executions"] = plan
-                entry["approved_executions"] = approved
+                entry["approved_executions"] = approved_count
                 entry["claimed_executions"] = claimed
                 entry["remaining_executions"] = max(0, plan - claimed)
             join_url = _safe_join_url(summary.id, summary.type)
@@ -1502,8 +1524,12 @@ def get_task_request(request_id: int):
 
 @tasks_bp.patch("/api/task-requests/<int:request_id>")
 def resubmit_task_request(request_id: int):
-    """Edit + resubmit the caller's OWN request after the admin
-    returned it for changes (``changes_requested`` → ``pending``).
+    """Edit + resubmit the caller's OWN request (→ ``pending``).
+
+    Allowed after the admin returned it for changes, and on a request
+    whose task is already published: that edit withdraws the task and
+    sends it back to review, and only title/description/target change
+    (any other field in the body keeps its stored value).
 
     The body is the full proposal; every field is re-validated
     server-side.  No status/user id can be client-set — the state
@@ -1526,10 +1552,12 @@ def resubmit_task_request(request_id: int):
         message = str(exc)
         if message == "الطلب غير موجود.":
             return _error("request_not_found", _MSG_TRQ_NOT_FOUND, 404)
-        if message == "لا يمكن تعديل هذا الطلب في وضعه الحالي.":
+        if message == task_request_store.MSG_NOT_EDITABLE:
             return _error(
                 "invalid_status", _MSG_TRQ_INVALID_STATUS, 409
             )
+        if message == task_request_store.MSG_REVISION_BLOCKED:
+            return _error("invalid_status", message, 409)
         return _error("invalid_payload", message, 400)
     except Exception:
         logger.exception(
@@ -1542,6 +1570,10 @@ def resubmit_task_request(request_id: int):
     # went back to ``pending`` (the store enforces the transition), so
     # a fresh review cycle is notified exactly once (dedup by cycle).
     task_request_notifications.notify_pending(updated)
+    if updated.published_task_id is not None:
+        # The published task is withdrawn until the new approval: its
+        # existing posts lose their button (edited, never re-sent).
+        task_channel_post.notify_state_change(updated.published_task_id)
 
     return jsonify(
         {
@@ -1562,6 +1594,9 @@ _MSG_INSUFFICIENT_BALANCE_FOR_RESUME = (
     "رصيدك غير كافٍ لاستئناف المهمة. يرجى شحن المحفظة ثم إعادة المحاولة."
 )
 _MSG_UPDATE_OK = "تم تحديث المهمة بنجاح"
+_MSG_UPDATE_NEEDS_REVIEW = (
+    "تم حفظ التعديل، والمهمة متوقفة حتى تعتمد الإدارة النسخة الجديدة"
+)
 _MSG_PAUSE_OK = "تم إيقاف المهمة مؤقتاً"
 _MSG_RESUME_OK = "تم استئناف المهمة"
 _MSG_ARCHIVE_OK = "تم أرشفة المهمة"
@@ -1723,6 +1758,10 @@ def update_owned_task(task_id: int):
     triggers an automatic refund.
 
     Allowed body fields: title, description, reward.
+
+    A change to the approved content withdraws the task until an admin
+    approves it as the next version (``needs_review`` in the answer);
+    saving the approved content back lifts that again.
     """
     user = _authenticate()
     if user is None:
@@ -1828,6 +1867,7 @@ def update_owned_task(task_id: int):
                         required_reward=float(needed),
                     )
 
+            task_versions.require_editable(conn, task_id)
             ok = db.update_task(
                 task_id,
                 title=new_title.strip() if new_title is not None else None,
@@ -1840,6 +1880,9 @@ def update_owned_task(task_id: int):
             )
             if not ok:
                 return _error("task_not_found", _MSG_TASK_NOT_FOUND, 404)
+            needs_review = task_versions.refresh_review_state(conn, task_id)
+    except task_versions.TaskVersionError as exc:
+        return _error("task_under_review", str(exc), 409)
     except Exception:
         logger.exception(
             "Owner task update failed: user=%s task=%s", user_id, task_id
@@ -1854,7 +1897,10 @@ def update_owned_task(task_id: int):
         {
             "ok": True,
             "task": updated,
-            "message": _MSG_UPDATE_OK,
+            "needs_review": needs_review,
+            "message": (
+                _MSG_UPDATE_NEEDS_REVIEW if needs_review else _MSG_UPDATE_OK
+            ),
         }
     ), 200
 

@@ -64,6 +64,7 @@ import task_funding
 import task_request_admin as admin
 from test_task_channel_post import FakeTransport
 import task_request_store as store
+import task_versions
 import wallet
 
 
@@ -130,6 +131,12 @@ def _ctx() -> mock.MagicMock:
     context = mock.MagicMock()
     context.user_data = {}
     return context
+
+
+def _approve_data(request) -> str:
+    """The approve button of the request's CURRENT review card."""
+    token = store.get_request(request.request_id).review_token
+    return f"treq:approve:{request.request_id}:{token}"
 
 
 def _press(data, actor=ADMIN_A, chat_type="private", context=None):
@@ -216,7 +223,9 @@ class TestParseCallback:
         ("treq:page:2", ("page", 2, None)),
         ("treq:view:7", ("view", 7, None)),
         ("treq:edit:7", ("edit", 7, None)),
-        ("treq:approve:7", ("approve", 7, None)),
+        ("treq:approve:7", ("approve", 7, None)),  # pre-token button
+        ("treq:approve:7:0123456789abcdef",
+         ("approve", 7, "0123456789abcdef")),
         ("treq:return:7", ("return", 7, None)),
         ("treq:reject:7", ("reject", 7, None)),
         ("treq:field:title:7", ("field", 7, "title")),
@@ -241,6 +250,10 @@ class TestParseCallback:
         "treq:page:0",
         "treq:page:1.5",
         "treq:field:password:7",       # unknown field
+        "treq:approve:7:2",            # not a fingerprint
+        "treq:approve:7:0123456789ABCDEF",
+        "treq:approve:0:0123456789abcdef",
+        "treq:approve:7:0123456789abcdef:1",
         "treq:field:title:0",
         "treq:view:9999999999999",     # > 9 digits
         "x:list",
@@ -295,7 +308,7 @@ class TestCommand:
 class TestCallbackAuth:
     def test_non_admin_press_denied_without_mutation(self, env):
         request = _create()
-        query, _ = _press(f"treq:approve:{request.request_id}", actor=STRANGER)
+        query, _ = _press(_approve_data(request), actor=STRANGER)
         assert _answered(query) == admin.MSG_ADMIN_ONLY
         assert query.edit_message_text.await_count == 0
         assert store.get_request(request.request_id).status == \
@@ -345,7 +358,7 @@ class TestDetailAndNavigation:
         data = _buttons(_markup(query))
         rid = request.request_id
         assert data == [
-            f"treq:approve:{rid}",
+            _approve_data(request),
             f"treq:edit:{rid}",
             f"treq:return:{rid}",
             f"treq:reject:{rid}",
@@ -557,7 +570,7 @@ class TestApprove:
         request = _create()
         wallet.credit_units(OWNER, SEED)
 
-        query, _ = _press(f"treq:approve:{request.request_id}")
+        query, _ = _press(_approve_data(request))
         assert _answered(query) == admin.MSG_APPROVED
         text = _edited(query)
         assert admin.MSG_APPROVED in text
@@ -587,9 +600,9 @@ class TestApprove:
     def test_replayed_approve_is_idempotent(self, env):
         request = _create()
         wallet.credit_units(OWNER, SEED)
-        _press(f"treq:approve:{request.request_id}")
+        _press(_approve_data(request))
 
-        query, _ = _press(f"treq:approve:{request.request_id}")
+        query, _ = _press(_approve_data(request))
         assert _answered(query) == admin.MSG_APPROVED_ALREADY
         assert admin.MSG_APPROVED_ALREADY in _edited(query)
 
@@ -604,7 +617,7 @@ class TestApprove:
         wallet.credit_units(OWNER, SEED)
         store.admin_reject_request(request.request_id, ADMIN_A, "لا يصلح")
 
-        query, _ = _press(f"treq:approve:{request.request_id}")
+        query, _ = _press(_approve_data(request))
         assert _answered(query) == admin.MSG_STALE
         assert _row_count("SELECT COUNT(*) AS n FROM tasks") == 0
         assert _wallet_units() == SEED
@@ -612,7 +625,7 @@ class TestApprove:
     def test_approve_without_funds_keeps_request_pending(self, env):
         request = _create()   # owner registered but wallet never funded
 
-        query, _ = _press(f"treq:approve:{request.request_id}")
+        query, _ = _press(_approve_data(request))
         answer = _answered(query)
         assert answer in (
             "رصيد المعلن غير كافٍ لتكلفة هذه المهمة "
@@ -635,7 +648,7 @@ class TestApprove:
         wallet.credit_units(OWNER, SEED)
         store.admin_return_request(request.request_id, ADMIN_A, "عدّل")
 
-        query, _ = _press(f"treq:approve:{request.request_id}")
+        query, _ = _press(_approve_data(request))
         assert _answered(query) == admin.MSG_STALE
         assert _row_count("SELECT COUNT(*) AS n FROM tasks") == 0
 
@@ -776,7 +789,7 @@ class TestPriceReviewCycle:
 
         # 3. approval publishes at the NEW price and reserves
         #    5 × 10 + 30 % = 65 USDT out of the 100 USDT balance
-        query, _ = _press(f"treq:approve:{request.request_id}")
+        query, _ = _press(_approve_data(request))
         assert _answered(query) == admin.MSG_APPROVED
         stored = store.get_request(request.request_id)
         assert stored.status == store.STATUS_APPROVED
@@ -802,7 +815,7 @@ class TestPriceReviewCycle:
         assert _wallet_units() == SEED - 65 * wallet.USDT_SCALE
 
         # a replayed approve charges nothing more
-        query, _ = _press(f"treq:approve:{request.request_id}")
+        query, _ = _press(_approve_data(request))
         assert _answered(query) == admin.MSG_APPROVED_ALREADY
         assert _wallet_units() == SEED - 65 * wallet.USDT_SCALE
         assert _row_count("SELECT COUNT(*) AS n FROM tasks") == 1
@@ -838,7 +851,7 @@ class TestChannelPublishOnApproval:
         request = _create(max_executions=10)
         transport = self._wire_channel(monkeypatch)
 
-        query, _ = _press(f"treq:approve:{request.request_id}")
+        query, _ = _press(_approve_data(request))
         assert _answered(query) == admin.MSG_APPROVED
         assert len(transport.sent) == 1
         post = transport.sent[0]
@@ -847,7 +860,7 @@ class TestChannelPublishOnApproval:
         assert "startapp?startapp=task" in button.url
 
         # replayed approval → still exactly one post
-        query, _ = _press(f"treq:approve:{request.request_id}")
+        query, _ = _press(_approve_data(request))
         assert _answered(query) == admin.MSG_APPROVED_ALREADY
         assert len(transport.sent) == 1
 
@@ -873,7 +886,7 @@ class TestChannelPublishOnApproval:
         transport = self._wire_channel(monkeypatch)
         transport.fail_sends = 1
 
-        query, _ = _press(f"treq:approve:{request.request_id}")
+        query, _ = _press(_approve_data(request))
         assert _answered(query) == admin.MSG_APPROVED
         stored = store.get_request(request.request_id)
         # the approval transaction is untouched by the Telegram failure
@@ -881,8 +894,8 @@ class TestChannelPublishOnApproval:
         assert stored.published_task_id is not None
         assert transport.sent == []
         # ambiguous delivery → the claim is HELD (never double-posted)
-        row = task_channel_post.get_post(stored.published_task_id)
-        assert row is not None
+        [version] = task_versions.history(stored.published_task_id)
+        [row] = version["publications"]
         assert row["message_id"] is None
         assert row["state"] == "uncertain"
 
@@ -917,7 +930,7 @@ class TestChannelPublishOnApproval:
             )
 
         transport.send = spy
-        query, _ = _press(f"treq:approve:{request.request_id}")
+        query, _ = _press(_approve_data(request))
         assert _answered(query) == admin.MSG_APPROVED
 
         # at send time everything was already committed:
@@ -945,7 +958,7 @@ class TestChannelPublishOnApproval:
         transport = self._wire_channel(monkeypatch)
         request = _create(max_executions=10)  # owner has no balance
 
-        query, _ = _press(f"treq:approve:{request.request_id}")
+        query, _ = _press(_approve_data(request))
         assert "رصيد" in _answered(query)
 
         stored = store.get_request(request.request_id)
@@ -954,7 +967,7 @@ class TestChannelPublishOnApproval:
         assert transport.sent == []
         with db.get_connection() as conn:
             claims = conn.execute(
-                "SELECT COUNT(*) AS n FROM task_channel_posts"
+                "SELECT COUNT(*) AS n FROM task_publications"
             ).fetchone()["n"]
             tasks = conn.execute(
                 "SELECT COUNT(*) AS n FROM tasks"
@@ -980,7 +993,7 @@ class TestChannelPublishOnApproval:
         request = _create(max_executions=2)
         transport = self._wire_channel(monkeypatch)
 
-        query, _ = _press(f"treq:approve:{request.request_id}")
+        query, _ = _press(_approve_data(request))
         assert _answered(query) == admin.MSG_APPROVED
         stored = store.get_request(request.request_id)
         tid = stored.published_task_id

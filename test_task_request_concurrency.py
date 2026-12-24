@@ -119,6 +119,12 @@ def _make_update(query, actor=ADMIN_A, chat_type="private"):
     return update
 
 
+def _approve_data(request) -> str:
+    """The approve button of the request's CURRENT review card."""
+    token = store.get_request(request.request_id).review_token
+    return f"treq:approve:{request.request_id}:{token}"
+
+
 def _row_count(sql: str, params: tuple = ()) -> int:
     with db.get_connection() as conn:
         return int(conn.execute(sql, params).fetchone()["n"])
@@ -161,7 +167,7 @@ class TestTransactionNeverSpansAnAwait:
         def press() -> None:
             try:
                 query = _make_query(
-                    f"treq:approve:{request.request_id}",
+                    _approve_data(request),
                     answer_delay=0.6,   # a deliberately slow round-trip
                 )
                 update = _make_update(query)
@@ -238,7 +244,7 @@ class TestThreadedRaces:
         def press() -> None:
             try:
                 query = _make_query(
-                    f"treq:approve:{request.request_id}"
+                    _approve_data(request)
                 )
                 asyncio.run(
                     admin.task_request_callback(
@@ -352,10 +358,12 @@ class TestThreadedRaces:
 
     def test_concurrent_admin_edit_vs_approve(self, env):
         """A field edit racing an approve: either the edit lands and
-        the task is published with it, or the approve wins first and
-        the edit is refused — never a half-applied state."""
+        the approve is refused (its card showed the old content), or
+        the approve wins and the edit is refused — never a half-applied
+        state, never a charge for content the approver did not see."""
         request = _create()
         wallet.credit_units(OWNER, SEED)
+        shown = _approve_data(request)  # the card opened before the race
         barrier = threading.Barrier(2)
         outcomes: dict[str, str] = {}
         lock = threading.Lock()
@@ -376,7 +384,7 @@ class TestThreadedRaces:
             try:
                 barrier.wait(timeout=5)
                 query = _make_query(
-                    f"treq:approve:{request.request_id}"
+                    shown
                 )
                 asyncio.run(
                     admin.task_request_callback(
@@ -402,17 +410,18 @@ class TestThreadedRaces:
         assert outcomes.get("approve") == "done", outcomes
         assert outcomes.get("edit") in ("won", "lost"), outcomes
         stored = store.get_request(request.request_id)
-        assert stored.status == store.STATUS_APPROVED
-        task = db.get_task(stored.published_task_id)
-        # The published task's reward matches the STORED payload at
-        # approval time — never a mix of the two racing values.
         if outcomes["edit"] == "won":
+            assert stored.status == store.STATUS_PENDING
             assert stored.payload["reward_units"] == 125_000_000
-            assert task["reward_units"] == 125_000_000
+            assert _row_count("SELECT COUNT(*) AS n FROM tasks") == 0
+            assert _wallet_units() == SEED
         else:
+            assert stored.status == store.STATUS_APPROVED
             assert stored.payload["reward_units"] == REWARD_UNITS
+            task = db.get_task(stored.published_task_id)
             assert task["reward_units"] == REWARD_UNITS
-        assert _row_count("SELECT COUNT(*) AS n FROM tasks") == 1
+            assert _row_count("SELECT COUNT(*) AS n FROM tasks") == 1
+            assert _wallet_units() == SEED - CHARGE
 
 
 # ════════════════════════════════════════════════════════════════════

@@ -2320,6 +2320,11 @@ a.review-proof {
     cursor: default;
 }
 
+.taskreq-input:disabled,
+.taskreq-select:disabled {
+    opacity: 0.55;
+}
+
 .taskreq-secondary {
     width: 100%;
     margin-top: 8px;

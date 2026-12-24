@@ -131,6 +131,10 @@ class TaskStartGate:
                 raise StartGateError(f"Task {task_id} is paused and cannot be started")
             if task.get("archived_at") is not None:
                 raise StartGateError(f"Task {task_id} is archived and cannot be started")
+            # Edited after its approval: there is no approved version
+            # to execute until an admin approves the edit.
+            if task.get("needs_review_at") is not None:
+                raise StartGateError(f"Task {task_id} is under review and cannot be started")
 
             # 5. MT-TASK-28 — capacity gate.  The slot count and the
             #    state change happen inside THIS transaction (BEGIN

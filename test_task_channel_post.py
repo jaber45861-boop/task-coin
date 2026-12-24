@@ -7,15 +7,18 @@ Covers the publishing half of the requirement list:
 1.  No destination configured → EVERY entrypoint is a silent no-op
     (the module never invents a channel id).
 2.  Publish happens only for an APPROVED, active task and at most
-    ONCE: the ``task_channel_posts`` PK claim is taken before the
-    send, so replays/retries/restarts cannot double-post.
-3.  A failed send releases the claim → a retry may post again.
+    ONCE per version: the ``task_publications`` claim is taken before
+    the send, so replays/retries/restarts cannot double-post.
+3.  A rejected send stays retryable → a retry may post again.
 4.  The post carries the startapp button that opens the Mini App
     directly on the task.
 5.  Pause/resume/archive DELETE-sync EDIT the SAME message (never a
     second post): paused → notice, no button; closed → closure.
 6.  Approval flows wire it in (request approve + wizard confirm),
     proven in their own suites with a fake transport.
+
+Versions, re-approval and the registered groups are covered in
+``test_task_versions.py``.
 """
 
 from __future__ import annotations
@@ -131,12 +134,20 @@ def _auth(user_id: int) -> dict:
     return {INIT_DATA_HEADER: _make_init_data(user_id=user_id)}
 
 
-def _publish(tid: int, transport: FakeTransport):
-    return asyncio.run(tcp.publish_task(tid))
+def _publish(tid: int, transport: FakeTransport) -> int | None:
+    """Publish; the message id when something was delivered now."""
+    if not asyncio.run(tcp.publish_task(tid)):
+        return None
+    return _post_row(tid)["message_id"]
 
 
 def _post_row(tid: int):
-    return tcp.get_post(tid)
+    """The channel's publication row (one version in this suite)."""
+    with db.get_connection() as conn:
+        row = conn.execute(
+            "SELECT * FROM task_publications WHERE task_id = ?", (tid,)
+        ).fetchone()
+    return dict(row) if row is not None else None
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -193,7 +204,7 @@ class TestUnconfiguredIsSilent:
         self, env, monkeypatch
     ):
         tid = _create()
-        assert asyncio.run(tcp.publish_task(tid)) is not None  # posted
+        assert _publish(tid, env) is not None  # posted
         monkeypatch.setenv("TASKCOIN_OFFICIAL_CHANNEL", "")
         assert tcp.notify_state_change(tid) is False
         assert env.edited == []
@@ -222,25 +233,27 @@ class TestPublishExactlyOnce:
         )
         row = _post_row(tid)
         assert row["message_id"] is not None
-        assert row["state"] == "active"
+        assert row["state"] == "published"
 
         # replay / retry / restart path → claim already held
         assert _publish(tid, env) is None
         assert _publish(tid, env) is None
         assert len(env.sent) == 1
 
-    def test_definitive_rejection_releases_the_claim_for_a_retry(
+    def test_definitive_rejection_stays_retryable(
         self, env
     ):
-        """Telegram REJECTED the send (nothing delivered) → the claim
-        is released and a later retry may post exactly once."""
+        """Telegram REJECTED the send (nothing delivered) → logged as
+        failed, and a later retry may post exactly once."""
         from telegram.error import BadRequest
 
         tid = _create()
         env.raise_on_send = BadRequest("chat not found")
         assert _publish(tid, env) is None
         assert env.sent == []
-        assert _post_row(tid) is None  # released — retry allowed
+        row = _post_row(tid)
+        assert row["state"] == "failed"  # retry allowed
+        assert "chat not found" in row["last_error"]
         assert _publish(tid, env) is not None
         assert len(env.sent) == 1
 
@@ -270,12 +283,12 @@ class TestPublishExactlyOnce:
         message_id could not be saved.  The claim must stay held so
         the next attempt cannot send a second copy."""
         tid = _create()
-        original_record = tcp.record
+        original_record = tcp._record_sent
 
-        def broken_record(task_id, message_id):
+        def broken_record(*args):
             raise RuntimeError("crash before message_id save")
 
-        monkeypatch.setattr(tcp, "record", broken_record)
+        monkeypatch.setattr(tcp, "_record_sent", broken_record)
         assert _publish(tid, env) is None  # sent, unrecorded
         assert len(env.sent) == 1          # the message DID go out
         row = _post_row(tid)
@@ -283,7 +296,7 @@ class TestPublishExactlyOnce:
 
         # "recovery" with the DB working again: the held claim blocks
         # a second send — exactly one message exists, ever.
-        monkeypatch.setattr(tcp, "record", original_record)
+        monkeypatch.setattr(tcp, "_record_sent", original_record)
         assert _publish(tid, env) is None
         assert len(env.sent) == 1
 
@@ -447,7 +460,8 @@ class TestOwnerRouteSyncIntegration:
         assert len(env.edited) == 2
         assert env.edited[-1]["markup"] is not None
 
-        # ── PATCH owner (edit) → refreshed card, same message ─────
+        # ── PATCH owner (edit) → under review: the same message
+        #    loses its button and never shows the unapproved text ──
         r = c.patch(
             f"/api/tasks/{tid}/owner",
             headers=_auth(ADVERTISER),
@@ -455,8 +469,10 @@ class TestOwnerRouteSyncIntegration:
         )
         assert r.status_code == 200, r.get_data(as_text=True)
         assert len(env.edited) == 3
-        assert "عنوان محدث" in env.edited[-1]["text"]
-        assert env.edited[-1]["markup"] is not None
+        assert r.get_json()["needs_review"] is True
+        assert "عنوان محدث" not in env.edited[-1]["text"]
+        assert "قيد المراجعة" in env.edited[-1]["text"]
+        assert env.edited[-1]["markup"] is None
 
         # ── archive → closure notice; second archive → 409 ────────
         r = c.post(

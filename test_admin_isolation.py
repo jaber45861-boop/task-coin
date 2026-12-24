@@ -163,6 +163,8 @@ def _make_application_mock() -> MagicMock:
     application.post_stop = None
     application.post_shutdown = None
     application.running = True
+    # Startup work is scheduled, never run, by this mock.
+    application.create_task = MagicMock(side_effect=lambda coro: coro.close())
     application.updater = MagicMock()
     application.updater.start_polling = AsyncMock()
     application.updater.stop = AsyncMock()
