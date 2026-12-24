@@ -24,7 +24,8 @@ Failure taxonomy (duplicate protection first):
 
 * build failed, or Telegram REJECTED the send (``BadRequest`` /
   ``Forbidden`` / ``RetryAfter`` / …) → nothing was delivered →
-  ``failed``: a later retry may post;
+  ``failed``: a later retry may post.  A chat where the bot may not
+  write, or is not a member, is recorded with that reason;
 * AMBIGUOUS failure (timeout / connection reset / unknown error, and
   any crash between send and record) → ``uncertain``: never retried, at
   the cost of the post possibly being missing from that chat.
@@ -373,6 +374,40 @@ def _definitely_not_sent(exc: BaseException) -> bool:
     return bool(names & definitive)
 
 
+# Shown under the chat's name in the log card, which cuts the whole
+# line at 120 characters — keep these short.
+REASON_NO_RIGHTS = "البوت لا يملك صلاحية إرسال الرسائل هنا"
+REASON_NOT_MEMBER = "البوت ليس عضوًا هنا أو لا يمكنه الوصول"
+
+# Telegram's wording for a chat the bot cannot post to (lower case).
+_REJECTION_REASONS = (
+    (REASON_NO_RIGHTS, (
+        "not enough rights",
+        "no rights to send",
+        "need administrator rights",
+        "chat_admin_required",
+        "chat_write_forbidden",
+        "chat_send_",  # CHAT_SEND_PLAIN_FORBIDDEN and the like
+        "chat_restricted",
+    )),
+    (REASON_NOT_MEMBER, (
+        "bot was kicked",
+        "bot is not a member",
+        "chat not found",
+    )),
+)
+
+
+def _rejection_text(exc: BaseException) -> str:
+    """What the publication log says about a rejected send: the reason
+    an admin can act on, when it is known, plus Telegram's own text."""
+    error = f"{type(exc).__name__}: {exc}"
+    for reason, markers in _REJECTION_REASONS:
+        if any(marker in error.lower() for marker in markers):
+            return f"{reason} ({error})"
+    return error
+
+
 # ── sending ─────────────────────────────────────────────────────────
 
 
@@ -398,7 +433,9 @@ async def _deliver(
         error = f"{type(exc).__name__}: {exc}"
         new_chat_id = getattr(exc, "new_chat_id", None)
         if _definitely_not_sent(exc):
-            _record_failure(task_id, version, chat_id, "failed", error)
+            _record_failure(
+                task_id, version, chat_id, "failed", _rejection_text(exc)
+            )
             logger.warning(
                 "Publish rejected: task=%d v%d chat=%s (%s) — may retry",
                 task_id, version, chat_id, error,
