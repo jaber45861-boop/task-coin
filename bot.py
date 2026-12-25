@@ -26,6 +26,7 @@ from telegram.ext import (
     filters,
 )
 from config import ADMINS, CHANNELS, Channel, is_admin, get_required_channels, get_mini_app_url
+from polling_watchdog import PollingWatchdog, install_log_redaction
 from subscription import (
     check_subscription_access,
     is_locked,
@@ -1662,8 +1663,14 @@ def _run_telegram_bot(application: Application, stop_event: threading.Event) -> 
     Mirrors ``Application.run_polling``'s internal lifecycle on a dedicated
     event loop:
 
-    ``initialize → post_init → updater.start_polling → start`` … wait for
+    ``initialize → post_init → supervised polling → …`` … wait for
     *stop_event* … ``updater.stop → stop → post_stop → shutdown → post_shutdown``
+
+    Polling itself runs under :class:`polling_watchdog.PollingWatchdog`:
+    if ``start_polling`` fails or the polling task ends unexpectedly it is
+    restarted with capped exponential backoff — never while *stop_event*
+    is set, never after Telegram rejects the token.  The same ``Updater``
+    instance is reused throughout, so the update offset survives restarts.
 
     Polling errors are forwarded to the application's registered error
     handlers via the same ``error_callback`` wrapper ``run_polling`` installs.
@@ -1784,21 +1791,35 @@ def _run_telegram_bot(application: Application, stop_event: threading.Event) -> 
             await application.initialize()
             if application.post_init:
                 await application.post_init(application)
-            await application.updater.start_polling(
-                error_callback=_error_callback,
-                # MT-ADMIN-02: chat_member updates are excluded unless
-                # requested explicitly — the ChatMemberHandler would
-                # otherwise never receive them.
-                allowed_updates=Update.ALL_TYPES,
+
+            async def _on_first_started() -> None:
+                await application.start()
+                logger.info("Telegram bot polling started (background thread)")
+                # Finish approved task posts a restart interrupted.  Only
+                # each task's LATEST version, and only chats that did not
+                # get it — earlier versions are never sent again.
+                application.create_task(
+                    task_channel_post.resume_publications()
+                )
+
+            # Polling runs under a watchdog: an unexpected end of the
+            # polling task (or a failed start) is restarted with capped
+            # exponential backoff — only then, never on a timer, never
+            # during shutdown, and never after the token is rejected.
+            # The SAME Updater instance is reused on every restart, so
+            # the confirmed-update offset is preserved.
+            watchdog = PollingWatchdog(
+                application.updater,
+                stop_event,
+                start_kwargs={
+                    "error_callback": _error_callback,
+                    # MT-ADMIN-02: chat_member updates are excluded unless
+                    # requested explicitly — the ChatMemberHandler would
+                    # otherwise never receive them.
+                    "allowed_updates": Update.ALL_TYPES,
+                },
             )
-            await application.start()
-            logger.info("Telegram bot polling started (background thread)")
-            # Finish approved task posts a restart interrupted.  Only
-            # each task's LATEST version, and only chats that did not
-            # get it — earlier versions are never sent again.
-            application.create_task(task_channel_post.resume_publications())
-            while not stop_event.is_set():
-                await asyncio.sleep(0.5)
+            await watchdog.run(on_first_started=_on_first_started)
         finally:
             logger.info("Telegram bot stopping...")
             await _stop_telegram_application(application)
@@ -1937,6 +1958,12 @@ def main() -> None:
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
     if not token:
         raise RuntimeError("TELEGRAM_BOT_TOKEN environment variable is not set")
+
+    # Belt-and-suspenders for the "no secrets in logs" rule: the
+    # watchdog only logs exception types, and this filter redacts the
+    # token from any record (PTB, httpx, tracebacks) that still carries
+    # it in a message or traceback.
+    install_log_redaction(token)
 
     # Initialize SQLite database and load persisted channels
     db.init_db()
