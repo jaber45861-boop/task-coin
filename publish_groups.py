@@ -153,14 +153,32 @@ async def add_group_command(
     """/addgroup — register a group for task publishing (admins only)."""
     message = update.message
     user = update.effective_user
+    # MT-DIAG-01: safe diagnostics — metadata only, no message text/tokens.
+    logger.info(
+        "DIAG add_group_command chat_type=%s chat_id=%s user_id=%s",
+        getattr(update.effective_chat, "type", None),
+        getattr(update.effective_chat, "id", None),
+        user.id if user is not None else None,
+    )
     if message is None or user is None:
+        logger.warning("DIAG add_group_command: missing message/user")
         return
     if update.effective_chat.type in GROUP_TYPES:
         if not is_admin(user.id):
+            logger.warning(
+                "DIAG add_group_command: user %s is not a bot admin in group %s; silent",
+                user.id,
+                update.effective_chat.id,
+            )
             return  # never answer strangers inside a group
+        logger.info("DIAG add_group_command: admin confirmed for user %s in group %s", user.id, update.effective_chat.id)
         chat = update.effective_chat
     else:
         if not await _admin_private(update):
+            logger.warning(
+                "DIAG add_group_command: private admin gate refused user %s",
+                user.id if user is not None else None,
+            )
             return
         ref = " ".join(context.args or [])
         if not _REF_RE.fullmatch(ref):
@@ -180,8 +198,10 @@ async def add_group_command(
             await message.reply_text(MSG_NOT_GROUP)
             return
     if _is_official(chat):
+        logger.info("DIAG add_group_command: official destination, not registering")
         await message.reply_text(MSG_OFFICIAL)
         return
+    logger.info("DIAG add_group_command: proceeding to register group %s", chat.id)
     title = chat.title or str(chat.id)
     created = add_group(
         chat.id, title, getattr(chat, "username", None), chat.type, user.id

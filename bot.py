@@ -1976,6 +1976,53 @@ def main() -> None:
     # Clear legacy command menus registered by earlier bot versions.
     app.post_init = clear_command_menus
 
+    # ── MT-DIAG-01: safe update + error diagnostics (PR for /addgroup) ──
+    # Logs ONLY non-sensitive metadata: chat type/id, user id, whether the
+    # update is a command and its command name.  Never message text, never
+    # tokens, never chat titles.  Registered in group -1; block=True (the
+    # default) so the diagnostic line is emitted synchronously before the
+    # group-0 handler runs, while still not consuming the update: group -1 is
+    # its own group with a single handler, and group 0 (and above) is still
+    # processed next.  An application-level error handler is registered
+    # because without one PTB logs "No error handlers are registered" and
+    # silently drops the exception context (see the Bad Gateway / Flood
+    # control traceback).
+    async def _safe_update_diagnostic(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+        try:
+            chat = getattr(update, "effective_chat", None)
+            user = getattr(update, "effective_user", None)
+            msg = getattr(update, "message", None) or getattr(
+                update, "edited_message", None
+            )
+            cmd = None
+            if msg is not None and getattr(msg, "text", None):
+                first = msg.text.split(maxsplit=1)[0]
+                if first.startswith("/"):
+                    cmd = first.split("@")[0]
+            logger.info(
+                "DIAG update=%s chat_type=%s chat_id=%s user_id=%s command=%s",
+                type(update).__name__,
+                getattr(chat, "type", None),
+                getattr(chat, "id", None),
+                getattr(user, "id", None) if user is not None else None,
+                cmd,
+            )
+        except Exception:  # never let diagnostics break the bot
+            logger.warning("DIAG update logging failed (sanitized)")
+
+    async def _safe_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+        # Log error type only; never message text / tokens / chat titles.
+        logger.error(
+            "DIAG unhandled error: %s", type(context.error).__name__,
+            exc_info=context.error,
+        )
+
+    app.add_handler(
+        MessageHandler(filters.ALL, _safe_update_diagnostic), group=-1
+    )
+
+    app.add_error_handler(_safe_error_handler)
+
     conv_handler = ConversationHandler(
         entry_points=[
             # MT-ADMIN-02: onboarding starts in private chats only.
