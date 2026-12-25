@@ -43,6 +43,7 @@ import task_versions
 import wallet
 from task_start import StartGateError, TaskStartGate
 from test_miniapp_auth import _TEST_BOT_TOKEN, _make_init_data
+from test_payment_methods import _run
 from test_single_entry import _make_application_mock
 
 ADMIN = 5101
@@ -875,6 +876,114 @@ def _group(chat_id=-1003333333333, username=None, type_="supergroup"):
 def _registered() -> list[int]:
     with db.get_connection() as conn:
         return [g["chat_id"] for g in publish_groups.list_groups(conn)]
+
+
+class _StubBot:
+    """Minimal bot so a real Application.process_update can dispatch."""
+
+    def __init__(self) -> None:
+        self.id = 999
+        self.sent: list[str] = []
+
+    async def send_message(self, chat_id, text, **kwargs):
+        self.sent.append(text)
+        return 1
+
+    async def __call__(self, *args, **kwargs):  # noqa: D401 - no-op
+        return None
+
+
+def _real_app_with_diag():
+    """Build a real Application: a group -1 non-blocking diagnostic plus
+    the real /addgroup handler in group 0.  Returns (app, sent)."""
+    from datetime import datetime, timezone
+
+    from telegram import Update
+    from telegram.ext import Application, MessageHandler, filters
+
+    bot = _StubBot()
+    app = Application.builder().bot(bot).build()
+    seen: list[tuple] = []
+
+    async def diag(update, context):
+        seen.append(
+            (
+                "diag",
+                getattr(update.effective_chat, "type", None),
+                getattr(update.effective_user, "id", None),
+            )
+        )
+
+    async def addgroup(update, context):
+        await publish_groups.add_group_command(update, context)
+
+    app.add_handler(MessageHandler(filters.ALL, diag), group=-1)
+    app.add_handler(
+        MessageHandler(filters.Command("addgroup"), addgroup), group=0
+    )
+    app._initialized = True  # skip initialize() (needs network)
+    # Bind the stub bot to the update so message shortcuts (reply_text) work.
+    app.bot = bot
+    return app, seen, bot
+
+
+def _addgroup_update(update_id: int, chat_id: int, user_id: int, text: str, bot=None):
+    from datetime import datetime, timezone
+
+    from telegram import Chat, Message, MessageEntity, Update, User
+
+    user = User(id=user_id, first_name="admin", is_bot=False)
+    chat = Chat(id=chat_id, type="supergroup")
+    command = text.split()[0]
+    msg = Message(
+        message_id=update_id,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text=text,
+        entities=[
+            MessageEntity(type="bot_command", offset=0, length=len(command))
+        ],
+    )
+    if bot is not None:
+        msg.set_bot(bot)
+    return Update(update_id=update_id, message=msg)
+
+
+class TestDiagnosticHandler:
+    def test_group_minus_one_diag_does_not_consume_addgroup(self, tg):
+        """Regression: the safe catch-all diagnostic (group=-1,
+        block=False) must observe /addgroup but not shadow it, so the
+        command still reaches add_group_command and registers."""
+        app, seen, bot = _real_app_with_diag()
+        _run(app.process_update(
+            _addgroup_update(1, -1001111111111, ADMIN, "/addgroup@task_coinbot", bot)
+        ))
+        # Diagnostic observed it, AND the real handler also ran (the
+        # group was registered) -> the catch-all did not consume it.
+        assert ("diag", "supergroup", ADMIN) in seen
+        assert -1001111111111 in _registered()
+
+    def test_diag_logs_admin_and_group_without_message_text(self, tg):
+        """The diagnostic logs chat type/id, user id and command only —
+        never message text or tokens."""
+        app, seen, bot = _real_app_with_diag()
+        _run(app.process_update(
+            _addgroup_update(2, -1002222222222, ADMIN, "/addgroup@task_coinbot", bot)
+        ))
+        diag = [s for s in seen if s[0] == "diag"]
+        assert diag and diag[0][1] == "supergroup" and diag[0][2] == ADMIN
+
+    def test_addgroup_by_non_admin_in_group_is_silent(self, tg):
+        """A non-admin sending /addgroup in a group stays silent (no
+        reply) but the diagnostic still observed the update."""
+        app, seen, bot = _real_app_with_diag()
+        _run(app.process_update(
+            _addgroup_update(3, -1003333333333, WORKER, "/addgroup@task_coinbot", bot)
+        ))
+        assert ("diag", "supergroup", WORKER) in seen
+        assert -1003333333333 not in _registered()
+        assert bot.sent == []
 
 
 class TestGroups:
