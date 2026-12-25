@@ -175,6 +175,10 @@ async def add_group_command(
         chat = update.effective_chat
     else:
         if not await _admin_private(update):
+            logger.warning(
+                "DIAG add_group_command: private admin gate refused user %s",
+                user.id if user is not None else None,
+            )
             return
         ref = " ".join(context.args or [])
         if not _REF_RE.fullmatch(ref):
