@@ -1792,8 +1792,20 @@ def _run_telegram_bot(application: Application, stop_event: threading.Event) -> 
             if application.post_init:
                 await application.post_init(application)
 
+            # The watchdog retries this callback if it fails (see
+            # PollingWatchdog.run): Application.start() may run only
+            # once — PTB raises RuntimeError("already running") on a
+            # second call — while a FAILED start leaves the app not
+            # running, so retrying it after a failure is safe.  The
+            # flag is set only after start() succeeds, so a retry
+            # after a later line failed never re-starts the app.
+            app_started = False
+
             async def _on_first_started() -> None:
-                await application.start()
+                nonlocal app_started
+                if not app_started:
+                    await application.start()
+                    app_started = True
                 logger.info("Telegram bot polling started (background thread)")
                 # Finish approved task posts a restart interrupted.  Only
                 # each task's LATEST version, and only chats that did not

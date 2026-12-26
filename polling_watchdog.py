@@ -225,6 +225,43 @@ class PollingWatchdog:
             await asyncio.sleep(min(remaining, _STOP_POLL_INTERVAL))
         return False
 
+    async def _stop_polling_locked(self) -> None:
+        """Stop the current poller; caller must hold ``self._lock``.
+
+        PTB re-raises a dead task's exception from ``stop()`` before
+        clearing its internal stop event — that state is repaired
+        here, or the NEXT polling task would exit after a single
+        fetch (flapping instead of polling).  ``InvalidToken`` is
+        re-raised for the caller to classify as terminal.
+        """
+        if not (
+            self._started_once
+            and getattr(self._updater, "running", False)
+        ):
+            return
+        try:
+            await self._updater.stop()
+        except InvalidToken:
+            raise  # terminal — classified by the caller
+        except Exception as exc:
+            logger.warning(
+                "Stopping stale polling before restart failed (%s)",
+                self._failure_name(exc),
+            )
+            stop_event = getattr(
+                self._updater, "_Updater__polling_task_stop_event", None
+            )
+            if stop_event is not None:
+                try:
+                    stop_event.clear()
+                except Exception:  # pragma: no cover - defensive
+                    pass
+
+    async def _stop_polling_quietly(self) -> None:
+        """Stop polling outside ``_start_once`` (same lock, same repair)."""
+        async with self._lock:
+            await self._stop_polling_locked()
+
     async def _start_once(self, force: bool) -> bool:
         """Stop any stale poller and start exactly one (lock-guarded).
 
@@ -242,28 +279,7 @@ class PollingWatchdog:
                 # Already exactly one live instance — nothing to do.
                 return True
             self._set_state(STARTING)
-            if self._started_once and getattr(self._updater, "running", False):
-                try:
-                    await self._updater.stop()
-                except InvalidToken:
-                    raise  # terminal — classified by run()
-                except Exception as exc:
-                    # PTB re-raises a dead task's exception from stop()
-                    # before clearing its internal stop event.  Repair
-                    # that state, or the NEXT polling task would exit
-                    # after a single fetch (flapping instead of polling).
-                    logger.warning(
-                        "Stopping stale polling before restart failed (%s)",
-                        self._failure_name(exc),
-                    )
-                    stop_event = getattr(
-                        self._updater, "_Updater__polling_task_stop_event", None
-                    )
-                    if stop_event is not None:
-                        try:
-                            stop_event.clear()
-                        except Exception:  # pragma: no cover - defensive
-                            pass
+            await self._stop_polling_locked()
             kwargs = dict(self._start_kwargs)
             kwargs["bootstrap_retries"] = self._bootstrap_retries
             await self._updater.start_polling(**kwargs)
@@ -323,8 +339,17 @@ class PollingWatchdog:
         loop is: monitor → on unexpected death sleep with backoff →
         restart.  An intentional stop returns immediately, without a
         restart.
+
+        ``on_first_started`` is part of the supervised cycle: if it
+        fails (e.g. ``Application.start()`` in bot.py), the
+        just-started poller is stopped, the watchdog sleeps with the
+        same backoff, and the cycle retries — the callback is marked
+        done only once it succeeds and is never called again after
+        later restarts.  A callback failure therefore never kills
+        the bot thread silently.
         """
         first = True
+        callback_pending = on_first_started is not None
         while True:
             try:
                 started = await self._start_once(force=first)
@@ -361,10 +386,44 @@ class PollingWatchdog:
 
             if not started:
                 return  # shutdown requested on a non-forced attempt
-            if first:
-                first = False
-                if on_first_started is not None:
+            first = False
+            if callback_pending:
+                try:
                     await on_first_started()
+                except InvalidToken as exc:
+                    self._mark_failed(exc)
+                    return
+                except Exception as exc:
+                    # The start callback failed (Application.start in
+                    # bot.py).  Never let it kill the thread: stop the
+                    # just-started poller — nothing may confirm updates
+                    # while nothing processes the queue — then sleep
+                    # with backoff and retry the whole cycle.  The
+                    # callback stays pending until it succeeds once.
+                    self._note_failure(exc)
+                    if isinstance(exc, RetryAfter):
+                        delay = max(
+                            self._delay(),
+                            float(exc.retry_after) + RETRY_AFTER_BUFFER,
+                        )
+                    else:
+                        delay = self._delay()
+                    logger.warning(
+                        "Polling start callback failed (%s) — restarting "
+                        "in %.1fs (attempt %d)",
+                        self._last_failure,
+                        delay,
+                        self._attempts,
+                    )
+                    try:
+                        await self._stop_polling_quietly()
+                    except InvalidToken as stop_exc:
+                        self._mark_failed(stop_exc)
+                        return
+                    if not await self._wait_backoff(delay):
+                        return
+                    continue
+                callback_pending = False
             if self._stop.is_set():
                 return
 

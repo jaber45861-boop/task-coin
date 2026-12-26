@@ -61,6 +61,8 @@ class _FakeUpdater:
         self.running = False
         self.start_calls = 0
         self.stop_calls = 0
+        self._alive = 0
+        self.max_alive = 0
         self.kwargs = []
         self._deaths = list(deaths or [])
         self._start_failures = start_failures
@@ -81,11 +83,16 @@ class _FakeUpdater:
         death = self._deaths.pop(0) if self._deaths else None
 
         async def _poll():
-            if death is None:
-                await asyncio.sleep(3600)
-            else:
-                await asyncio.sleep(0.005)
-                raise death
+            self._alive += 1
+            self.max_alive = max(self.max_alive, self._alive)
+            try:
+                if death is None:
+                    await asyncio.sleep(3600)
+                else:
+                    await asyncio.sleep(0.005)
+                    raise death
+            finally:
+                self._alive -= 1
 
         if self._observable_task:
             self._Updater__polling_task = asyncio.create_task(_poll())
@@ -115,6 +122,18 @@ def _wait_until(predicate, timeout=5.0, interval=0.01):
             await asyncio.sleep(interval)
 
     return _wait()
+
+
+def _scripted_callback(failures):
+    """Async callback raising failures[i] on call i+1, then succeeding."""
+    state = {"calls": 0}
+
+    async def _callback():
+        state["calls"] += 1
+        if state["calls"] <= len(failures):
+            raise failures[state["calls"] - 1]
+
+    return _callback, state
 
 
 # ── backoff maths ────────────────────────────────────────────────────
@@ -332,6 +351,131 @@ class TestSupervisorLifecycle(unittest.IsolatedAsyncioTestCase):
 
 
 # ── update offset safety with the REAL PTB Updater ───────────────────
+
+
+    async def test_first_started_failure_restarts_polling_and_retries(self):
+        updater = _FakeUpdater()
+        sup, stop = self._supervisor(updater)
+        callback, state = _scripted_callback(
+            [RuntimeError("simulated Application.start failure")]
+        )
+        run = asyncio.create_task(sup.run(on_first_started=callback))
+        try:
+            await _wait_until(lambda: state["calls"] >= 2
+                              and sup.state == RUNNING)
+            await asyncio.sleep(0.05)  # let the new poll task actually run
+            # The failed callback stopped the just-started poller and
+            # restarted the cycle exactly once; instances never
+            # overlapped (no double polling, no offset risk).
+            self.assertEqual(updater.start_calls, 2)
+            self.assertGreaterEqual(updater.stop_calls, 1)
+            self.assertEqual(updater.max_alive, 1)
+            self.assertEqual(sup.attempts, 1)
+            self.assertEqual(sup.last_failure, "RuntimeError")
+        finally:
+            stop.set()
+            await asyncio.wait_for(run, timeout=5)
+            await updater.stop()
+
+    async def test_first_started_success_not_recalled_after_restart(self):
+        updater = _FakeUpdater(deaths=[RuntimeError("polling died")])
+        sup, stop = self._supervisor(updater)
+        callback, state = _scripted_callback([])
+        run = asyncio.create_task(sup.run(on_first_started=callback))
+        try:
+            await _wait_until(lambda: updater.start_calls >= 2
+                              and sup.state == RUNNING)
+            await asyncio.sleep(0.05)
+            # Callback succeeded once; a later death+restart cycle
+            # must NOT call it again (Application.start runs once).
+            self.assertEqual(state["calls"], 1)
+            self.assertEqual(updater.max_alive, 1)
+        finally:
+            stop.set()
+            await asyncio.wait_for(run, timeout=5)
+            await updater.stop()
+
+    async def test_first_started_invalid_token_is_terminal(self):
+        canary = "123:SECRETCANARY-callback-token"
+        updater = _FakeUpdater()
+        alerts = []
+        sup, stop = self._supervisor(
+            updater, on_permanent_failure=alerts.append
+        )
+        callback, state = _scripted_callback(
+            [InvalidToken(f"The token `{canary}` was rejected "
+                          "by the server.")]
+        )
+        with self.assertLogs("polling_watchdog", level="ERROR") as cm:
+            await asyncio.wait_for(
+                sup.run(on_first_started=callback), timeout=5
+            )
+        await updater.stop()
+        self.assertEqual(state["calls"], 1)
+        self.assertEqual(updater.start_calls, 1)  # no restart cycle
+        self.assertEqual(sup.state, FAILED)
+        output = "\n".join(cm.output)
+        self.assertIn("permanently", output)
+        self.assertNotIn(canary, output)
+        self.assertEqual(alerts, ["InvalidToken"])
+
+    async def test_first_started_retry_after_is_honoured(self):
+        updater = _FakeUpdater()
+        sup, stop = self._supervisor(updater)
+        callback, state = _scripted_callback([RetryAfter(1)])
+        run = asyncio.create_task(sup.run(on_first_started=callback))
+        t0 = time.monotonic()
+        try:
+            await _wait_until(lambda: state["calls"] >= 2
+                              and sup.state == RUNNING)
+            # Telegram's required wait must never be cut short.
+            self.assertGreaterEqual(time.monotonic() - t0, 1.0)
+            self.assertEqual(updater.start_calls, 2)
+            self.assertEqual(updater.max_alive, 1)
+        finally:
+            stop.set()
+            await asyncio.wait_for(run, timeout=5)
+            await updater.stop()
+
+    async def test_stop_during_first_started_backoff_exits(self):
+        updater = _FakeUpdater()
+        sup, stop = self._supervisor(
+            updater, backoff_base=5.0, backoff_cap=5.0
+        )
+        callback, state = _scripted_callback(
+            [RuntimeError("always fails")] * 50
+        )
+        run = asyncio.create_task(sup.run(on_first_started=callback))
+        stops = None
+        try:
+            await _wait_until(lambda: sup.state == "backoff")
+            self.assertEqual(state["calls"], 1)
+            stop.set()
+            await asyncio.wait_for(run, timeout=2)
+            stops = updater.stop_calls  # before cleanup adds its own stop
+        finally:
+            if not run.done():
+                run.cancel()
+            await updater.stop()
+        # Shutdown interrupted the callback-failure backoff: the
+        # stopped poller was never restarted and the thread exits.
+        self.assertEqual(updater.start_calls, 1)
+        self.assertEqual(stops, 1)
+
+    async def test_stop_set_inside_first_started_exits_cleanly(self):
+        updater = _FakeUpdater()
+        sup, stop = self._supervisor(updater)
+        state = {"calls": 0}
+
+        async def callback():
+            state["calls"] += 1
+            stop.set()
+
+        await asyncio.wait_for(sup.run(on_first_started=callback), timeout=5)
+        await updater.stop()
+        self.assertEqual(state["calls"], 1)
+        self.assertEqual(updater.start_calls, 1)
+        self.assertEqual(sup.attempts, 0)
 
 
 class TestUpdateOffsetPreserved(unittest.IsolatedAsyncioTestCase):
