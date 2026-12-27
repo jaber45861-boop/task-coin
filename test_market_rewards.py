@@ -26,6 +26,7 @@ import hmac
 import json
 import os
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
@@ -433,22 +434,86 @@ class TestAdapters:
         event = adapter.verify(
             args={"key": "mkt-secret", "userid": str(USER),
                   "timestamp": "1700000000", "block": "mk1"},
-            raw_body=b"", headers={}, secret="mkt-secret")
+            raw_body=b"", headers={}, secret="mkt-secret",
+            now_ts=1_700_000_300)
         assert event.provider_tx_id == f"adsun:mk1:{USER}:1700000000"
 
         with pytest.raises(AdapterVerificationError) as exc:
             adapter.verify(
                 args={"key": "wrong", "userid": str(USER),
                       "timestamp": "1700000000"},
-                raw_body=b"", headers={}, secret="mkt-secret")
+                raw_body=b"", headers={}, secret="mkt-secret",
+                now_ts=1_700_000_300)
         assert exc.value.code == "invalid_secret"
 
         with pytest.raises(AdapterVerificationError) as exc:
             adapter.verify(
                 args={"key": "mkt-secret", "userid": str(USER),
                       "timestamp": "not-a-number"},
-                raw_body=b"", headers={}, secret="mkt-secret")
+                raw_body=b"", headers={}, secret="mkt-secret",
+                now_ts=1_700_000_300)
         assert exc.value.code == "invalid_timestamp"
+
+
+class TestCallbackFreshness:
+    """AdsunAdapter timestamp window: valid / stale / future / edges."""
+
+    NOW = 1_800_000_000
+
+    def _verify(self, ts, window=3600):
+        from market_adapters import get_adapter
+
+        return get_adapter("adsun").verify(
+            args={"key": "s", "userid": str(USER), "timestamp": str(ts)},
+            raw_body=b"", headers={}, secret="s",
+            max_age_seconds=window, now_ts=self.NOW)
+
+    def test_valid_and_boundary_timestamps_pass(self):
+        from market_adapters import FUTURE_SKEW_SECONDS
+
+        assert self._verify(self.NOW).user_id == USER
+        # Oldest accepted instant and furthest accepted future instant.
+        assert self._verify(self.NOW - 3600).user_id == USER
+        assert self._verify(self.NOW + FUTURE_SKEW_SECONDS).user_id == USER
+
+    def test_stale_timestamp_rejected(self):
+        from market_adapters import AdapterVerificationError
+
+        with pytest.raises(AdapterVerificationError) as exc:
+            self._verify(self.NOW - 3601)
+        assert exc.value.code == "stale_timestamp"
+        assert exc.value.http_status == 400
+
+    def test_future_timestamp_rejected(self):
+        from market_adapters import AdapterVerificationError, FUTURE_SKEW_SECONDS
+
+        with pytest.raises(AdapterVerificationError) as exc:
+            self._verify(self.NOW + FUTURE_SKEW_SECONDS + 1)
+        assert exc.value.code == "future_timestamp"
+        assert exc.value.http_status == 400
+
+    def test_custom_window_respected(self):
+        from market_adapters import AdapterVerificationError
+
+        assert self._verify(self.NOW - 60, window=60).user_id == USER
+        with pytest.raises(AdapterVerificationError):
+            self._verify(self.NOW - 61, window=60)
+
+    def test_default_window_is_thirty_days(self):
+        from market_adapters import AdapterVerificationError, get_adapter
+
+        adapter = get_adapter("adsun")
+        args = {"key": "s", "userid": str(USER)}
+        edge = self.NOW - 30 * 24 * 3600
+        ok = adapter.verify(
+            args={**args, "timestamp": str(edge)}, raw_body=b"",
+            headers={}, secret="s", now_ts=self.NOW)
+        assert ok.user_id == USER
+        with pytest.raises(AdapterVerificationError) as exc:
+            adapter.verify(
+                args={**args, "timestamp": str(edge - 1)}, raw_body=b"",
+                headers={}, secret="s", now_ts=self.NOW)
+        assert exc.value.code == "stale_timestamp"
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -510,6 +575,9 @@ class TestLedgerAndAirdrop:
         with pytest.raises(market.MarketValidationError):
             market.set_distribution_status(ADMIN, did, "completed")
         market.set_distribution_status(ADMIN, did, "approved")
+        # Completion requires allocations summing exactly to the total.
+        market.record_user_allocation(
+            ADMIN, distribution_id=did, user_id=USER, amount=60)
         done = market.set_distribution_status(ADMIN, did, "completed")
         assert done["status"] == "completed"
         assert done["completed_at"] is not None
@@ -526,6 +594,120 @@ class TestLedgerAndAirdrop:
         assert stats["total_liquidity_units"] == 250_000
         assert stats["networks"][0]["revenue_units"] == 250_000
         assert stats["networks"][0]["views_by_status"] == {"credited": 1}
+
+
+class TestAllocationIntegrity:
+    """Distribution completion requires exact, finalized allocations."""
+
+    def _distribution(self, total=100):
+        return market.record_distribution(ADMIN, total_amount=total)
+
+    def test_complete_without_allocations_rejected(self, env):
+        did = self._distribution()
+        market.set_distribution_status(ADMIN, did, "approved")
+        with pytest.raises(market.MarketValidationError) as exc:
+            market.set_distribution_status(ADMIN, did, "completed")
+        assert exc.value.code == "allocations_incomplete"
+        assert exc.value.http_status == 409
+
+    def test_partial_sum_rejected_as_mismatch(self, env):
+        did = self._distribution()
+        market.record_user_allocation(
+            ADMIN, distribution_id=did, user_id=USER, amount=40)
+        market.set_distribution_status(ADMIN, did, "approved")
+        with pytest.raises(market.MarketValidationError) as exc:
+            market.set_distribution_status(ADMIN, did, "completed")
+        assert exc.value.code == "allocations_mismatch"
+
+    def test_exact_sum_completes_and_flows_to_overview(self, env):
+        market.admin_adjust(
+            ADMIN, user_id=USER, amount=100,
+            idempotency_key="seed-100", reason="seed")
+        did = self._distribution()
+        market.record_user_allocation(
+            ADMIN, distribution_id=did, user_id=USER, amount=100)
+        market.set_distribution_status(ADMIN, did, "approved")
+        done = market.set_distribution_status(ADMIN, did, "completed")
+        assert done["status"] == "completed"
+        overview = market.get_user_overview(USER)
+        assert overview["total_distributed"] == 100
+        assert overview["balance_eligible"] == 0
+
+    def test_allocation_cannot_exceed_total(self, env):
+        did = self._distribution()
+        market.record_user_allocation(
+            ADMIN, distribution_id=did, user_id=USER, amount=60)
+        with pytest.raises(market.MarketValidationError) as exc:
+            market.record_user_allocation(
+                ADMIN, distribution_id=did, user_id=OTHER, amount=50)
+        assert exc.value.code == "allocation_exceeds_total"
+
+    def test_duplicate_allocation_rejected(self, env):
+        did = self._distribution()
+        market.record_user_allocation(
+            ADMIN, distribution_id=did, user_id=USER, amount=10)
+        with pytest.raises(market.MarketValidationError) as exc:
+            market.record_user_allocation(
+                ADMIN, distribution_id=did, user_id=USER, amount=10)
+        assert exc.value.code == "duplicate_allocation"
+
+    def test_no_allocation_after_finalization(self, env):
+        did = self._distribution()
+        market.record_user_allocation(
+            ADMIN, distribution_id=did, user_id=USER, amount=100)
+        market.set_distribution_status(ADMIN, did, "approved")
+        market.set_distribution_status(ADMIN, did, "completed")
+        with pytest.raises(market.MarketValidationError) as exc:
+            market.record_user_allocation(
+                ADMIN, distribution_id=did, user_id=OTHER, amount=1)
+        assert exc.value.code == "distribution_finalized"
+
+        cancelled = self._distribution()
+        market.set_distribution_status(ADMIN, cancelled, "cancelled")
+        with pytest.raises(market.MarketValidationError) as exc:
+            market.record_user_allocation(
+                ADMIN, distribution_id=cancelled, user_id=USER, amount=1)
+        assert exc.value.code == "distribution_finalized"
+
+    def test_completed_is_terminal(self, env):
+        did = self._distribution()
+        market.record_user_allocation(
+            ADMIN, distribution_id=did, user_id=USER, amount=100)
+        market.set_distribution_status(ADMIN, did, "approved")
+        market.set_distribution_status(ADMIN, did, "completed")
+        with pytest.raises(market.MarketValidationError) as exc:
+            market.set_distribution_status(ADMIN, did, "approved")
+        assert exc.value.code == "invalid_status_transition"
+
+    def test_bypass_inserted_over_allocation_blocks_completion(self, env):
+        did = self._distribution()
+        market.record_user_allocation(
+            ADMIN, distribution_id=did, user_id=USER, amount=100)
+        # Simulate rows created outside the service guard.
+        with db.get_connection() as conn:
+            conn.execute(
+                "INSERT INTO market_distribution_users "
+                "(distribution_id, user_id, amount) VALUES (?, ?, 1)",
+                (did, OTHER),
+            )
+        market.set_distribution_status(ADMIN, did, "approved")
+        with pytest.raises(market.MarketValidationError) as exc:
+            market.set_distribution_status(ADMIN, did, "completed")
+        assert exc.value.code == "allocations_mismatch"
+
+    def test_allocation_requires_existing_rows_and_admin(self, env):
+        did = self._distribution()
+        with pytest.raises(market.MarketValidationError) as exc:
+            market.record_user_allocation(
+                ADMIN, distribution_id=did, user_id=999999, amount=1)
+        assert exc.value.code == "user_not_found"
+        with pytest.raises(market.MarketValidationError) as exc:
+            market.record_user_allocation(
+                ADMIN, distribution_id=999999, user_id=USER, amount=1)
+        assert exc.value.code == "distribution_not_found"
+        with pytest.raises(market.MarketPermissionError):
+            market.record_user_allocation(
+                USER, distribution_id=did, user_id=USER, amount=1)
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -657,9 +839,10 @@ class TestMarketRoutes:
         market.create_network(
             ADMIN, name="adsun", adapter_key="adsun",
             secret_env="MARKET_ADSUN_TEST_SECRET", enabled=True)
+        ts = int(time.time())
         url = (
             "/api/market/ads/callback/adsun"
-            f"?key=mkt-secret&userid={USER}&timestamp=1700000000&block=mk1"
+            f"?key=mkt-secret&userid={USER}&timestamp={ts}&block=mk1"
         )
         resp = client.get(url)
         assert resp.status_code == 200
@@ -669,7 +852,7 @@ class TestMarketRoutes:
 
         wrong = client.get(
             "/api/market/ads/callback/adsun"
-            f"?key=nope&userid={USER}&timestamp=1700000001&block=mk1")
+            f"?key=nope&userid={USER}&timestamp={ts + 1}&block=mk1")
         assert wrong.status_code == 403
         assert market.get_user_overview(USER)["balance_by_source"]["ad"] == 4
 
@@ -721,6 +904,77 @@ class TestMarketRoutes:
             f"/api/market/admin/distributions/{did}/status",
             json={"status": "completed"}, headers=_auth(ADMIN))
         assert skip.status_code == 409
+
+
+    def test_adsun_callback_stale_and_future_rejected(self, client, monkeypatch):
+        monkeypatch.setenv("MARKET_ADSUN_TEST_SECRET", "mkt-secret")
+        _enable(market_ads_enabled=1, market_ad_reward=4)
+        market.create_network(
+            ADMIN, name="adsun", adapter_key="adsun",
+            secret_env="MARKET_ADSUN_TEST_SECRET", enabled=True)
+        now = int(time.time())
+
+        stale = client.get(
+            "/api/market/ads/callback/adsun"
+            f"?key=mkt-secret&userid={USER}&timestamp={now - 31 * 86400}&block=mk1")
+        assert stale.status_code == 400
+        assert stale.get_json()["error"] == "stale_timestamp"
+
+        future = client.get(
+            "/api/market/ads/callback/adsun"
+            f"?key=mkt-secret&userid={USER}&timestamp={now + 86400}&block=mk1")
+        assert future.status_code == 400
+        assert future.get_json()["error"] == "future_timestamp"
+        assert _market_rows(source="ad") == []
+
+        fresh = client.get(
+            "/api/market/ads/callback/adsun"
+            f"?key=mkt-secret&userid={USER}&timestamp={now}&block=mk1")
+        assert fresh.get_json()["outcome"] == "credited"
+
+    def test_distribution_allocations_route_flow(self, client):
+        _enable()
+        market.admin_adjust(
+            ADMIN, user_id=USER, amount=100,
+            idempotency_key="route-seed", reason="seed")
+        dist = client.post(
+            "/api/market/admin/distributions",
+            json={"total_amount": 100}, headers=_auth(ADMIN))
+        did = dist.get_json()["distribution_id"]
+        approve = client.post(
+            f"/api/market/admin/distributions/{did}/status",
+            json={"status": "approved"}, headers=_auth(ADMIN))
+        assert approve.status_code == 200
+
+        early = client.post(
+            f"/api/market/admin/distributions/{did}/status",
+            json={"status": "completed"}, headers=_auth(ADMIN))
+        assert early.status_code == 409
+        assert early.get_json()["error"] == "allocations_incomplete"
+
+        allocated = client.post(
+            f"/api/market/admin/distributions/{did}/allocations",
+            json={"user_id": USER, "amount": 100}, headers=_auth(ADMIN))
+        assert allocated.status_code == 200
+
+        denied = client.post(
+            f"/api/market/admin/distributions/{did}/allocations",
+            json={"user_id": OTHER, "amount": 1}, headers=_auth(USER))
+        assert denied.status_code == 403
+
+        done = client.post(
+            f"/api/market/admin/distributions/{did}/status",
+            json={"status": "completed"}, headers=_auth(ADMIN))
+        assert done.status_code == 200
+
+        late = client.post(
+            f"/api/market/admin/distributions/{did}/allocations",
+            json={"user_id": OTHER, "amount": 1}, headers=_auth(ADMIN))
+        assert late.status_code == 409
+        assert late.get_json()["error"] == "distribution_finalized"
+
+        airdrop = client.get("/api/market/airdrop", headers=_auth(USER))
+        assert airdrop.get_json()["total_distributed"] == 100
 
 
 # ════════════════════════════════════════════════════════════════════

@@ -39,6 +39,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
@@ -948,6 +949,82 @@ def record_distribution(
         return int(cursor.lastrowid)
 
 
+def record_user_allocation(
+    actor: object,
+    *,
+    distribution_id: object,
+    user_id: object,
+    amount: object,
+) -> dict:
+    """Record one user's allocation inside a distribution batch.
+
+    This is the ONLY way user allocations come into existence
+    (admin-only).  Rules, all checked inside the write transaction:
+
+    * the distribution must exist and be ``draft`` or ``approved``
+      (``completed``/``cancelled`` are finalized — no allocation may
+      be added or changed afterwards);
+    * the user must exist; one allocation per (distribution, user)
+      — the UNIQUE constraint is the authority, a replay is a clean
+      409, never a double allocation;
+    * the running allocation sum may never exceed the batch total
+      (completion additionally requires exact equality — see
+      :func:`set_distribution_status`).
+    """
+    _require_admin(actor)
+    did = _exact_int(distribution_id)
+    uid = _exact_int(user_id)
+    units = _exact_int(amount)
+    if did is None:
+        raise MarketValidationError("invalid_distribution_id")
+    if uid is None or uid <= 0:
+        raise MarketValidationError("invalid_user_id")
+    if units is None or units <= 0:
+        raise MarketValidationError("invalid_amount")
+
+    with db.transaction() as conn:
+        dist = conn.execute(
+            "SELECT * FROM market_distributions WHERE id = ?", (did,)
+        ).fetchone()
+        if dist is None:
+            raise MarketValidationError("distribution_not_found", 404)
+        if dist["status"] in ("completed", "cancelled"):
+            raise MarketValidationError("distribution_finalized", 409)
+        user = conn.execute(
+            "SELECT user_id FROM users WHERE user_id = ?", (uid,)
+        ).fetchone()
+        if user is None:
+            raise MarketValidationError("user_not_found", 404)
+        existing = conn.execute(
+            "SELECT id FROM market_distribution_users "
+            "WHERE distribution_id = ? AND user_id = ?",
+            (did, uid),
+        ).fetchone()
+        if existing is not None:
+            raise MarketValidationError("duplicate_allocation", 409)
+        current = conn.execute(
+            "SELECT COALESCE(SUM(amount), 0) AS c "
+            "FROM market_distribution_users WHERE distribution_id = ?",
+            (did,),
+        ).fetchone()
+        if int(current["c"]) + units > int(dist["total_amount"]):
+            raise MarketValidationError("allocation_exceeds_total", 409)
+        try:
+            cursor = conn.execute(
+                "INSERT INTO market_distribution_users "
+                "(distribution_id, user_id, amount) VALUES (?, ?, ?)",
+                (did, uid, units),
+            )
+        except sqlite3.IntegrityError:
+            # UNIQUE(distribution_id, user_id) raced us — same answer.
+            raise MarketValidationError("duplicate_allocation", 409)
+        row = conn.execute(
+            "SELECT * FROM market_distribution_users WHERE id = ?",
+            (int(cursor.lastrowid),),
+        ).fetchone()
+        return _row_dict(row)
+
+
 def set_distribution_status(
     actor: object, distribution_id: object, status: object
 ) -> dict:
@@ -963,6 +1040,21 @@ def set_distribution_status(
             raise MarketValidationError("distribution_not_found", 404)
         if status not in _DISTRIBUTION_TRANSITIONS[row["status"]]:
             raise MarketValidationError("invalid_status_transition", 409)
+        if status == "completed":
+            # Allocation integrity: a batch may complete ONLY when
+            # user allocations exist and sum EXACTLY to its total.
+            # This holds even if rows were inserted bypassing
+            # record_user_allocation (defense in depth).
+            agg = conn.execute(
+                "SELECT COUNT(*) AS n, COALESCE(SUM(amount), 0) AS c "
+                "FROM market_distribution_users "
+                "WHERE distribution_id = ?",
+                (did,),
+            ).fetchone()
+            if int(agg["n"]) == 0:
+                raise MarketValidationError("allocations_incomplete", 409)
+            if int(agg["c"]) != int(row["total_amount"]):
+                raise MarketValidationError("allocations_mismatch", 409)
         conn.execute(
             "UPDATE market_distributions SET status = ?, "
             "completed_at = CASE WHEN ? = 'completed' "

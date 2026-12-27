@@ -88,6 +88,7 @@ MARKET_KEYS = (
     ps.MARKET_TASK_REWARD,
     ps.MARKET_AD_REWARD,
     ps.MARKET_ALLOCATION_CAP,
+    ps.MARKET_CALLBACK_MAX_AGE_SECONDS,
 )
 
 USDT_SCALE = 100_000_000
@@ -209,7 +210,7 @@ class TestFreshSchema(SettingsTestBase):
             set(ps.REGISTERED_SETTINGS),
             set(ALL_KEYS) | set(ADSUN_KEYS) | set(MARKET_KEYS),
         )
-        self.assertEqual(len(ps.REGISTERED_SETTINGS), 19)
+        self.assertEqual(len(ps.REGISTERED_SETTINGS), 20)
 
     def test_fresh_database_seeds_only_defined_defaults(self):
         """5. Commission 30% seeded; no invented monetary defaults."""
@@ -229,6 +230,10 @@ class TestFreshSchema(SettingsTestBase):
         self.assertEqual(
             ps.get_setting(ps.MARKET_ALLOCATION_CAP, db_path=self.db_path),
             1_000_000_000)
+        self.assertEqual(
+            ps.get_setting(
+                ps.MARKET_CALLBACK_MAX_AGE_SECONDS, db_path=self.db_path),
+            30 * 24 * 3600)
         for key in (ps.MARKET_ENABLED, ps.MARKET_ADS_ENABLED,
                     ps.MARKET_TASK_REWARD, ps.MARKET_AD_REWARD):
             self.assertIsNone(ps.get_setting(key, db_path=self.db_path))
@@ -443,6 +448,7 @@ class TestGetSet(SettingsTestBase):
                 ps.MARKET_DAILY_DAY_6: 12,
                 ps.MARKET_DAILY_DAY_7PLUS: 15,
                 ps.MARKET_ALLOCATION_CAP: 1_000_000_000,
+                ps.MARKET_CALLBACK_MAX_AGE_SECONDS: 30 * 24 * 3600,
             },
         )
 

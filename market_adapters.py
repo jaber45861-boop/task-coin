@@ -27,10 +27,21 @@ import hashlib
 import hmac
 import json
 import logging
+import time
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Optional
 
 logger = logging.getLogger(__name__)
+
+# Callback freshness bounds.  The default max age mirrors the Adsun
+# EGP reward window (adsun_service.REWARD_MAX_AGE_SECONDS = 30 days)
+# and the future skew mirrors REWARD_MAX_FUTURE_SKEW_SECONDS (300 s),
+# copied rather than imported so this module stays dependency-light.
+# The max age is admin-configurable within safe bounds via the
+# `market_callback_max_age_seconds` platform setting; the route
+# passes the configured value into verify().
+DEFAULT_MAX_AGE_SECONDS = 30 * 24 * 3600
+FUTURE_SKEW_SECONDS = 300
 
 
 class AdapterVerificationError(Exception):
@@ -109,6 +120,8 @@ class AdNetworkAdapter:
         raw_body: bytes,
         headers: Optional[Mapping[str, Any]],
         secret: str,
+        max_age_seconds: Optional[int] = None,
+        now_ts: Optional[float] = None,
     ) -> VerifiedAdEvent:
         raise NotImplementedError
 
@@ -128,11 +141,26 @@ class AdsunAdapter(AdNetworkAdapter):
     ``adsun:<block>:<user>:<timestamp>`` — the same derivation the
     EGP flow uses — so a replayed callback maps to the same unique
     ``provider_tx_id`` and can never credit twice.
+
+    Freshness: ``timestamp`` must lie within
+    ``[now - max_age_seconds, now + FUTURE_SKEW_SECONDS]`` (the
+    route passes the configured setting; default mirrors the Adsun
+    EGP 30-day window).  Older or future-dated callbacks are refused
+    (``stale_timestamp`` / ``future_timestamp``) before crediting.
+
+    Deployment note: this GET callback carries the secret in the
+    query string, so ``/api/market/ads/callback/*`` MUST be excluded
+    from access logging at the serving layer — see
+    ``docs/operations/market-ads-callback-logging.md``.  This code
+    changes no production/server configuration.
     """
 
     key = "adsun"
 
-    def verify(self, *, args, raw_body, headers, secret) -> VerifiedAdEvent:
+    def verify(
+        self, *, args, raw_body, headers, secret,
+        max_age_seconds=None, now_ts=None,
+    ) -> VerifiedAdEvent:
         if not secret:
             raise AdapterVerificationError("not_configured", 503)
         presented = _presented_secret(args)
@@ -146,6 +174,21 @@ class AdsunAdapter(AdNetworkAdapter):
         timestamp = _whole_number(_arg(args, "timestamp", "ts"))
         if timestamp is None:
             raise AdapterVerificationError("invalid_timestamp", 400)
+
+        # Freshness window (replay protection): the event time must
+        # lie in [now - max_age, now + FUTURE_SKEW].  Boundary values
+        # are accepted (mirrors adsun_service's comparisons); outside
+        # is refused BEFORE any credit path is reachable.
+        now = time.time() if now_ts is None else float(now_ts)
+        window = (
+            DEFAULT_MAX_AGE_SECONDS
+            if max_age_seconds is None
+            else max(0, int(max_age_seconds))
+        )
+        if timestamp > now + FUTURE_SKEW_SECONDS:
+            raise AdapterVerificationError("future_timestamp", 400)
+        if now - timestamp > window:
+            raise AdapterVerificationError("stale_timestamp", 400)
 
         block = _arg(args, "block", "blockId") or "market"
         view_uuid = _arg(args, "view_uuid", "sub") or None
@@ -171,7 +214,13 @@ class HmacJsonAdapter(AdNetworkAdapter):
 
     key = "hmac_json"
 
-    def verify(self, *, args, raw_body, headers, secret) -> VerifiedAdEvent:
+    def verify(
+        self, *, args, raw_body, headers, secret,
+        max_age_seconds=None, now_ts=None,
+    ) -> VerifiedAdEvent:
+        # Freshness is an Adsun-contract concept (its timestamp is
+        # the event authority); the HMAC signature over the signed
+        # body plus the provider tx-id dedup protects this adapter.
         if not secret:
             raise AdapterVerificationError("not_configured", 503)
         signature = _lower_headers(headers).get("x-market-signature", "")

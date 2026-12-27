@@ -145,8 +145,15 @@ MARKET_DAILY_DAY_7PLUS = "market_daily_day_7plus"
 MARKET_TASK_REWARD = "market_task_reward"
 MARKET_AD_REWARD = "market_ad_reward"
 MARKET_ALLOCATION_CAP = "market_allocation_cap"
+MARKET_CALLBACK_MAX_AGE_SECONDS = "market_callback_max_age_seconds"
 
 MARKET_ALLOCATION_HARD_CAP = 1_000_000_000   # owner's approved maximum
+# Callback freshness window for MARKET ad callbacks.  The default
+# mirrors the Adsun EGP reward window (30 days); bounds are typo
+# guards — never below 5 minutes, never above 30 days.
+MARKET_CALLBACK_MAX_AGE_DEFAULT = 30 * 24 * 3600
+MARKET_CALLBACK_MAX_AGE_MIN = 300
+MARKET_CALLBACK_MAX_AGE_MAX = 30 * 24 * 3600
 MARKET_DAILY_MAX = 1_000_000                 # typo guard per daily amount
 
 KIND_USDT_UNITS = "usdt_units"
@@ -317,6 +324,14 @@ SETTINGS: dict[str, SettingSpec] = {
         maximum=MARKET_ALLOCATION_HARD_CAP,
         default=MARKET_ALLOCATION_HARD_CAP,
         description="الحد الأقصى من MARKET القابل للإصدار كمكافآت (بحد أقصى مليار)",
+    ),
+    MARKET_CALLBACK_MAX_AGE_SECONDS: SettingSpec(
+        key=MARKET_CALLBACK_MAX_AGE_SECONDS,
+        kind=KIND_COUNT,
+        minimum=MARKET_CALLBACK_MAX_AGE_MIN,
+        maximum=MARKET_CALLBACK_MAX_AGE_MAX,
+        default=MARKET_CALLBACK_MAX_AGE_DEFAULT,
+        description="أقصى عمر مقبول لطابع callback إعلانات MARKET بالثواني (30 يوماً افتراضياً)",
     ),
 }
 

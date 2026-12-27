@@ -13,6 +13,12 @@ is ``no-store``.
 Admin endpoints reuse the project's single authorization decision
 (``config.is_admin`` — the same one protecting the bot Admin Control
 Center and ``platform_settings.set_setting``).
+
+Deployment note (documentation only — this code changes NO
+production/server configuration): the Adsun-style callback carries
+its secret in the query string, so ``/api/market/ads/callback/*``
+MUST be excluded from access logging at the serving layer.  See
+``docs/operations/market-ads-callback-logging.md``.
 """
 
 from __future__ import annotations
@@ -249,12 +255,18 @@ def market_ad_callback(network_name: str):
         logger.error("MARKET callback while network secret not configured")
         return _callback_response(_error("service_unavailable", 503))
 
+    # Freshness window: admin-configurable (bounded) setting; the
+    # adapter falls back to its safe default when unset.
+    max_age_seconds = settings.get_setting(
+        settings.MARKET_CALLBACK_MAX_AGE_SECONDS
+    )
     try:
         event = adapter.verify(
             args=request.args,
             raw_body=request.get_data(cache=True) or b"",
             headers=request.headers,
             secret=secret,
+            max_age_seconds=max_age_seconds,
         )
     except AdapterVerificationError as exc:
         # Stable code only — never the query string or payload.
@@ -440,6 +452,28 @@ def market_admin_distribution_status(distribution_id: int):
     except market.MarketError as exc:
         return _service_error(exc)
     return _ok("تم تحديث التوزيع", distribution=distribution)
+
+
+@market_bp.post(
+    "/api/market/admin/distributions/<int:distribution_id>/allocations"
+)
+def market_admin_record_allocation(distribution_id: int):
+    actor_id, failure = _require_admin()
+    if failure is not None:
+        return failure
+    body = _json_body()
+    if body is None:
+        return _error("invalid_request", 400)
+    try:
+        allocation = market.record_user_allocation(
+            actor_id,
+            distribution_id=distribution_id,
+            user_id=body.get("user_id"),
+            amount=body.get("amount"),
+        )
+    except market.MarketError as exc:
+        return _service_error(exc)
+    return _ok("تم تسجيل التخصيص", allocation=allocation)
 
 
 @market_bp.post("/api/market/admin/adjustments")
