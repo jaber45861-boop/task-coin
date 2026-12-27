@@ -354,10 +354,10 @@ class TestNavigationAndRtl:
     """Wallet is not a tab; existing nav and RTL stay intact."""
 
     def test_wallet_not_in_bottom_navigation(self):
-        """(17) Exactly three tabs — no wallet tab."""
+        """(17) Exactly four tabs — no wallet tab (Airdrop: MARKET §5)."""
         html = _html()
         count = html.count('class="nav-item')
-        assert count == 3, f"Expected 3 nav items, found {count}"
+        assert count == 4, f"Expected 4 nav items, found {count}"
         nav_start = html.find("<nav")
         nav_end = html.find("</nav>", nav_start)
         nav_html = html[nav_start:nav_end]

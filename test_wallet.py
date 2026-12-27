@@ -785,6 +785,8 @@ class TestScopePolicy(WalletTestBase):
             "miniapp/js/adsun.js",      # rewarded ad card (sandboxed SDK frame)
             "miniapp/js/entry-ad.js",   # entry interstitial (never pays)
             "miniapp/js/ad-placements.js",  # interstitial placements (never pay)
+            "miniapp/js/market.js",      # MARKET Rewards + Airdrop pages (new)
+            "miniapp/js/navigation.js",  # MARKET page keeps Airdrop tab active
         }
         changed = {
             # porcelain line: 2 status chars + 1 space + path — parse

@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from enum import Enum
 
 import db
+import market_service
 from task_reward import TaskRewardService
 
 logger = logging.getLogger(__name__)
@@ -180,6 +181,22 @@ class CompletionGate:
             credited_units = TaskRewardService.settle_completion(
                 conn, user_id=user_id, task_id=task_id, task=task
             )
+
+            # MARKET task bonus (additive, separate ledger): settled
+            # on THIS transaction only after the EGP reward above
+            # succeeded.  The helper never raises for disabled/cap
+            # and this guard swallows/logs anything unexpected, so a
+            # MARKET failure can NEVER roll back the USDT reward.
+            try:
+                market_service.grant_task_completion_bonus(
+                    conn, user_id=user_id, task_id=task_id
+                )
+            except Exception:  # pragma: no cover - defensive
+                logger.exception(
+                    "MARKET task bonus failed: user=%d task=%d",
+                    user_id,
+                    task_id,
+                )
 
         logger.info(
             "Task completed via gate: user=%d task=%d credited_units=%s",

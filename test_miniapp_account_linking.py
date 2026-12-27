@@ -354,7 +354,7 @@ class TestLinkingFunctionalityPreserved:
         assert 'data-testid="hot-tasks-list"' in content
 
         html = INDEX_HTML.read_text(encoding="utf-8")
-        assert html.count('class="nav-item') == 3
-        assert html.count("data-page=") == 3
-        for label in ("الرئيسية", "المهام", "حسابي"):
+        assert html.count('class="nav-item') == 4  # + Airdrop tab (MARKET spec §5)
+        assert html.count("data-page=") == 4
+        for label in ("الرئيسية", "المهام", "Airdrop", "حسابي"):
             assert label in html
