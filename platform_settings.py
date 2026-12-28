@@ -129,6 +129,33 @@ ADSUN_REWARD_ENABLED = "adsun_reward_enabled"
 ADSUN_REWARD_UNITS = "adsun_reward_units"
 ADSUN_DAILY_REWARD_LIMIT = "adsun_daily_reward_limit"
 
+# MARKET rewards & airdrop (isolated from every EGP/USDT setting):
+# daily-login schedule is owner-approved product contract and seeds
+# as defaults; task/ad amounts have NO invented production default
+# (unset = zero/disabled until the owner configures them).
+MARKET_ENABLED = "market_enabled"
+MARKET_ADS_ENABLED = "market_ads_enabled"
+MARKET_DAILY_DAY_1 = "market_daily_day_1"
+MARKET_DAILY_DAY_2 = "market_daily_day_2"
+MARKET_DAILY_DAY_3 = "market_daily_day_3"
+MARKET_DAILY_DAY_4 = "market_daily_day_4"
+MARKET_DAILY_DAY_5 = "market_daily_day_5"
+MARKET_DAILY_DAY_6 = "market_daily_day_6"
+MARKET_DAILY_DAY_7PLUS = "market_daily_day_7plus"
+MARKET_TASK_REWARD = "market_task_reward"
+MARKET_AD_REWARD = "market_ad_reward"
+MARKET_ALLOCATION_CAP = "market_allocation_cap"
+MARKET_CALLBACK_MAX_AGE_SECONDS = "market_callback_max_age_seconds"
+
+MARKET_ALLOCATION_HARD_CAP = 1_000_000_000   # owner's approved maximum
+# Callback freshness window for MARKET ad callbacks.  The default
+# mirrors the Adsun EGP reward window (30 days); bounds are typo
+# guards — never below 5 minutes, never above 30 days.
+MARKET_CALLBACK_MAX_AGE_DEFAULT = 30 * 24 * 3600
+MARKET_CALLBACK_MAX_AGE_MIN = 300
+MARKET_CALLBACK_MAX_AGE_MAX = 30 * 24 * 3600
+MARKET_DAILY_MAX = 1_000_000                 # typo guard per daily amount
+
 KIND_USDT_UNITS = "usdt_units"
 KIND_BASIS_POINTS = "basis_points"
 KIND_FLAG = "flag"                # 1 = on, 0 = off
@@ -201,6 +228,110 @@ SETTINGS: dict[str, SettingSpec] = {
         maximum=ADSUN_DAILY_LIMIT_MAX,
         default=None,
         description="أقصى مكافآت Adsun لكل مستخدم خلال 24 ساعة (0 = بلا حد)",
+    ),
+    MARKET_ENABLED: SettingSpec(
+        key=MARKET_ENABLED,
+        kind=KIND_FLAG,
+        minimum=0,
+        maximum=1,
+        default=None,
+        description="نظام مكافآت MARKET (1 مفعّل، 0 متوقف)",
+    ),
+    MARKET_ADS_ENABLED: SettingSpec(
+        key=MARKET_ADS_ENABLED,
+        kind=KIND_FLAG,
+        minimum=0,
+        maximum=1,
+        default=None,
+        description="مكافآت مشاهدة الإعلانات بـ MARKET (1 مفعّل، 0 متوقف)",
+    ),
+    MARKET_DAILY_DAY_1: SettingSpec(
+        key=MARKET_DAILY_DAY_1,
+        kind=KIND_COUNT,
+        minimum=0,
+        maximum=MARKET_DAILY_MAX,
+        default=2,
+        description="مكافأة تسجيل الدخول اليومي — اليوم 1 المتتالي (MARKET)",
+    ),
+    MARKET_DAILY_DAY_2: SettingSpec(
+        key=MARKET_DAILY_DAY_2,
+        kind=KIND_COUNT,
+        minimum=0,
+        maximum=MARKET_DAILY_MAX,
+        default=4,
+        description="مكافأة تسجيل الدخول اليومي — اليوم 2 المتتالي (MARKET)",
+    ),
+    MARKET_DAILY_DAY_3: SettingSpec(
+        key=MARKET_DAILY_DAY_3,
+        kind=KIND_COUNT,
+        minimum=0,
+        maximum=MARKET_DAILY_MAX,
+        default=6,
+        description="مكافأة تسجيل الدخول اليومي — اليوم 3 المتتالي (MARKET)",
+    ),
+    MARKET_DAILY_DAY_4: SettingSpec(
+        key=MARKET_DAILY_DAY_4,
+        kind=KIND_COUNT,
+        minimum=0,
+        maximum=MARKET_DAILY_MAX,
+        default=8,
+        description="مكافأة تسجيل الدخول اليومي — اليوم 4 المتتالي (MARKET)",
+    ),
+    MARKET_DAILY_DAY_5: SettingSpec(
+        key=MARKET_DAILY_DAY_5,
+        kind=KIND_COUNT,
+        minimum=0,
+        maximum=MARKET_DAILY_MAX,
+        default=10,
+        description="مكافأة تسجيل الدخول اليومي — اليوم 5 المتتالي (MARKET)",
+    ),
+    MARKET_DAILY_DAY_6: SettingSpec(
+        key=MARKET_DAILY_DAY_6,
+        kind=KIND_COUNT,
+        minimum=0,
+        maximum=MARKET_DAILY_MAX,
+        default=12,
+        description="مكافأة تسجيل الدخول اليومي — اليوم 6 المتتالي (MARKET)",
+    ),
+    MARKET_DAILY_DAY_7PLUS: SettingSpec(
+        key=MARKET_DAILY_DAY_7PLUS,
+        kind=KIND_COUNT,
+        minimum=0,
+        maximum=MARKET_DAILY_MAX,
+        default=15,
+        description="مكافأة تسجيل الدخول اليومي — اليوم 7 وما بعده (MARKET)",
+    ),
+    MARKET_TASK_REWARD: SettingSpec(
+        key=MARKET_TASK_REWARD,
+        kind=KIND_COUNT,
+        minimum=0,
+        maximum=MARKET_ALLOCATION_HARD_CAP,
+        default=None,
+        description="مكافأة MARKET الإضافية عند اعتماد المهمة (غير مهيأة = بلا مكافأة)",
+    ),
+    MARKET_AD_REWARD: SettingSpec(
+        key=MARKET_AD_REWARD,
+        kind=KIND_COUNT,
+        minimum=0,
+        maximum=MARKET_ALLOCATION_HARD_CAP,
+        default=None,
+        description="مكافأة MARKET عند مشاهدة إعلان مؤكدة (غير مهيأة = بلا مكافأة)",
+    ),
+    MARKET_ALLOCATION_CAP: SettingSpec(
+        key=MARKET_ALLOCATION_CAP,
+        kind=KIND_COUNT,
+        minimum=1,
+        maximum=MARKET_ALLOCATION_HARD_CAP,
+        default=MARKET_ALLOCATION_HARD_CAP,
+        description="الحد الأقصى من MARKET القابل للإصدار كمكافآت (بحد أقصى مليار)",
+    ),
+    MARKET_CALLBACK_MAX_AGE_SECONDS: SettingSpec(
+        key=MARKET_CALLBACK_MAX_AGE_SECONDS,
+        kind=KIND_COUNT,
+        minimum=MARKET_CALLBACK_MAX_AGE_MIN,
+        maximum=MARKET_CALLBACK_MAX_AGE_MAX,
+        default=MARKET_CALLBACK_MAX_AGE_DEFAULT,
+        description="أقصى عمر مقبول لطابع callback إعلانات MARKET بالثواني (30 يوماً افتراضياً)",
     ),
 }
 

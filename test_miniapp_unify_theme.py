@@ -265,7 +265,7 @@ class TestContentAndConstraints:
 
     def test_nav_structure_unchanged(self):
         html = _html()
-        assert html.count('class="nav-item') == 3
+        assert html.count('class="nav-item') == 4  # + Airdrop tab (MARKET spec §5)
         assert 'class="nav-item active" data-page="home"' in html
 
     def test_rtl_preserved(self):

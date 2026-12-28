@@ -97,11 +97,21 @@ class TestMiniAppNavigation:
         html = self._read_html()
         assert "المستخدم" not in html, "Navigation should use حسابي not المستخدم"
 
-    def test_nav_has_three_items(self):
-        """Verify exactly three navigation items."""
+    def test_nav_renders_airdrop(self):
+        """Verify the Airdrop entry exists in navigation."""
+        html = self._read_html()
+        assert 'data-page="airdrop"' in html, \
+            "Navigation should contain Airdrop"
+
+    def test_nav_has_four_items(self):
+        """Verify four navigation items (home/tasks/airdrop/profile).
+
+        The Airdrop tab was added by the MARKET airdrop specification
+        (§5: a standalone Airdrop icon in the bottom bar).
+        """
         html = self._read_html()
         nav_items = html.count('class="nav-item')
-        assert nav_items == 3, f"Expected 3 nav items, found {nav_items}"
+        assert nav_items == 4, f"Expected 4 nav items, found {nav_items}"
 
     def test_nav_uses_semantic_html(self):
         """Verify navigation uses semantic HTML."""

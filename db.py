@@ -2029,6 +2029,173 @@ def init_db(db_path: str | None = None) -> None:
                 created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        # ── MARKET rewards & airdrop (additive, isolated) ─────────
+        # MARKET has its OWN append-only ledger, fully independent of
+        # the USDT/EGP wallet + ledger above: no trigger or shared
+        # table couples the two systems, and no EGP balance can move
+        # from here.  Amounts are whole MARKET units (integers, never
+        # REAL).  `actor_user_id` follows the existing no-FK admin
+        # convention (current_rate / platform_settings).
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS market_ledger (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                source TEXT NOT NULL CHECK (source IN
+                    ('daily', 'task', 'ad', 'adjustment')),
+                amount INTEGER NOT NULL CHECK (amount != 0),
+                status TEXT NOT NULL DEFAULT 'earned' CHECK (status IN
+                    ('earned', 'eligible', 'locked', 'claimable')),
+                reference_id TEXT NOT NULL,
+                idempotency_key TEXT,
+                metadata TEXT,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (user_id) REFERENCES users(user_id),
+                UNIQUE (source, reference_id)
+            )
+        """)
+        conn.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS
+            ux_market_ledger_idempotency_key
+            ON market_ledger (idempotency_key)
+            WHERE idempotency_key IS NOT NULL
+        """)
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_market_ledger_user
+            ON market_ledger (user_id, id DESC)
+        """)
+        # One daily reward per user per Cairo calendar day: the PK is
+        # the dedup authority (with the ledger idempotency key) that
+        # makes repeated/concurrent claims credit exactly once.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS market_daily_claims (
+                user_id INTEGER NOT NULL,
+                claim_date TEXT NOT NULL,
+                streak_day INTEGER NOT NULL CHECK (streak_day >= 1),
+                reward_amount INTEGER NOT NULL CHECK (reward_amount >= 0),
+                ledger_id INTEGER,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (user_id, claim_date),
+                FOREIGN KEY (user_id) REFERENCES users(user_id),
+                FOREIGN KEY (ledger_id) REFERENCES market_ledger(id)
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS market_user_state (
+                user_id INTEGER PRIMARY KEY,
+                last_claim_date TEXT,
+                current_streak INTEGER NOT NULL DEFAULT 0
+                    CHECK (current_streak >= 0),
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (user_id) REFERENCES users(user_id)
+            )
+        """)
+        # Ad networks for MARKET Rewards.  Only the NAME of the env
+        # var holding the callback secret is stored — never a secret.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS market_ad_networks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                adapter_key TEXT NOT NULL,
+                secret_env TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 0
+                    CHECK (enabled IN (0, 1)),
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        # One row per initiated/confirmed ad view.  The partial UNIQUE
+        # index on (network, provider_tx_id) is the replay authority:
+        # one provider transaction can credit at most once, forever.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS market_ad_views (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                view_uuid TEXT NOT NULL UNIQUE,
+                network_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                status TEXT NOT NULL CHECK (status IN
+                    ('pending', 'credited', 'expired', 'rejected')),
+                provider_tx_id TEXT,
+                reward_amount INTEGER,
+                ledger_id INTEGER,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                expires_at TEXT NOT NULL,
+                completed_at TIMESTAMP,
+                FOREIGN KEY (network_id) REFERENCES market_ad_networks(id),
+                FOREIGN KEY (user_id) REFERENCES users(user_id),
+                FOREIGN KEY (ledger_id) REFERENCES market_ledger(id)
+            )
+        """)
+        conn.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS
+            ux_market_ad_views_provider_tx
+            ON market_ad_views (network_id, provider_tx_id)
+            WHERE provider_tx_id IS NOT NULL
+        """)
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_market_ad_views_user
+            ON market_ad_views (user_id, id DESC)
+        """)
+        # Actually-collected, withdrawable ad revenue per network —
+        # recorded by admins from provider statements.  A view never
+        # implies revenue; liquidity is summed ONLY from this table.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS market_ad_revenue (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                network_id INTEGER NOT NULL,
+                amount_units INTEGER NOT NULL CHECK (amount_units >= 0),
+                note TEXT,
+                actor_user_id INTEGER NOT NULL,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (network_id) REFERENCES market_ad_networks(id)
+            )
+        """)
+        # Distribution batch records (phased airdrop bookkeeping).
+        # Recording a batch moves NO balance: per-user allocations
+        # live in market_distribution_users and are created only by a
+        # future, separately approved distribution mechanism.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS market_distributions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                total_amount INTEGER NOT NULL CHECK (total_amount > 0),
+                status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN
+                    ('draft', 'approved', 'completed', 'cancelled')),
+                note TEXT,
+                actor_user_id INTEGER NOT NULL,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                completed_at TIMESTAMP
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS market_distribution_users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                distribution_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                amount INTEGER NOT NULL CHECK (amount > 0),
+                ledger_id INTEGER,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (distribution_id)
+                    REFERENCES market_distributions(id),
+                FOREIGN KEY (user_id) REFERENCES users(user_id),
+                FOREIGN KEY (ledger_id) REFERENCES market_ledger(id),
+                UNIQUE (distribution_id, user_id)
+            )
+        """)
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS
+            idx_market_distribution_users_user
+            ON market_distribution_users (user_id, id DESC)
+        """)
+        # Small admin-managed key/value store for non-integer MARKET
+        # configuration (the airdrop lifecycle status).  Integer
+        # amounts live in platform_settings; secrets never live here.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS market_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_by INTEGER,
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
         # Seed the audited defaults for keys that have no row yet.
         # The key -> default registry is the single source of truth in
         # ``platform_settings``; the import is function-local on purpose

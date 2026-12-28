@@ -860,10 +860,11 @@ class TestMiniAppConnectUI:
         assert "var(--success-color)" in css
 
     def test_wallet_is_not_a_new_navigation_item(self):
-        """Still exactly three tabs — linking is not a nav item."""
+        """The wallet/linking entry is not a tab (home/tasks/airdrop/profile)."""
         html = Path("miniapp/index.html").read_text(encoding="utf-8")
-        assert html.count("nav-item") == 3  # الرئيسية / المهام / حسابي
-        assert html.count("data-page=") == 3
+        assert html.count("nav-item") == 4  # الرئيسية / المهام / Airdrop / حسابي
+        assert html.count("data-page=") == 4
+        assert 'data-page="wallet"' not in html
         assert "youtube" not in html.lower().split("bottom-nav", 1)[-1]
 
 

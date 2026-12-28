@@ -209,10 +209,11 @@ class TestNavUnchanged:
         html = _html()
         assert "حسابي" in html
 
-    def test_three_nav_items(self):
+    def test_four_nav_items(self):
+        # Three original tabs + Airdrop (MARKET spec §5).
         html = _html()
         count = html.count('class="nav-item')
-        assert count == 3, f"Expected 3 nav items, got {count}"
+        assert count == 4, f"Expected 4 nav items, got {count}"
 
     def test_profile_not_user(self):
         html = _html()

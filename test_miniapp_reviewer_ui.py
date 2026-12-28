@@ -132,9 +132,9 @@ class TestReviewerModuleWiring:
         assert "pushState" not in app and "window.history" not in app
 
     def test_review_not_a_bottom_nav_tab(self):
-        """The nav keeps exactly three tabs; review is not one."""
+        """The nav keeps exactly four tabs; review is not one."""
         html = _html()
-        assert html.count('class="nav-item') == 3
+        assert html.count('class="nav-item') == 4  # + Airdrop tab (MARKET spec §5)
         nav = html[html.find("<nav"):html.find("</nav>")]
         assert "review" not in nav
 

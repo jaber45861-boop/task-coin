@@ -105,6 +105,10 @@ const App = (() => {
             pageEl = Tasks.render();
         } else if (page === 'review' && typeof Review !== 'undefined') {
             pageEl = Review.render();
+        } else if (page === 'market' && typeof Market !== 'undefined') {
+            pageEl = Market.renderRewards();
+        } else if (page === 'airdrop' && typeof Market !== 'undefined') {
+            pageEl = Market.renderAirdrop();
         } else if (page === 'profile' && typeof Profile !== 'undefined') {
             pageEl = Profile.render();
         } else {
