@@ -949,6 +949,25 @@ def record_distribution(
         return int(cursor.lastrowid)
 
 
+def _reserved_allocations(conn, user_id: int) -> int:
+    """MARKET reserved for this user across non-cancelled batches.
+
+    Draft, approved AND completed allocations all reserve the user's
+    earned balance (a completed allocation stays reserved forever —
+    that MARKET is spoken for); only cancelled batches release their
+    reservations.  This is the quantity the per-user allocation
+    invariant caps: ``reserved + new <= earned``.
+    """
+    row = conn.execute(
+        "SELECT COALESCE(SUM(a.amount), 0) AS c "
+        "FROM market_distribution_users a "
+        "JOIN market_distributions d ON d.id = a.distribution_id "
+        "WHERE a.user_id = ? AND d.status != 'cancelled'",
+        (user_id,),
+    ).fetchone()
+    return int(row["c"])
+
+
 def record_user_allocation(
     actor: object,
     *,
@@ -969,7 +988,13 @@ def record_user_allocation(
       409, never a double allocation;
     * the running allocation sum may never exceed the batch total
       (completion additionally requires exact equality — see
-      :func:`set_distribution_status`).
+      :func:`set_distribution_status`);
+    * the user's total reserved allocations across ALL
+      non-cancelled batches (draft + approved + completed) plus
+      this amount may never exceed the user's earned MARKET
+      balance — checked inside this same ``BEGIN IMMEDIATE``
+      transaction, so concurrent attempts serialize and can never
+      jointly over-reserve the same earned balance.
     """
     _require_admin(actor)
     did = _exact_int(distribution_id)
@@ -1009,6 +1034,10 @@ def record_user_allocation(
         ).fetchone()
         if int(current["c"]) + units > int(dist["total_amount"]):
             raise MarketValidationError("allocation_exceeds_total", 409)
+        earned = _balance(conn, uid)
+        reserved = _reserved_allocations(conn, uid)
+        if reserved + units > earned:
+            raise MarketValidationError("allocation_exceeds_balance", 409)
         try:
             cursor = conn.execute(
                 "INSERT INTO market_distribution_users "
@@ -1055,6 +1084,24 @@ def set_distribution_status(
                 raise MarketValidationError("allocations_incomplete", 409)
             if int(agg["c"]) != int(row["total_amount"]):
                 raise MarketValidationError("allocations_mismatch", 409)
+            # Per-user eligibility revalidation: earned balances may
+            # have moved since allocation (e.g. a later negative
+            # adjustment).  Refuse to complete a batch whose holders
+            # are reserved beyond what they actually earned.
+            holders = conn.execute(
+                "SELECT DISTINCT user_id "
+                "FROM market_distribution_users "
+                "WHERE distribution_id = ?",
+                (did,),
+            ).fetchall()
+            for holder in holders:
+                holder_id = int(holder["user_id"])
+                if _reserved_allocations(
+                    conn, holder_id
+                ) > _balance(conn, holder_id):
+                    raise MarketValidationError(
+                        "allocations_exceed_earned_balance", 409
+                    )
         conn.execute(
             "UPDATE market_distributions SET status = ?, "
             "completed_at = CASE WHEN ? = 'completed' "
@@ -1203,7 +1250,12 @@ def get_user_overview(
             (user_id,),
         ).fetchone()
         distributed = int(distributed_row["c"])
-        eligible = max(0, earned - distributed)
+        reserved = _reserved_allocations(conn, user_id)
+        # Earned minus EVERYTHING reserved (draft + approved +
+        # completed).  Deliberately NOT clamped: if legacy/bypass
+        # rows ever over-reserve a user, the negative value surfaces
+        # here instead of being hidden behind max(0, ...).
+        eligible = earned - reserved
         status = get_airdrop_status(conn)
         claimable = eligible if status in _CLAIMABLE_STATUSES else 0
         locked = 0 if status in _CLAIMABLE_STATUSES else eligible
@@ -1212,6 +1264,7 @@ def get_user_overview(
             "balance_earned": earned,
             "balance_by_source": by_source,
             "balance_eligible": eligible,
+            "balance_reserved": reserved,
             "balance_locked": locked,
             "balance_claimable": claimable,
             "total_distributed": distributed,
@@ -1279,6 +1332,19 @@ def get_admin_stats(actor: object) -> dict:
             "SELECT COUNT(DISTINCT user_id) AS c FROM market_ledger"
         ).fetchone()
 
+        reserved_row = conn.execute(
+            "SELECT COALESCE(SUM(a.amount), 0) AS c "
+            "FROM market_distribution_users a "
+            "JOIN market_distributions d ON d.id = a.distribution_id "
+            "WHERE d.status != 'cancelled'"
+        ).fetchone()
+        distributed_alloc_row = conn.execute(
+            "SELECT COALESCE(SUM(a.amount), 0) AS c "
+            "FROM market_distribution_users a "
+            "JOIN market_distributions d ON d.id = a.distribution_id "
+            "WHERE d.status = 'completed'"
+        ).fetchone()
+
         return {
             "allocation_cap": cap,
             "gross_issued": gross,
@@ -1289,6 +1355,8 @@ def get_admin_stats(actor: object) -> dict:
             "airdrop_status": get_airdrop_status(conn),
             "networks": networks,
             "distributions_by_status": distributions,
+            "reserved_allocations": int(reserved_row["c"]),
+            "distributed_allocations": int(distributed_alloc_row["c"]),
             "settings": {
                 key: _setting(conn, key) for key in MARKET_SETTING_KEYS
             },

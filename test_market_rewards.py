@@ -131,6 +131,14 @@ def _enable_hmac_network(secret_env="MARKET_TEST_SECRET", reward=5):
     )
 
 
+def _seed_earned(user_id=USER, amount=100, key="seed-earned"):
+    """Give a user a legitimately earned MARKET balance via the
+    adjustments path (the only way balances ever legitimately move)."""
+    market.admin_adjust(
+        ADMIN, user_id=user_id, amount=amount,
+        idempotency_key=key, reason="seed earned balance")
+
+
 def _hmac_headers(body: bytes, secret="test-hmac-secret"):
     sig = hmac.new(
         secret.encode(), body, hashlib.sha256
@@ -576,6 +584,7 @@ class TestLedgerAndAirdrop:
             market.set_distribution_status(ADMIN, did, "completed")
         market.set_distribution_status(ADMIN, did, "approved")
         # Completion requires allocations summing exactly to the total.
+        _seed_earned(amount=100)
         market.record_user_allocation(
             ADMIN, distribution_id=did, user_id=USER, amount=60)
         done = market.set_distribution_status(ADMIN, did, "completed")
@@ -611,6 +620,7 @@ class TestAllocationIntegrity:
         assert exc.value.http_status == 409
 
     def test_partial_sum_rejected_as_mismatch(self, env):
+        _seed_earned()
         did = self._distribution()
         market.record_user_allocation(
             ADMIN, distribution_id=did, user_id=USER, amount=40)
@@ -634,6 +644,7 @@ class TestAllocationIntegrity:
         assert overview["balance_eligible"] == 0
 
     def test_allocation_cannot_exceed_total(self, env):
+        _seed_earned()
         did = self._distribution()
         market.record_user_allocation(
             ADMIN, distribution_id=did, user_id=USER, amount=60)
@@ -643,6 +654,7 @@ class TestAllocationIntegrity:
         assert exc.value.code == "allocation_exceeds_total"
 
     def test_duplicate_allocation_rejected(self, env):
+        _seed_earned()
         did = self._distribution()
         market.record_user_allocation(
             ADMIN, distribution_id=did, user_id=USER, amount=10)
@@ -652,6 +664,7 @@ class TestAllocationIntegrity:
         assert exc.value.code == "duplicate_allocation"
 
     def test_no_allocation_after_finalization(self, env):
+        _seed_earned()
         did = self._distribution()
         market.record_user_allocation(
             ADMIN, distribution_id=did, user_id=USER, amount=100)
@@ -670,6 +683,7 @@ class TestAllocationIntegrity:
         assert exc.value.code == "distribution_finalized"
 
     def test_completed_is_terminal(self, env):
+        _seed_earned()
         did = self._distribution()
         market.record_user_allocation(
             ADMIN, distribution_id=did, user_id=USER, amount=100)
@@ -680,6 +694,7 @@ class TestAllocationIntegrity:
         assert exc.value.code == "invalid_status_transition"
 
     def test_bypass_inserted_over_allocation_blocks_completion(self, env):
+        _seed_earned()
         did = self._distribution()
         market.record_user_allocation(
             ADMIN, distribution_id=did, user_id=USER, amount=100)
@@ -708,6 +723,207 @@ class TestAllocationIntegrity:
         with pytest.raises(market.MarketPermissionError):
             market.record_user_allocation(
                 USER, distribution_id=did, user_id=USER, amount=1)
+
+
+class TestAllocationBalanceIntegrity:
+    """Reserved allocations (draft+approved+completed) may never
+    exceed the user's earned MARKET balance — the MEDIUM fix."""
+
+    def _distribution(self, total=100):
+        return market.record_distribution(ADMIN, total_amount=total)
+
+    def test_allocate_exact_earned_accepted(self, env):
+        _seed_earned(amount=100)
+        did = self._distribution(total=200)
+        market.record_user_allocation(
+            ADMIN, distribution_id=did, user_id=USER, amount=100)
+        overview = market.get_user_overview(USER)
+        assert overview["balance_reserved"] == 100
+        assert overview["balance_eligible"] == 0
+
+    def test_allocate_above_earned_rejected(self, env):
+        _seed_earned(amount=100)
+        did = self._distribution(total=200)
+        with pytest.raises(market.MarketValidationError) as exc:
+            market.record_user_allocation(
+                ADMIN, distribution_id=did, user_id=USER, amount=101)
+        assert exc.value.code == "allocation_exceeds_balance"
+        assert market.get_user_overview(USER)["balance_reserved"] == 0
+
+    def test_cross_batch_approved_reservation_blocks_second(self, env):
+        _seed_earned(amount=100)
+        batch_a = self._distribution()
+        market.record_user_allocation(
+            ADMIN, distribution_id=batch_a, user_id=USER, amount=70)
+        market.set_distribution_status(ADMIN, batch_a, "approved")
+        batch_b = self._distribution()
+        with pytest.raises(market.MarketValidationError) as exc:
+            market.record_user_allocation(
+                ADMIN, distribution_id=batch_b, user_id=USER, amount=40)
+        assert exc.value.code == "allocation_exceeds_balance"
+
+    def test_cross_batch_draft_reservation_blocks_second(self, env):
+        _seed_earned(amount=100)
+        batch_a = self._distribution()  # stays draft — still reserves
+        market.record_user_allocation(
+            ADMIN, distribution_id=batch_a, user_id=USER, amount=70)
+        batch_b = self._distribution()
+        with pytest.raises(market.MarketValidationError) as exc:
+            market.record_user_allocation(
+                ADMIN, distribution_id=batch_b, user_id=USER, amount=40)
+        assert exc.value.code == "allocation_exceeds_balance"
+
+    def test_cancel_releases_reservation(self, env):
+        _seed_earned(amount=100)
+        batch_a = self._distribution()
+        market.record_user_allocation(
+            ADMIN, distribution_id=batch_a, user_id=USER, amount=70)
+        market.set_distribution_status(ADMIN, batch_a, "cancelled")
+        assert market.get_user_overview(USER)["balance_reserved"] == 0
+        batch_b = self._distribution()
+        market.record_user_allocation(
+            ADMIN, distribution_id=batch_b, user_id=USER, amount=100)
+
+    def test_completed_allocation_stays_reserved(self, env):
+        _seed_earned(amount=100)
+        batch_a = self._distribution()
+        market.record_user_allocation(
+            ADMIN, distribution_id=batch_a, user_id=USER, amount=100)
+        market.set_distribution_status(ADMIN, batch_a, "approved")
+        market.set_distribution_status(ADMIN, batch_a, "completed")
+        batch_b = self._distribution()
+        with pytest.raises(market.MarketValidationError) as exc:
+            market.record_user_allocation(
+                ADMIN, distribution_id=batch_b, user_id=USER, amount=1)
+        assert exc.value.code == "allocation_exceeds_balance"
+        overview = market.get_user_overview(USER)
+        assert overview["total_distributed"] == 100
+        assert overview["balance_reserved"] == 100
+
+    def test_concurrent_allocations_never_over_reserve(self, env):
+        _seed_earned(amount=100)
+        batches = [self._distribution(total=30) for _ in range(10)]
+
+        def attempt(did):
+            try:
+                market.record_user_allocation(
+                    ADMIN, distribution_id=did, user_id=USER, amount=30)
+                return "ok"
+            except market.MarketValidationError as exc:
+                return exc.code
+
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            outcomes = list(pool.map(attempt, batches))
+        assert outcomes.count("ok") == 3  # 3×30 ≤ 100 < 4×30
+        assert all(
+            o in ("ok", "allocation_exceeds_balance") for o in outcomes)
+        overview = market.get_user_overview(USER)
+        assert overview["balance_reserved"] == 90
+        assert overview["balance_eligible"] == 10
+
+    def test_earn_more_unlocks_only_new_balance(self, env):
+        _seed_earned(amount=100)
+        batch_a = self._distribution()
+        market.record_user_allocation(
+            ADMIN, distribution_id=batch_a, user_id=USER, amount=100)
+        market.admin_adjust(
+            ADMIN, user_id=USER, amount=50,
+            idempotency_key="seed-more", reason="more earned")
+        batch_b = self._distribution()
+        market.record_user_allocation(
+            ADMIN, distribution_id=batch_b, user_id=USER, amount=50)
+        batch_c = self._distribution()
+        with pytest.raises(market.MarketValidationError) as exc:
+            market.record_user_allocation(
+                ADMIN, distribution_id=batch_c, user_id=USER, amount=1)
+        assert exc.value.code == "allocation_exceeds_balance"
+
+    def test_completion_revalidates_after_balance_drop(self, env):
+        _seed_earned(amount=100)
+        did = self._distribution()
+        market.record_user_allocation(
+            ADMIN, distribution_id=did, user_id=USER, amount=100)
+        market.set_distribution_status(ADMIN, did, "approved")
+        market.admin_adjust(
+            ADMIN, user_id=USER, amount=-30,
+            idempotency_key="clawback-30", reason="correction")
+        with pytest.raises(market.MarketValidationError) as exc:
+            market.set_distribution_status(ADMIN, did, "completed")
+        assert exc.value.code == "allocations_exceed_earned_balance"
+        with db.get_connection() as conn:
+            status = conn.execute(
+                "SELECT status FROM market_distributions WHERE id = ?",
+                (did,),
+            ).fetchone()["status"]
+        assert status == "approved"
+
+    def test_failed_operations_leave_state_unchanged(self, env):
+        _seed_earned(amount=100)
+        did = self._distribution()
+        market.record_user_allocation(
+            ADMIN, distribution_id=did, user_id=USER, amount=60)
+
+        def snapshot():
+            with db.get_connection() as conn:
+                ledger = conn.execute(
+                    "SELECT COUNT(*) AS n, COALESCE(SUM(amount),0) AS s "
+                    "FROM market_ledger").fetchone()
+                allocs = conn.execute(
+                    "SELECT COUNT(*) AS n, COALESCE(SUM(amount),0) AS s "
+                    "FROM market_distribution_users").fetchone()
+                status = conn.execute(
+                    "SELECT status FROM market_distributions WHERE id = ?",
+                    (did,),
+                ).fetchone()["status"]
+            return (ledger["n"], ledger["s"], allocs["n"], allocs["s"], status)
+
+        market.set_distribution_status(ADMIN, did, "approved")
+        before = snapshot()
+        with pytest.raises(market.MarketValidationError):
+            market.record_user_allocation(
+                ADMIN, distribution_id=did, user_id=OTHER, amount=50)
+        assert snapshot() == before
+        with pytest.raises(market.MarketValidationError):
+            market.set_distribution_status(ADMIN, did, "completed")
+        assert snapshot() == before
+
+    def test_overview_surfaces_over_reservation_without_clamp(self, env):
+        _seed_earned(amount=10)
+        did = self._distribution()
+        with db.get_connection() as conn:
+            conn.execute(
+                "INSERT INTO market_distribution_users "
+                "(distribution_id, user_id, amount) VALUES (?, ?, 50)",
+                (did, USER),
+            )
+        overview = market.get_user_overview(USER)
+        assert overview["balance_earned"] == 10
+        assert overview["balance_reserved"] == 50
+        assert overview["balance_eligible"] == -40  # shown, not clamped
+        assert overview["total_distributed"] == 0
+
+    def test_admin_stats_reserved_and_distributed_consistency(self, env):
+        _seed_earned(amount=300)
+        draft = self._distribution(total=30)
+        market.record_user_allocation(
+            ADMIN, distribution_id=draft, user_id=USER, amount=30)
+        approved = self._distribution(total=20)
+        market.record_user_allocation(
+            ADMIN, distribution_id=approved, user_id=USER, amount=20)
+        market.set_distribution_status(ADMIN, approved, "approved")
+        completed = self._distribution(total=50)
+        market.record_user_allocation(
+            ADMIN, distribution_id=completed, user_id=USER, amount=50)
+        market.set_distribution_status(ADMIN, completed, "approved")
+        market.set_distribution_status(ADMIN, completed, "completed")
+        cancelled = self._distribution(total=10)
+        market.record_user_allocation(
+            ADMIN, distribution_id=cancelled, user_id=USER, amount=10)
+        market.set_distribution_status(ADMIN, cancelled, "cancelled")
+
+        stats = market.get_admin_stats(ADMIN)
+        assert stats["reserved_allocations"] == 100   # 30+20+50, excl. cancelled
+        assert stats["distributed_allocations"] == 50
 
 
 # ════════════════════════════════════════════════════════════════════
