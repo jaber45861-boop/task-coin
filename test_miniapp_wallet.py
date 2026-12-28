@@ -761,6 +761,13 @@ class TestArchitectureReuse:
         assert "WalletIcon" in content, "Shared icon markup missing"
         for path in _all_js():
             js = _read(path)
+            # Single owner-approved exception: the MARKET coin logo
+            # (miniapp/assets/market-coin.png, cropped from the
+            # approved design screenshot the owner supplied) is the
+            # daily check-in coin icon in market.js.  No other raster
+            # asset may be referenced anywhere in the Mini App.
+            if path.endswith("market.js"):
+                js = js.replace("assets/market-coin.png", "")
             assert ".png" not in js and ".jpg" not in js \
                 and ".webp" not in js and ".gif" not in js, \
                 f"Generated image asset referenced in {path}"

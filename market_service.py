@@ -324,15 +324,27 @@ def _daily_status(conn, user_id: int, today) -> dict:
         next_day = 1
         today_reward = _schedule_amount(schedule, next_day)
 
+    # Display index of the cell that represents TODAY in the 7-day
+    # calendar (days beyond 7 fold into the "7+" cell).  The Mini
+    # App countdown reads next_day_starts_at so it never depends on
+    # the phone's own clock or timezone.
+    today_streak_day = max(min(streak if claimed_today else next_day, 7), 1)
+    next_midnight = datetime.combine(
+        today + timedelta(days=1), datetime.min.time(), tzinfo=CAIRO
+    )
+
     return {
         "date": today.isoformat(),
         "claimed_today": claimed_today,
         "current_streak": streak,
         "next_streak_day": next_day,
+        "today_streak_day": today_streak_day,
         "today_reward": today_reward,
         "next_reward": _schedule_amount(schedule, next_day),
         "last_claim_date": last_claim,
         "schedule": schedule,
+        "timezone": "Africa/Cairo",
+        "next_day_starts_at": next_midnight.isoformat(),
     }
 
 

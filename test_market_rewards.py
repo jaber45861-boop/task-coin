@@ -196,6 +196,51 @@ class TestDailyRewards:
         assert second["streak_day"] == 2
         assert second["reward_amount"] == 4
 
+    def test_daily_status_exposes_next_cairo_midnight(self, env):
+        _enable()
+        status = market.get_daily_status(
+            USER, now=datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc))
+        assert status["timezone"] == "Africa/Cairo"
+        assert status["date"] == "2026-01-01"
+        # January: Egypt is on UTC+2 — next Cairo midnight follows.
+        assert status["next_day_starts_at"] == "2026-01-02T00:00:00+02:00"
+        assert status["today_streak_day"] == 1
+
+    def test_daily_status_next_midnight_summer_dst(self, env):
+        _enable()
+        # July: Egypt observes DST (UTC+3).
+        status = market.get_daily_status(
+            USER, now=datetime(2026, 7, 1, 12, 0, tzinfo=timezone.utc))
+        assert status["date"] == "2026-07-01"
+        assert status["next_day_starts_at"] == "2026-07-02T00:00:00+03:00"
+
+    def test_cairo_summer_rollover_starts_new_day(self, env):
+        """20:30 UTC is still Jul 1 in Cairo (UTC+3); 21:30 UTC is Jul 2."""
+        _enable()
+        first = market.claim_daily(
+            USER, now=datetime(2026, 7, 1, 20, 30, tzinfo=timezone.utc))
+        second = market.claim_daily(
+            USER, now=datetime(2026, 7, 1, 21, 30, tzinfo=timezone.utc))
+        assert first["date"] == "2026-07-01"
+        assert second["date"] == "2026-07-02"
+        assert second["credited"] is True
+        assert second["streak_day"] == 2
+        assert second["reward_amount"] == 4
+
+    def test_status_today_streak_day_caps_and_resets(self, env):
+        _enable()
+        for i in range(9):
+            market.claim_daily(USER, now=DAY0 + timedelta(days=i))
+        claimed = market.get_daily_status(
+            USER, now=DAY0 + timedelta(days=8))
+        assert claimed["claimed_today"] is True
+        assert claimed["today_streak_day"] == 7  # day 9 folds into "7+"
+        missed = market.get_daily_status(
+            USER, now=DAY0 + timedelta(days=10))
+        assert missed["claimed_today"] is False
+        assert missed["today_streak_day"] == 1  # full missed day → reset
+        assert missed["next_streak_day"] == 1
+
     def test_disabled_system_credits_nothing(self, env):
         with pytest.raises(market.MarketDisabledError):
             market.claim_daily(USER, now=DAY0)
@@ -1224,3 +1269,35 @@ class TestMiniAppSurface:
         # The airdrop page must not grow a claim/transfer action.
         assert "data-testid=\"airdrop-claim\"" not in js
         assert "/ton" not in js.lower()
+
+    def test_daily_card_below_profile_balance(self):
+        profile = self._read("miniapp/js/profile.js")
+        account_idx = profile.find('data-testid="profile-account"')
+        daily_idx = profile.find('data-testid="market-daily-slot"')
+        actions_idx = profile.find('data-testid="profile-actions"')
+        assert 0 <= account_idx < daily_idx < actions_idx
+        assert "Market.mountDaily" in profile
+
+    def test_daily_card_design_contract(self):
+        js = self._read("miniapp/js/market.js")
+        assert "assets/market-coin.png" in js
+        assert "market-daily-countdown" in js
+        assert "next_day_starts_at" in js
+        assert "Africa/Cairo" in js
+        assert "[2, 4, 6, 8, 10, 12, 15]" in js
+        assert "market-day-check" in js
+        assert "تفويت يوم كامل يعيد السلسلة إلى اليوم الأول" in js
+        assert "mountDaily" in js
+        css = self._read("miniapp/css/app.css")
+        assert ".market-daily" in css
+        assert ".market-day.is-today" in css
+        assert ".market-day-check" in css
+        assert ".market-daily-countdown-value" in css
+
+    def test_market_coin_asset_served(self, client):
+        path = "miniapp/assets/market-coin.png"
+        assert os.path.isfile(path)
+        assert os.path.getsize(path) > 0
+        resp = client.get("/assets/market-coin.png")
+        assert resp.status_code == 200
+        assert resp.mimetype == "image/png"

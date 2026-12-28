@@ -4,7 +4,10 @@
  * Two display-only surfaces over the `/api/market/*` read APIs:
  *   - MARKET Rewards: daily-login streak card (claim), balances by
  *     source, and the independent ads section (enabled networks +
- *     the user's view history).  Watching an ad never credits from
+ *     the user's view history).  The same daily card is mounted on
+ *     the Account page (حسابي) directly below the balance card via
+ *     mountDaily() — one component, one backend, no duplicate logic.
+ *     Watching an ad never credits from
  *     the client — MARKET is credited only after the network's
  *     verified server callback confirms the view server-side.
  *   - Airdrop: earned / eligible / locked / claimable balances,
@@ -44,6 +47,10 @@ const Market = (() => {
         expired: 'انتهت',
         rejected: 'مرفوضة'
     };
+    const COIN_IMG = 'assets/market-coin.png';
+    const FALLBACK_SCHEDULE = [2, 4, 6, 8, 10, 12, 15];
+    let _dailyTimer = null;
+    let _balanceBody = null;
 
     /* ── tiny DOM + API helpers (project patterns) ──────────────── */
 
@@ -138,10 +145,11 @@ const Market = (() => {
         page.setAttribute('data-testid', 'market-page');
         page.appendChild(_header(page, '🪙 MARKET Rewards', 'airdrop'));
 
-        const dailyCard = _card('🎁 مكافأة تسجيل الدخول اليومي');
-        const dailyBody = _el('div');
-        dailyCard.appendChild(dailyBody);
-        page.appendChild(dailyCard);
+        // The daily section renders its own black/gold card (same
+        // component the Account page mounts below the balance).
+        const dailyBody = _el('div', 'market-daily-slot');
+        dailyBody.setAttribute('data-testid', 'market-daily-slot');
+        page.appendChild(dailyBody);
 
         const balanceCard = _card('💰 رصيد MARKET حسب المصدر');
         const balanceBody = _el('div');
@@ -163,70 +171,218 @@ const Market = (() => {
             dailyBody.appendChild(_loadError());
             return;
         }
+        _balanceBody = balanceBody;
         _fillDaily(dailyBody, overview);
         _fillBalances(balanceBody, overview);
         await _fillAds(adsBody, overview);
     }
 
+    /* ── Daily countdown (next Africa/Cairo midnight) ─────────── */
+
+    function _clearDailyTimer() {
+        if (_dailyTimer) {
+            clearInterval(_dailyTimer);
+            _dailyTimer = null;
+        }
+    }
+
+    function _nextCairoMidnightMs() {
+        // Fallback for older API payloads without next_day_starts_at:
+        // seconds left in the current Africa/Cairo day, from Intl.
+        try {
+            const parts = new Intl.DateTimeFormat('en-US', {
+                timeZone: 'Africa/Cairo', hour12: false,
+                hour: '2-digit', minute: '2-digit', second: '2-digit'
+            }).formatToParts(new Date());
+            const get = (type) => {
+                const part = parts.find((p) => p.type === type);
+                return part ? parseInt(part.value, 10) : 0;
+            };
+            const sinceMidnight = (get('hour') % 24) * 3600
+                + get('minute') * 60 + get('second');
+            return Date.now() + (86400 - sinceMidnight) * 1000;
+        } catch (e) {
+            return Date.now() + 3600000;
+        }
+    }
+
+    function _startDailyCountdown(valueEl, body, daily) {
+        _clearDailyTimer();
+        let target = (daily && daily.next_day_starts_at)
+            ? Date.parse(daily.next_day_starts_at) : NaN;
+        if (!Number.isFinite(target)) target = _nextCairoMidnightMs();
+        const tick = () => {
+            if (!document.contains(valueEl)) {
+                _clearDailyTimer();
+                return;
+            }
+            const diff = target - Date.now();
+            if (diff <= 0) {
+                _clearDailyTimer();
+                valueEl.textContent = '00:00:00';
+                _refreshDaily(body);
+                return;
+            }
+            const totalSeconds = Math.floor(diff / 1000);
+            const pad = (n) => String(n).padStart(2, '0');
+            valueEl.textContent = `${pad(Math.floor(totalSeconds / 3600))}:`
+                + `${pad(Math.floor((totalSeconds % 3600) / 60))}:`
+                + `${pad(totalSeconds % 60)}`;
+        };
+        tick();
+        _dailyTimer = setInterval(tick, 1000);
+    }
+
+    async function _refreshDaily(body) {
+        if (!document.contains(body)) return;
+        const fresh = await _get(OVERVIEW_URL);
+        if (fresh && fresh.ok === true && document.contains(body)) {
+            _fillDaily(body, fresh);
+            if (_balanceBody) _fillBalances(_balanceBody, fresh);
+        }
+    }
+
+    /* ── Daily login card (Rewards page + Account page) ───────── */
+
     function _fillDaily(body, overview) {
+        _clearDailyTimer();
         body.textContent = '';
         const daily = overview.daily || {};
         const enabled = overview.enabled !== false;
+        const schedule = (daily.schedule && daily.schedule.length === 7)
+            ? daily.schedule : FALLBACK_SCHEDULE;
 
-        const streakRow = _el('div', 'streak-dots');
-        streakRow.setAttribute('data-testid', 'market-streak-dots');
-        const filled = daily.claimed_today
-            ? daily.current_streak
-            : daily.current_streak;
+        const card = _el('div', 'market-daily');
+        card.setAttribute('data-testid', 'market-daily');
+
+        const head = _el('div', 'market-daily-head');
+        const headText = _el('div', 'market-daily-head-text');
+        headText.appendChild(_el('h3', null, '📅 تسجيل الدخول اليومي'));
+        headText.appendChild(_el('p', 'market-daily-subtitle',
+            'سجل حضورك يومياً واحصل على مكافآت متزايدة'));
+        head.appendChild(headText);
+        const logo = document.createElement('img');
+        logo.className = 'market-daily-logo';
+        logo.src = COIN_IMG;
+        logo.alt = 'MARKET';
+        logo.setAttribute('data-testid', 'market-daily-logo');
+        head.appendChild(logo);
+        card.appendChild(head);
+
+        const todayIdx = daily.today_streak_day
+            ? Math.min(Math.max(daily.today_streak_day, 1), 7)
+            : Math.min(Math.max(
+                (daily.claimed_today
+                    ? daily.current_streak
+                    : daily.next_streak_day) || 1, 1), 7);
+        const doneUpTo = Math.min(Math.max(daily.current_streak || 0, 0), 7);
+
+        // RTL page: day 1 renders rightmost, day 7+ leftmost.
+        const daysRow = _el('div', 'streak-dots market-daily-days');
+        daysRow.setAttribute('data-testid', 'market-streak-dots');
         for (let day = 1; day <= 7; day++) {
-            const dot = _el('span',
-                'streak-dot' + (day <= filled ? ' filled' : ''), String(day));
-            streakRow.appendChild(dot);
+            const isToday = day === todayIdx;
+            const isDone = daily.claimed_today
+                ? day <= doneUpTo
+                : day < todayIdx;
+            let cls = 'market-day';
+            if (isDone) cls += ' is-done';
+            if (isToday) cls += ' is-today';
+            if (!isDone && !isToday) cls += ' is-future';
+            const cell = _el('div', cls);
+            cell.setAttribute('data-day', String(day));
+            cell.setAttribute('data-testid', `market-day-${day}`);
+            cell.appendChild(_el('span', 'market-day-label',
+                day === 7 ? 'اليوم 7+' : `اليوم ${day}`));
+            const coin = _el('span', 'market-day-coin');
+            const img = document.createElement('img');
+            img.src = COIN_IMG;
+            img.alt = '';
+            img.setAttribute('aria-hidden', 'true');
+            coin.appendChild(img);
+            if (isToday && daily.claimed_today) {
+                coin.appendChild(_el('span', 'market-day-check', '✓'));
+            }
+            cell.appendChild(coin);
+            cell.appendChild(_el('span', 'market-day-amount',
+                String(schedule[day - 1])));
+            daysRow.appendChild(cell);
         }
-        body.appendChild(streakRow);
+        card.appendChild(daysRow);
+
+        const countdown = _el('div', 'market-daily-countdown');
+        countdown.setAttribute('data-testid', 'market-daily-countdown');
+        countdown.appendChild(_el('span', 'market-daily-countdown-label',
+            'التسجيل التالي بعد'));
+        const countdownValue = _el('strong',
+            'market-daily-countdown-value', '--:--:--');
+        countdownValue.setAttribute('data-testid',
+            'market-daily-countdown-value');
+        countdown.appendChild(countdownValue);
+        card.appendChild(countdown);
 
         if (!enabled) {
-            body.appendChild(_el('p', 'market-note',
-                'نظام MARKET غير مفعّل حالياً.'));
-            return;
-        }
-
-        if (daily.claimed_today) {
-            body.appendChild(_el('p', 'market-row-text',
-                `✅ تم استلام مكافأة اليوم (${_fmt(daily.today_reward)}) — عد غداً لمواصلة السلسلة`));
-            return;
-        }
-
-        body.appendChild(_el('p', 'market-row-text',
-            `اليوم ${daily.next_streak_day} من السلسلة — المكافأة ${_fmt(daily.next_reward)}`));
-        const button = _el('button', 'market-btn', 'استلم المكافأة اليومية');
-        button.type = 'button';
-        button.setAttribute('data-testid', 'market-claim');
-        button.addEventListener('click', async () => {
-            button.disabled = true;
-            _haptic();
-            const result = await _post(CLAIM_URL, {});
-            if (result && result.ok === true) {
-                const fresh = await _get(OVERVIEW_URL);
-                if (fresh && fresh.ok === true) {
-                    _fillDaily(body, fresh);
-                    const dailyEl = body.closest('.market-card');
-                    if (dailyEl && dailyEl.nextElementSibling) {
-                        const balanceBody = dailyEl.nextElementSibling
-                            .querySelector(':scope > div:last-child');
-                        if (balanceBody) _fillBalances(balanceBody, fresh);
+            card.appendChild(_el('p', 'market-note market-daily-state',
+                'نظام MARKET غير مفعّل حالياً — ستتاح مكافأة تسجيل '
+                + 'الدخول اليومي هنا عند تفعيله.'));
+        } else if (daily.claimed_today) {
+            card.appendChild(_el('p',
+                'market-daily-state market-daily-claimed',
+                `✅ تم تسجيل حضور اليوم (${_fmt(daily.today_reward)})`
+                + ' — عد غداً لمواصلة السلسلة'));
+        } else {
+            card.appendChild(_el('p', 'market-daily-state',
+                `اليوم ${todayIdx} من السلسلة — المكافأة ${_fmt(daily.next_reward)}`));
+            const button = _el('button', 'market-btn market-daily-claim',
+                'استلم المكافأة اليومية');
+            button.type = 'button';
+            button.setAttribute('data-testid', 'market-claim');
+            button.addEventListener('click', async () => {
+                button.disabled = true;
+                _haptic();
+                const result = await _post(CLAIM_URL, {});
+                if (result && result.ok === true) {
+                    const fresh = await _get(OVERVIEW_URL);
+                    if (fresh && fresh.ok === true) {
+                        _fillDaily(body, fresh);
+                        if (_balanceBody) _fillBalances(_balanceBody, fresh);
+                    } else {
+                        button.disabled = false;
                     }
                 } else {
                     button.disabled = false;
+                    card.appendChild(_el('p', 'market-note',
+                        (result && result.message) || 'تعذر الاستلام حالياً.'));
                 }
-            } else {
-                button.disabled = false;
-                const note = _el('p', 'market-note',
-                    (result && result.message) || 'تعذر الاستلام حالياً.');
-                body.appendChild(note);
-            }
-        });
-        body.appendChild(button);
+            });
+            card.appendChild(button);
+        }
+
+        card.appendChild(_el('p', 'market-daily-note',
+            'ℹ️ تفويت يوم كامل يعيد السلسلة إلى اليوم الأول. يُحسب '
+            + 'اليوم بتوقيت القاهرة (Africa/Cairo) ويتجدد عند منتصف الليل.'));
+
+        body.appendChild(card);
+        _startDailyCountdown(countdownValue, body, daily);
+    }
+
+    /**
+     * Mount the daily card into an existing page (Account page,
+     * below the balance card).  Presentation only: every value and
+     * the one-claim-per-Cairo-day rule stay owned by the backend.
+     */
+    async function mountDaily(slot) {
+        if (!slot) return;
+        slot.textContent = '';
+        slot.appendChild(_el('p', 'market-note',
+            'جارٍ تحميل تسجيل الدخول اليومي…'));
+        const overview = await _get(OVERVIEW_URL);
+        if (!overview || overview.ok !== true) {
+            slot.textContent = '';
+            slot.appendChild(_loadError());
+            return;
+        }
+        _fillDaily(slot, overview);
     }
 
     function _fillBalances(body, overview) {
@@ -394,6 +550,7 @@ const Market = (() => {
 
     return {
         renderRewards,
-        renderAirdrop
+        renderAirdrop,
+        mountDaily
     };
 })();
