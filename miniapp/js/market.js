@@ -51,6 +51,10 @@ const Market = (() => {
     const FALLBACK_SCHEDULE = [2, 4, 6, 8, 10, 12, 15];
     let _dailyTimer = null;
     let _balanceBody = null;
+    let _dailyRetryTimer = null;
+    let _dailyRefreshPromise = null;
+    let _dailyRenderSeq = 0;
+    const DAILY_RETRY_DELAYS_MS = [1000, 2000, 4000, 8000, 16000, 30000];
 
     /* ── tiny DOM + API helpers (project patterns) ──────────────── */
 
@@ -184,6 +188,10 @@ const Market = (() => {
             clearInterval(_dailyTimer);
             _dailyTimer = null;
         }
+        if (_dailyRetryTimer) {
+            clearTimeout(_dailyRetryTimer);
+            _dailyRetryTimer = null;
+        }
     }
 
     function _nextCairoMidnightMs() {
@@ -220,7 +228,8 @@ const Market = (() => {
             if (diff <= 0) {
                 _clearDailyTimer();
                 valueEl.textContent = '00:00:00';
-                _refreshDaily(body);
+                _markDailyStale(body);
+                _refreshDailyWithRetry(body, 0);
                 return;
             }
             const totalSeconds = Math.floor(diff / 1000);
@@ -233,19 +242,78 @@ const Market = (() => {
         _dailyTimer = setInterval(tick, 1000);
     }
 
-    async function _refreshDaily(body) {
+    // The payload on screen belongs to the previous Cairo day (or
+    // predates a claim we just made): hide the claim button — never
+    // act on stale eligibility; the backend stays the only
+    // authority — and say the card is refreshing.  The fresh render
+    // replaces this state entirely.
+    function _markDailyStale(body) {
+        const button = body.querySelector('[data-testid="market-claim"]');
+        if (button) {
+            button.disabled = true;
+            button.style.display = 'none';
+        }
+        if (!body.querySelector('[data-testid="market-daily-updating"]')) {
+            const note = _el('p', 'market-note market-daily-updating',
+                'جارٍ تحديث حالة تسجيل الدخول…');
+            note.setAttribute('data-testid', 'market-daily-updating');
+            const card = body.querySelector('.market-daily');
+            (card || body).appendChild(note);
+        }
+    }
+
+    // Single-flight overview refresh with exponential backoff.  A
+    // failed midnight refresh must never strand the card on
+    // yesterday's state: retry (1s→2s→4s→8s→16s→30s, then every
+    // 30s) while the card stays mounted, and never overlap
+    // requests — callers join the running fetch (then refetch once,
+    // so a payload captured before the caller's own claim POST is
+    // never rendered), and a pending retry timer blocks new cycles.
+    // A render that lands meanwhile (render sequence change)
+    // supersedes this cycle instead of being overwritten by it.
+    async function _refreshDailyWithRetry(body, attempt) {
+        if (_dailyRetryTimer) return;
+        if (_dailyRefreshPromise) {
+            try { await _dailyRefreshPromise; } catch (e) { /* the running cycle owns the outcome */ }
+            if (!document.contains(body)) return;
+            if (_dailyRetryTimer) return;
+            return _refreshDailyWithRetry(body, attempt);
+        }
         if (!document.contains(body)) return;
-        const fresh = await _get(OVERVIEW_URL);
-        if (fresh && fresh.ok === true && document.contains(body)) {
+        const seq = _dailyRenderSeq;
+        _dailyRefreshPromise = (async () => {
+            try {
+                return await _get(OVERVIEW_URL);
+            } catch (e) {
+                return null;
+            }
+        })();
+        let fresh = null;
+        try {
+            fresh = await _dailyRefreshPromise;
+        } catch (e) {
+            fresh = null;
+        }
+        _dailyRefreshPromise = null;
+        if (!document.contains(body) || seq !== _dailyRenderSeq) return;
+        if (fresh && fresh.ok === true) {
             _fillDaily(body, fresh);
             if (_balanceBody) _fillBalances(_balanceBody, fresh);
+            return;
         }
+        const delay = DAILY_RETRY_DELAYS_MS[
+            Math.min(attempt, DAILY_RETRY_DELAYS_MS.length - 1)];
+        _dailyRetryTimer = setTimeout(() => {
+            _dailyRetryTimer = null;
+            _refreshDailyWithRetry(body, attempt + 1);
+        }, delay);
     }
 
     /* ── Daily login card (Rewards page + Account page) ───────── */
 
     function _fillDaily(body, overview) {
         _clearDailyTimer();
+        _dailyRenderSeq++;
         body.textContent = '';
         const daily = overview.daily || {};
         const enabled = overview.enabled !== false;
@@ -342,13 +410,12 @@ const Market = (() => {
                 _haptic();
                 const result = await _post(CLAIM_URL, {});
                 if (result && result.ok === true) {
-                    const fresh = await _get(OVERVIEW_URL);
-                    if (fresh && fresh.ok === true) {
-                        _fillDaily(body, fresh);
-                        if (_balanceBody) _fillBalances(_balanceBody, fresh);
-                    } else {
-                        button.disabled = false;
-                    }
+                    // Refetch through the single-flight path: the
+                    // button stays hidden until fresh state lands,
+                    // and a failed refetch retries with backoff
+                    // instead of stranding the card on stale data.
+                    _markDailyStale(body);
+                    _refreshDailyWithRetry(body, 0);
                 } else {
                     button.disabled = false;
                     card.appendChild(_el('p', 'market-note',

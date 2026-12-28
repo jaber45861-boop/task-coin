@@ -3073,6 +3073,16 @@ textarea:focus-visible {
     margin-top: 10px;
 }
 
+/* Shown while a midnight/claim refresh is in flight or retrying:
+   the stale claim button is hidden (never act on old eligibility)
+   until fresh server state lands. */
+.market-daily-updating {
+    text-align: center;
+    color: var(--gold-color);
+    font-size: 13px;
+    margin-top: 10px;
+}
+
 @media (max-width: 380px) {
     .market-daily {
         padding: 13px 8px 11px;
