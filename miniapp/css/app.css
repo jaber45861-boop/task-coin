@@ -2893,22 +2893,221 @@ textarea:focus-visible {
     margin: 4px 0 12px;
 }
 
-.streak-dot {
-    width: 27px;
-    height: 27px;
-    border-radius: 50%;
-    border: 1px solid var(--border-color);
-    color: var(--text-secondary);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    font-size: 12px;
+/* ── MARKET daily check-in card (black & gold, glow frames) ──────
+   One component, two hosts: the MARKET Rewards page and the
+   Account page below the balance card.  Day cells render in RTL
+   order (day 1 rightmost … day 7+ leftmost) from market.js. */
+.market-daily {
+    background: linear-gradient(180deg, #171106 0%, #0a0703 100%);
+    border: 1.5px solid var(--border-color);
+    border-radius: 16px;
+    padding: 16px 12px 14px;
+    margin-bottom: 14px;
+    box-shadow: 0 0 22px rgba(245, 196, 81, 0.28),
+        inset 0 0 18px rgba(245, 196, 81, 0.06);
+    color: var(--text-color);
 }
 
-.streak-dot.filled {
-    background: var(--accent-color);
-    color: #070502;
+.market-daily-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 12px;
+}
+
+.market-daily-head-text h3 {
+    color: var(--gold-color);
+    font-size: 19px;
+    font-weight: 800;
+    text-shadow: 0 0 12px rgba(245, 196, 81, 0.55);
+    margin-bottom: 3px;
+}
+
+.market-daily-subtitle {
+    color: var(--text-secondary);
+    font-size: 13px;
+}
+
+.market-daily-logo {
+    width: 62px;
+    height: 62px;
+    border-radius: 50%;
+    object-fit: cover;
+    flex: 0 0 auto;
+    box-shadow: 0 0 16px rgba(245, 196, 81, 0.65);
+}
+
+.market-daily-days {
+    justify-content: space-between;
+    margin: 0 0 12px;
+}
+
+.market-day {
+    flex: 1 1 0;
+    min-width: 0;
+    text-align: center;
+    padding: 8px 2px 7px;
+    border-radius: 12px;
+    border: 1px solid rgba(201, 162, 39, 0.35);
+    background: rgba(245, 196, 81, 0.04);
+}
+
+.market-day.is-today {
+    border: 2px solid var(--gold-color);
+    background: rgba(245, 196, 81, 0.12);
+    box-shadow: 0 0 14px rgba(245, 196, 81, 0.55);
+    padding: 7px 1px 6px;
+}
+
+.market-day.is-future {
+    opacity: 0.5;
+}
+
+.market-day-label {
+    display: block;
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    margin-bottom: 5px;
+    white-space: nowrap;
+}
+
+.market-day.is-today .market-day-label {
+    color: var(--gold-color);
     font-weight: 700;
+}
+
+.market-day-coin {
+    position: relative;
+    display: block;
+    width: min(42px, 100%);
+    aspect-ratio: 1;
+    margin: 0 auto 4px;
+}
+
+.market-day-coin img {
+    width: 100%;
+    height: 100%;
+    border-radius: 50%;
+    object-fit: cover;
+    box-shadow: 0 0 8px rgba(245, 196, 81, 0.45);
+}
+
+.market-day.is-future .market-day-coin img {
+    filter: grayscale(45%);
+    box-shadow: none;
+}
+
+.market-day-check {
+    position: absolute;
+    bottom: -3px;
+    right: -3px;
+    width: 17px;
+    height: 17px;
+    border-radius: 50%;
+    background: var(--success-color);
+    color: #ffffff;
+    font-size: 11px;
+    font-weight: 800;
+    line-height: 17px;
+    text-align: center;
+    border: 1.5px solid #0a0703;
+    box-shadow: 0 0 8px rgba(34, 197, 94, 0.8);
+}
+
+.market-day-amount {
+    display: block;
+    color: var(--text-color);
+    font-size: 16px;
+    font-weight: 800;
+}
+
+.market-daily-countdown {
+    background: linear-gradient(180deg, #2a1f08, #171106);
+    border: 1px solid rgba(245, 196, 81, 0.5);
+    border-radius: 999px;
+    padding: 8px 12px;
+    text-align: center;
+    margin-bottom: 10px;
+    box-shadow: inset 0 0 12px rgba(245, 196, 81, 0.15);
+}
+
+.market-daily-countdown-label {
+    display: block;
+    color: var(--text-secondary);
+    font-size: 12px;
+    margin-bottom: 1px;
+}
+
+.market-daily-countdown-value {
+    color: var(--gold-color);
+    font-size: 23px;
+    font-weight: 800;
+    letter-spacing: 2px;
+    font-variant-numeric: tabular-nums;
+    text-shadow: 0 0 10px rgba(245, 196, 81, 0.5);
+}
+
+.market-daily-state {
+    color: var(--text-secondary);
+    font-size: 14.5px;
+    line-height: 1.6;
+    text-align: center;
+    margin-top: 2px;
+}
+
+.market-daily-claimed {
+    color: var(--success-color);
+    font-weight: 700;
+}
+
+.market-daily-claim {
+    box-shadow: 0 0 14px rgba(245, 196, 81, 0.45);
+}
+
+.market-daily-note {
+    color: var(--text-muted);
+    font-size: 12.5px;
+    line-height: 1.7;
+    text-align: center;
+    margin-top: 10px;
+}
+
+/* Shown while a midnight/claim refresh is in flight or retrying:
+   the stale claim button is hidden (never act on old eligibility)
+   until fresh server state lands. */
+.market-daily-updating {
+    text-align: center;
+    color: var(--gold-color);
+    font-size: 13px;
+    margin-top: 10px;
+}
+
+@media (max-width: 380px) {
+    .market-daily {
+        padding: 13px 8px 11px;
+    }
+
+    .market-daily-head-text h3 {
+        font-size: 16.5px;
+    }
+
+    .market-daily-logo {
+        width: 50px;
+        height: 50px;
+    }
+
+    .market-day-label {
+        font-size: 10px;
+    }
+
+    .market-day-amount {
+        font-size: 14px;
+    }
+
+    .market-daily-countdown-value {
+        font-size: 20px;
+    }
 }
 
 .market-network {

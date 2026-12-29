@@ -755,6 +755,13 @@ class TestScopePolicy(WalletTestBase):
         runs every interstitial (entry and «السحب», whose button in
         ``wallet.js`` now opens the form after it) and never touches
         money either.
+        The MARKET daily check-in redesign adds the coin logo asset
+        ``miniapp/assets/market-coin.png`` (cropped from the
+        owner-supplied design screenshot) used by ``market.js`` for
+        the seven day coins, plus the ``.market-daily*`` styles in
+        ``miniapp/css/app.css`` — presentation only; the one-claim-
+        per-Cairo-day rule and every credit stay backend-owned in
+        ``market_service.py``, and no wallet behaviour is involved.
         Every other Mini App file must stay byte-identical.
         """
         repo_root = os.path.dirname(os.path.abspath(__file__))
@@ -787,6 +794,8 @@ class TestScopePolicy(WalletTestBase):
             "miniapp/js/ad-placements.js",  # interstitial placements (never pay)
             "miniapp/js/market.js",      # MARKET Rewards + Airdrop pages (new)
             "miniapp/js/navigation.js",  # MARKET page keeps Airdrop tab active
+            "miniapp/assets/market-coin.png",  # MARKET daily coin logo (owner-supplied)
+            "miniapp/assets/",  # porcelain collapses the untracked dir above
         }
         changed = {
             # porcelain line: 2 status chars + 1 space + path — parse

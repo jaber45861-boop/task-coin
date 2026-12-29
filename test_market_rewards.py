@@ -25,6 +25,8 @@ import hashlib
 import hmac
 import json
 import os
+import shutil
+import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -195,6 +197,51 @@ class TestDailyRewards:
         assert second["credited"] is True
         assert second["streak_day"] == 2
         assert second["reward_amount"] == 4
+
+    def test_daily_status_exposes_next_cairo_midnight(self, env):
+        _enable()
+        status = market.get_daily_status(
+            USER, now=datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc))
+        assert status["timezone"] == "Africa/Cairo"
+        assert status["date"] == "2026-01-01"
+        # January: Egypt is on UTC+2 — next Cairo midnight follows.
+        assert status["next_day_starts_at"] == "2026-01-02T00:00:00+02:00"
+        assert status["today_streak_day"] == 1
+
+    def test_daily_status_next_midnight_summer_dst(self, env):
+        _enable()
+        # July: Egypt observes DST (UTC+3).
+        status = market.get_daily_status(
+            USER, now=datetime(2026, 7, 1, 12, 0, tzinfo=timezone.utc))
+        assert status["date"] == "2026-07-01"
+        assert status["next_day_starts_at"] == "2026-07-02T00:00:00+03:00"
+
+    def test_cairo_summer_rollover_starts_new_day(self, env):
+        """20:30 UTC is still Jul 1 in Cairo (UTC+3); 21:30 UTC is Jul 2."""
+        _enable()
+        first = market.claim_daily(
+            USER, now=datetime(2026, 7, 1, 20, 30, tzinfo=timezone.utc))
+        second = market.claim_daily(
+            USER, now=datetime(2026, 7, 1, 21, 30, tzinfo=timezone.utc))
+        assert first["date"] == "2026-07-01"
+        assert second["date"] == "2026-07-02"
+        assert second["credited"] is True
+        assert second["streak_day"] == 2
+        assert second["reward_amount"] == 4
+
+    def test_status_today_streak_day_caps_and_resets(self, env):
+        _enable()
+        for i in range(9):
+            market.claim_daily(USER, now=DAY0 + timedelta(days=i))
+        claimed = market.get_daily_status(
+            USER, now=DAY0 + timedelta(days=8))
+        assert claimed["claimed_today"] is True
+        assert claimed["today_streak_day"] == 7  # day 9 folds into "7+"
+        missed = market.get_daily_status(
+            USER, now=DAY0 + timedelta(days=10))
+        assert missed["claimed_today"] is False
+        assert missed["today_streak_day"] == 1  # full missed day → reset
+        assert missed["next_streak_day"] == 1
 
     def test_disabled_system_credits_nothing(self, env):
         with pytest.raises(market.MarketDisabledError):
@@ -1224,3 +1271,208 @@ class TestMiniAppSurface:
         # The airdrop page must not grow a claim/transfer action.
         assert "data-testid=\"airdrop-claim\"" not in js
         assert "/ton" not in js.lower()
+
+    def test_daily_card_below_profile_balance(self):
+        profile = self._read("miniapp/js/profile.js")
+        account_idx = profile.find('data-testid="profile-account"')
+        daily_idx = profile.find('data-testid="market-daily-slot"')
+        actions_idx = profile.find('data-testid="profile-actions"')
+        assert 0 <= account_idx < daily_idx < actions_idx
+        assert "Market.mountDaily" in profile
+
+    def test_daily_card_design_contract(self):
+        js = self._read("miniapp/js/market.js")
+        assert "assets/market-coin.png" in js
+        assert "market-daily-countdown" in js
+        assert "next_day_starts_at" in js
+        assert "Africa/Cairo" in js
+        assert "[2, 4, 6, 8, 10, 12, 15]" in js
+        assert "market-day-check" in js
+        assert "تفويت يوم كامل يعيد السلسلة إلى اليوم الأول" in js
+        assert "mountDaily" in js
+        css = self._read("miniapp/css/app.css")
+        assert ".market-daily" in css
+        assert ".market-day.is-today" in css
+        assert ".market-day-check" in css
+        assert ".market-daily-countdown-value" in css
+
+    def test_market_coin_asset_served(self, client):
+        path = "miniapp/assets/market-coin.png"
+        assert os.path.isfile(path)
+        assert os.path.getsize(path) > 0
+        resp = client.get("/assets/market-coin.png")
+        assert resp.status_code == 200
+        assert resp.mimetype == "image/png"
+
+    def test_daily_midnight_refresh_retry_contract(self):
+        js = self._read("miniapp/js/market.js")
+        assert ("DAILY_RETRY_DELAYS_MS = "
+                "[1000, 2000, 4000, 8000, 16000, 30000]") in js
+        assert "async function _refreshDailyWithRetry(body, attempt)" in js
+        assert "if (_dailyRetryTimer) return;" in js
+        assert "if (_dailyRefreshPromise)" in js
+        # At Cairo midnight the stale state is marked BEFORE the
+        # refresh cycle starts (never act on yesterday's payload).
+        expiry = js[js.find("if (diff <= 0)"):]
+        assert expiry.find("_markDailyStale(body);") \
+            < expiry.find("_refreshDailyWithRetry(body, 0);")
+
+    def test_daily_stale_claim_button_hidden_contract(self):
+        js = self._read("miniapp/js/market.js")
+        assert "button.style.display = 'none'" in js
+        assert "button.disabled = true" in js
+        assert "market-daily-updating" in js
+        # Both triggers (midnight expiry + post-claim refetch) hide
+        # the stale button and join the single-flight refresh.
+        assert js.count("_refreshDailyWithRetry(body, 0)") == 2
+        assert js.count("_markDailyStale(body);") == 2
+
+
+# Behavioral harness for the daily card (executed in node with a
+# stub DOM, fake timers and a scripted fetch — see
+# TestDailyMidnightRetry).  market.js itself arrives on stdin.
+_DAILY_RETRY_HARNESS_JS = r'''const fs = require('fs'), vm = require('vm');
+class El {
+  constructor(tag){ this.tagName=tag.toUpperCase(); this.children=[]; this.className='';
+    this._text=''; this.attributes={}; this.parent=null; this.disabled=false; this.type='';
+    this.src=''; this.alt=''; this.style={}; this._listeners={}; }
+  set textContent(v){ this._text=v; if(v==='') this.children=[]; }
+  get textContent(){ return this._text + this.children.map(c=>c.textContent).join(''); }
+  appendChild(c){ c.parent=this; this.children.push(c); return c; }
+  setAttribute(k,v){ this.attributes[k]=v; }
+  getAttribute(k){ return this.attributes[k]; }
+  addEventListener(t,fn){ (this._listeners[t]=this._listeners[t]||[]).push(fn); }
+  click(){ if(this.disabled) return; (this._listeners.click||[]).forEach(fn=>fn()); }
+  querySelector(sel){
+    let test;
+    if(sel.startsWith('[data-testid=')) { const id=sel.slice(sel.indexOf('"')+1, sel.lastIndexOf('"')); test=e=>e.attributes['data-testid']===id; }
+    else if(sel.startsWith('.')) { const cls=sel.slice(1); test=e=>(e.className||'').split(' ').includes(cls); }
+    else { test=e=>e.tagName===sel.toUpperCase(); }
+    let hit=null;
+    const walk=e=>{ if(hit) return; if(test(e)){hit=e;return;} (e.children||[]).forEach(walk); };
+    walk(this); return hit;
+  }
+  closest(){ return null; }
+}
+const root = new El('div');
+const documentStub = {
+  createElement:(t)=>new El(t), body:root,
+  contains:(el)=>{ let n=el; while(n){ if(n===root) return true; n=n.parent; } return false; },
+};
+let timeouts=[], intervals=[], nextId=1, delaysRun=[];
+const timers = {
+  setTimeout:(fn,delay)=>{ const t={id:nextId++,fn,delay,cancelled:false}; timeouts.push(t); return t.id; },
+  clearTimeout:(id)=>{ const t=timeouts.find(t=>t.id===id); if(t) t.cancelled=true; },
+  setInterval:(fn,ms)=>{ const t={id:nextId++,fn,ms,cancelled:false}; intervals.push(t); return t.id; },
+  clearInterval:(id)=>{ const t=intervals.find(t=>t.id===id); if(t) t.cancelled=true; },
+};
+function pendingTimeout(){ return timeouts.find(t=>!t.cancelled); }
+function runNextTimeout(){ const t=pendingTimeout(); if(!t) throw new Error('no pending timeout'); t.cancelled=true; delaysRun.push(t.delay); t.fn(); }
+let getCount=0, postCount=0, getScript=[], postPayload={ok:true,credited:true};
+function fetchStub(url, opts){
+  const method=(opts&&opts.method)||'GET';
+  if(method==='POST'){ postCount++; return Promise.resolve({json:async()=>postPayload}); }
+  getCount++;
+  const next=getScript.shift();
+  const val = next ? next() : {ok:false};
+  return Promise.resolve(val).then(v=>({json:async()=>v}));
+}
+const sandbox = { document:documentStub, console, fetch:fetchStub,
+  setTimeout:timers.setTimeout, clearTimeout:timers.clearTimeout,
+  setInterval:timers.setInterval, clearInterval:timers.clearInterval };
+sandbox.window=sandbox; sandbox.globalThis=sandbox;
+vm.createContext(sandbox);
+const Market = vm.runInContext(fs.readFileSync(0,'utf8')+'\n;Market;', sandbox);
+
+function walk(el,fn){ fn(el); (el.children||[]).forEach(c=>walk(c,fn)); }
+function byTestid(el,id){ let h=null; walk(el,e=>{ if(e.attributes&&e.attributes['data-testid']===id) h=e; }); return h; }
+function allByClass(el,cls){ const o=[]; walk(el,e=>{ if((e.className||'').split(' ').includes(cls)) o.push(e); }); return o; }
+let failures=0;
+function check(name,cond){ console.log((cond?'PASS':'FAIL')+' '+name); if(!cond) failures++; }
+async function micro(){ for(let i=0;i<25;i++) await Promise.resolve(); await new Promise(r=>setImmediate(r)); }
+const sched=[2,4,6,8,10,12,15];
+const past=new Date(Date.now()-1000).toISOString();
+const future=new Date(Date.now()+3*3600*1000).toISOString();
+
+(async()=>{
+  // ── A: midnight refresh fails twice, backoff retries, then succeeds
+  delaysRun=[]; timeouts=[]; intervals=[];
+  const P1={ok:true,enabled:true,daily:{schedule:sched,claimed_today:true,current_streak:3,next_streak_day:4,today_streak_day:3,today_reward:6,next_reward:8,next_day_starts_at:past}};
+  const P2={ok:true,enabled:true,daily:{schedule:sched,claimed_today:false,current_streak:3,next_streak_day:4,today_streak_day:4,today_reward:6,next_reward:8,next_day_starts_at:future}};
+  getScript=[()=>P1, ()=>({ok:false}), ()=>({ok:false}), ()=>P2];
+  let slot=new El('div'); root.appendChild(slot); getCount=0;
+  await Market.mountDaily(slot); await micro();
+  check('A1 mount+first refresh attempted (2 GETs)', getCount===2);
+  check('A2 countdown pinned 00:00:00, updating note shown', byTestid(slot,'market-daily-countdown-value').textContent==='00:00:00' && !!byTestid(slot,'market-daily-updating'));
+  check('A3 retry pending with 1000ms', !!pendingTimeout() && pendingTimeout().delay===1000);
+  runNextTimeout(); await micro();
+  check('A4 retry1 failed (3 GETs), next delay 2000ms', getCount===3 && !!pendingTimeout() && pendingTimeout().delay===2000);
+  check('A5 still stale/updating during backoff', !!byTestid(slot,'market-daily-updating'));
+  runNextTimeout(); await micro();
+  check('A6 retry2 succeeded (4 GETs), backoff was [1000,2000]', getCount===4 && delaysRun.join(',')==='1000,2000');
+  const cellsA=allByClass(slot,'market-day');
+  check('A7 fresh render: day4 is today, claim visible, note gone', cellsA[3].className.includes('is-today') && !!byTestid(slot,'market-claim') && byTestid(slot,'market-claim').style.display!=='none' && !byTestid(slot,'market-daily-updating'));
+
+  // ── B: unclaimed stale button hidden; overlapping triggers join one fetch
+  timeouts=[]; intervals=[];
+  const P1u={ok:true,enabled:true,daily:{schedule:sched,claimed_today:false,current_streak:1,next_streak_day:2,today_streak_day:2,today_reward:2,next_reward:4,next_day_starts_at:past}};
+  const P2u={ok:true,enabled:true,daily:{schedule:sched,claimed_today:true,current_streak:2,next_streak_day:3,today_streak_day:2,today_reward:4,next_reward:6,next_day_starts_at:future}};
+  let resolveFetch=null;
+  getScript=[()=>P1u, ()=>new Promise(r=>{ resolveFetch=()=>r(P2u); }), ()=>P2u];
+  slot=new El('div'); root.appendChild(slot); getCount=0; postCount=0;
+  await Market.mountDaily(slot); await micro();
+  const staleBtn=byTestid(slot,'market-claim');
+  check('B1 stale claim button hidden+disabled at expiry', !!staleBtn && staleBtn.style.display==='none' && staleBtn.disabled===true);
+  check('B2 exactly one refresh GET in flight', getCount===2);
+  const lastInterval=intervals[intervals.length-1];
+  lastInterval.fn(); lastInterval.fn(); await micro();
+  check('B3 repeated expiry ticks do not overlap requests', getCount===2);
+  staleBtn.click(); await micro();
+  check('B4 click on hidden/disabled stale button sends no POST', postCount===0);
+  resolveFetch(); await micro(); await micro();
+  check('B5 after recovery: claimed render, no claim button', slot.textContent.includes('تم تسجيل حضور اليوم') && !byTestid(slot,'market-claim'));
+
+  // ── C: double-click claim posts exactly once, then fresh claimed render
+  timeouts=[]; intervals=[];
+  const P1c={ok:true,enabled:true,daily:{schedule:sched,claimed_today:false,current_streak:0,next_streak_day:1,today_streak_day:1,today_reward:0,next_reward:2,next_day_starts_at:future}};
+  const P2c={ok:true,enabled:true,daily:{schedule:sched,claimed_today:true,current_streak:1,next_streak_day:2,today_streak_day:1,today_reward:2,next_reward:4,next_day_starts_at:future}};
+  getScript=[()=>P1c, ()=>P2c]; postCount=0; getCount=0;
+  slot=new El('div'); root.appendChild(slot);
+  await Market.mountDaily(slot); await micro();
+  const btn=byTestid(slot,'market-claim');
+  check('C1 claim button visible before claim', !!btn && btn.style.display!=='none');
+  btn.click(); btn.click(); await micro(); await micro();
+  check('C2 double click -> exactly one POST', postCount===1);
+  check('C3 fresh claimed render after POST refetch', slot.textContent.includes('تم تسجيل حضور اليوم') && !byTestid(slot,'market-claim'));
+
+  console.log(failures===0 ? 'DAILY-RETRY-OK' : 'DAILY-RETRY-FAIL failures='+failures);
+  process.exit(failures===0?0:1);
+})().catch(e=>{ console.error('HARNESS-ERROR', e && e.stack || e); process.exit(2); });
+'''
+
+
+class TestDailyMidnightRetry:
+    """PR #30 review fix, proven behaviorally in node.
+
+    A failed overview refresh at Cairo midnight must retry with
+    backoff (never strand yesterday's card), the stale claim
+    button must stay hidden while refreshing, refresh requests
+    must never overlap, and a double-clicked claim posts once.
+    """
+
+    def test_midnight_failure_retries_and_stale_button_hidden(self):
+        if shutil.which("node") is None:
+            pytest.skip("node is not available in this environment")
+        with open("miniapp/js/market.js", encoding="utf-8") as fh:
+            source = fh.read()
+        result = subprocess.run(
+            ["node", "-e", _DAILY_RETRY_HARNESS_JS],
+            input=source, capture_output=True, text=True, timeout=120,
+        )
+        assert "DAILY-RETRY-OK" in result.stdout, (
+            f"daily retry harness failed:\n{result.stdout}\n{result.stderr}"
+        )
+        assert result.returncode == 0, (
+            f"daily retry harness exit={result.returncode}:\n"
+            f"{result.stdout}\n{result.stderr}"
+        )

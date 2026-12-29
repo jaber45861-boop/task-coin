@@ -19,6 +19,11 @@
  *     by withdrawal.js and the backend, exactly as on the Wallet
  *     page itself — see withdrawal_rules.py for the numbers.
  *
+ *   • MARKET daily check-in card directly below the account
+ *     (balance) card, mounted through Market.mountDaily()
+ *     (market.js) — the backend owns the one-claim-per-Cairo-day
+ *     rule and every credit; this page only hosts the card.
+ *
  * Nothing is invented: every figure ships as a neutral «—»
  * placeholder and is replaced only by a value the backend
  * confirmed; a failed, errored or malformed read keeps the
@@ -73,6 +78,9 @@ const Profile = (() => {
                         <span class="profile-field-value" data-testid="profile-progress">—</span>
                     </div>
                 </section>
+                <section class="profile-section" data-testid="profile-market-daily">
+                    <div data-testid="market-daily-slot"></div>
+                </section>
                 <section class="profile-section profile-actions"
                          data-testid="profile-actions">
                     <div class="profile-action-col">
@@ -120,6 +128,15 @@ const Profile = (() => {
         _fillIdentity(page);
         _loadAccount(page);
         _loadReferral(page);
+
+        // MARKET daily check-in directly below the balance card:
+        // a presentation mount only — Market renders the card and
+        // the backend owns the daily rule and any credit.
+        const dailySlot = page.querySelector(
+            '[data-testid="market-daily-slot"]');
+        if (dailySlot && typeof Market !== 'undefined' && Market.mountDaily) {
+            Market.mountDaily(dailySlot);
+        }
 
         // Wallet shortcuts under the account card: each opens the
         // Wallet page through the existing router FIRST, then runs
